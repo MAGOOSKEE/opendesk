@@ -51,6 +51,10 @@ struct Dev {
     desc: Descriptor,
     slots: Vec<Action>,
     pending: HashMap<usize, Action>,
+    /// Changes made in the window and not yet written to the deck: slot to the action it will get.
+    draft: HashMap<usize, Action>,
+    /// What each edited slot looked like before the first edit (label, icon, PC action), so Discard can restore it.
+    draft_orig: HashMap<usize, (String, Option<icons::IconSpec>, PcAction)>,
     page: usize,
     down: Vec<bool>,
     sliders: Vec<u16>,
@@ -71,6 +75,8 @@ impl Dev {
             desc: f.desc,
             slots: f.slots,
             pending: HashMap::new(),
+            draft: HashMap::new(),
+            draft_orig: HashMap::new(),
             page: 0,
             down: vec![false; keys],
             sliders: vec![0; sliders],
@@ -89,7 +95,14 @@ impl Dev {
         self.caps.slot_index(self.page, input)
     }
 
+    /// What the window shows for an input: the unsaved change if there is one, else what the deck has.
     fn action(&self, input: usize) -> Action {
+        let s = self.slot(input);
+        self.draft.get(&s).cloned().or_else(|| self.slots.get(s).cloned()).unwrap_or_default()
+    }
+
+    /// What the deck really does for an input right now.
+    fn live_action(&self, input: usize) -> Action {
         self.slots.get(self.slot(input)).cloned().unwrap_or_default()
     }
 
@@ -136,6 +149,8 @@ struct State {
     want_dev: Option<usize>,
     /// Slot writes from an import still to be confirmed; their toasts are held back.
     quiet_saves: usize,
+    /// What to say when the held-back saves are all confirmed.
+    quiet_done: String,
     /// Devices page: designs made in the app, working copies of the forms, and what is selected.
     designs: Vec<Design>,
     forms: HashMap<String, wizard::Form>,
@@ -166,6 +181,10 @@ struct Design {
 impl State {
     fn dev(&self) -> Option<&Dev> {
         self.devs.get(self.cur)
+    }
+
+    fn dev_mut(&mut self) -> Option<&mut Dev> {
+        self.devs.get_mut(self.cur)
     }
 }
 
@@ -230,6 +249,7 @@ impl App {
             kind,
             pressed: dev.down.get(input).copied().unwrap_or(false),
             selected: st.sel == Some(input),
+            draft: dev.draft_orig.contains_key(&slot),
             warn,
             caption: caption.into(),
             input: input as i32,
@@ -487,6 +507,7 @@ impl App {
         b.set_devices(ModelRc::from(Rc::new(VecModel::from(infos))));
         b.set_connected(!st.devs.is_empty());
         b.set_has_device(!st.devs.is_empty());
+        b.set_draft_count(st.dev().map_or(0, |d| d.draft_orig.len()) as i32);
         b.set_has_screen(st.devs.iter().any(|d| d.desc.screen.is_some()));
         b.set_status(
             match st.devs.len() {
@@ -531,7 +552,7 @@ impl App {
                 extras.push(self.tile(&st, dev, *k, format!("E{n} PUSH")));
             } else {
                 // Keep three tiles per encoder so the rows line up: a quiet placeholder.
-                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, warn: false, caption: format!("E{n}").into(), input: -1, icon: slint::Image::default(), has_icon: false, icon_is_image: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false, icon_bg2: icons::color("1B1E24"), icon_has_grad: false, icon_border: icons::color("FFFFFF"), icon_has_border: false, icon_scale: 0.4 });
+                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, draft: false, warn: false, caption: format!("E{n}").into(), input: -1, icon: slint::Image::default(), has_icon: false, icon_is_image: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false, icon_bg2: icons::color("1B1E24"), icon_has_grad: false, icon_border: icons::color("FFFFFF"), icon_has_border: false, icon_scale: 0.4 });
             }
             extras.push(self.tile(&st, dev, dev.caps.keys + 2 * e, format!("E{n} R")));
         }
@@ -1096,6 +1117,8 @@ impl App {
         }
         {
             let mut st = self.st.borrow_mut();
+            // Remember how the key looked before the first edit, so Discard can put it back.
+            let orig = (st.cfg.label(&dev_id, slot).to_string(), st.cfg.icon(&dev_id, slot).cloned(), st.cfg.pc_action(&dev_id, slot));
             st.cfg.set_label(&dev_id, slot, &label);
             let spec = st.ed_icon.clone();
             st.cfg.set_icon(&dev_id, slot, spec);
@@ -1105,10 +1128,69 @@ impl App {
             st.cfg.save();
             let cur = st.cur;
             if let Some(d) = st.devs.get_mut(cur) {
-                d.pending.insert(slot, action.clone());
+                d.draft_orig.entry(slot).or_insert(orig);
+                if d.slots.get(slot) == Some(&action) {
+                    d.draft.remove(&slot);
+                } else {
+                    d.draft.insert(slot, action);
+                }
             }
         }
-        let _ = self.cmd.send(Cmd::Write { dev: dev_id, slot, action });
+        self.ui().global::<Backend>().set_dirty(false);
+        self.set_message("Added to your changes. Choose Save all to write them to the deck.");
+        self.refresh_ui();
+    }
+
+    /// Writes every change made since the last save to the deck in one go.
+    fn save_all(&self) {
+        let (dev_id, writes) = {
+            let mut st = self.st.borrow_mut();
+            let cur = st.cur;
+            let Some(d) = st.devs.get_mut(cur) else { return };
+            let mut writes: Vec<(usize, Action)> = d.draft.drain().collect();
+            writes.sort_by_key(|(s, _)| *s);
+            for (s, a) in &writes {
+                d.pending.insert(*s, a.clone());
+            }
+            d.draft_orig.clear();
+            (d.id.clone(), writes)
+        };
+        if writes.is_empty() {
+            self.refresh_ui();
+            return self.toast("Saved");
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.quiet_saves = writes.len();
+            st.quiet_done = format!("Saved {} change{} to the deck", writes.len(), if writes.len() == 1 { "" } else { "s" });
+        }
+        for (slot, action) in writes {
+            let _ = self.cmd.send(Cmd::Write { dev: dev_id.clone(), slot, action });
+        }
+        self.refresh_ui();
+        self.load_editor();
+        self.toast("Saving to the deck...");
+    }
+
+    /// Throws away the changes made since the last save and restores the labels, icons and actions as they were.
+    fn discard_changes(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            let cur = st.cur;
+            let Some(d) = st.devs.get_mut(cur) else { return };
+            let id = d.id.clone();
+            let orig: Vec<_> = d.draft_orig.drain().collect();
+            d.draft.clear();
+            for (slot, (label, icon, pc)) in orig {
+                st.cfg.set_label(&id, slot, &label);
+                st.cfg.set_icon(&id, slot, icon);
+                st.cfg.set_pc(&id, slot, pc);
+            }
+            st.cfg.save();
+        }
+        self.refresh_ui();
+        self.load_editor();
+        self.toast("Changes discarded");
     }
 
     /// Clears the action of every key, encoder turn and page on the selected deck.
@@ -1133,8 +1215,10 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             st.quiet_saves = writes.len();
+            st.quiet_done = "Keys unmapped".into();
             let cur = st.cur;
             if let Some(d) = st.devs.get_mut(cur) {
+                d.draft.clear();
                 for &s in &writes {
                     d.pending.insert(s, Action::None);
                 }
@@ -1159,6 +1243,9 @@ impl App {
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         if answer == rfd::MessageDialogResult::Yes {
+            if let Some(d) = self.st.borrow_mut().dev_mut() {
+                d.draft.clear();
+            }
             let _ = self.cmd.send(Cmd::Reset(dev));
             self.set_message("Restoring the default key map...");
         }
@@ -1438,7 +1525,7 @@ impl App {
         let used = {
             let mut st = self.st.borrow_mut();
             let Some(d) = st.devs.iter_mut().find(|d| d.id == dev_id) else { return false };
-            if !d.is_display() || d.action(input) != Action::None {
+            if !d.is_display() || d.live_action(input) != Action::None {
                 return false;
             }
             let before = d.nav.page;
@@ -2013,7 +2100,7 @@ impl App {
         let job = {
             let st = self.st.borrow();
             let Some(d) = st.devs.iter().find(|d| d.id == dev_id) else { return };
-            (d.action(input) == Action::App).then(|| {
+            (d.live_action(input) == Action::App).then(|| {
                 let pc = st.cfg.pc_action(&d.id, d.slot(input));
                 (pc.kind, pc.arg)
             })
@@ -2203,7 +2290,8 @@ impl App {
                     return;
                 }
                 self.refresh_ui();
-                self.toast(if quiet { "Import finished" } else { "Saved" });
+                let done = self.st.borrow().quiet_done.clone();
+                self.toast(if quiet && !done.is_empty() { &done } else if quiet { "Import finished" } else { "Saved" });
             }
             DevMsg::ResetDone(id, slots) => {
                 {
@@ -2423,6 +2511,7 @@ fn main() {
             cfg,
             want_dev: None,
             quiet_saves: 0,
+            quiet_done: String::new(),
             designs: Vec::new(),
             forms: HashMap::new(),
             wiz_sel: 0,
@@ -2485,6 +2574,10 @@ fn main() {
         b.on_changed(move || a.on_changed());
         let a = app.clone();
         b.on_save(move || a.save());
+        let a = app.clone();
+        b.on_save_all(move || a.save_all());
+        let a = app.clone();
+        b.on_discard_changes(move || a.discard_changes());
         let a = app.clone();
         b.on_revert(move || a.load_editor());
         let a = app.clone();
@@ -2627,6 +2720,32 @@ fn main() {
     }
     if let Some(p) = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
         ui.global::<Backend>().set_page(p);
+    }
+
+    // `--demo-draft` stages two edits through the real editor code once the demo deck is up (screenshots).
+    if args.iter().any(|a| a == "--demo-draft") {
+        let a = app.clone();
+        Timer::single_shot(Duration::from_millis(1500), move || {
+            for (key, label, cat, kind) in [(5, "Scene", 7, 0), (14, "Light", 9, 0)] {
+                a.select(key);
+                {
+                    let ui = a.ui();
+                    let b = ui.global::<Backend>();
+                    b.set_ed_cat(cat);
+                }
+                a.on_category_picked();
+                {
+                    let ui = a.ui();
+                    let b = ui.global::<Backend>();
+                    b.set_ed_pc_index(kind);
+                    b.set_ed_label(label.into());
+                    b.set_ed_pc_arg("Gameplay".into());
+                }
+                a.on_changed();
+                a.save();
+            }
+            a.select(5);
+        });
     }
 
     // `--tab 3` opens that tab of the Integrations page (screenshots).

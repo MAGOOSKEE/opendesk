@@ -289,7 +289,10 @@ impl Deck {
             let chunk = from_hex_any(reply.rsplit(' ').next().unwrap_or(""))?;
             let n = chunk.len();
             blob.extend(chunk);
-            if n < 32 || blob.len() >= descriptor::MAX_LEN {
+            // The header says how long the blob is; a blob that is an exact multiple of 32 bytes
+            // would otherwise end with an empty chunk.
+            let done = descriptor::blob_len(&blob).is_some_and(|total| blob.len() >= total);
+            if done || n < 32 || blob.len() >= descriptor::MAX_LEN {
                 break;
             }
         }

@@ -31,7 +31,7 @@ OK OPENDESK 2 id=9F3A22C1 name=Desk fw=promicro-2.0.0 keys=15 pages=3 enc=2 slid
 | `keys` | Number of keys K, including encoder push buttons. |
 | `pages` | Pages in use (1..8). |
 | `enc` / `sliders` | Counts E and S. |
-| `slot` / `slots` | Bytes per stored action, and how many the device can store in total. `pages * (keys + 2*enc)` must be `<= slots`; the app refuses to configure more. |
+| `slot` / `slots` | Bytes per stored action, and how many the device can store in total. `pages * (keys + 2*enc)` must be `<= slots`; the app refuses to configure more. `slots` is fixed by the firmware (the Pro Micro reports 34: its 1 KB EEPROM) and does not change when the descriptor changes, so stored actions never move. |
 | `role` | Bit mask: 1 deck, 2 media display. |
 | `cols` `rows` | Text cells of the screen (0 when none). |
 | `screens` | Screen kinds this firmware can drive (see below), so the wizard offers only those. |
@@ -88,7 +88,7 @@ A small TLV blob (at most 192 bytes) stored in non volatile memory.
 
 | Command | Reply | Meaning |
 |---|---|---|
-| `CR <off> <len>` | `C <off> <hex>` | Read up to 32 bytes of the descriptor. Read from 0 until a short reply. |
+| `CR <off> <len>` | `C <off> <hex>` | Read up to 32 bytes of the descriptor. Read from 0 until the length in the header (`4 + byte 3`) is reached. A read at or past the end answers `C <off> ` with nothing after it. |
 | `CW <off> <hex>` | `OK` | Write up to 32 bytes into a staging buffer. |
 | `CC <len> <crc8>` | `OK` | Validate the staged blob (length, CRC-8/ATM poly 0x07 over the blob, every tag sane, pins legal for the chip), store it, and reboot into it. On failure `ERR <why>` and nothing changes. The USB device disappears and returns within a couple of seconds. |
 | `CZ` | `OK` | Erase the descriptor and reboot into the built in default (a 15 key direct deck on the Pro Micro pins of v1). |
@@ -103,12 +103,19 @@ on a Pico they are GPIO numbers; slider pins are the board's analog pins). `0xFF
 | 2 | role | 1 byte bit mask (1 deck, 2 media display) |
 | 3 | grid | `rows`, `cols` (for drawing and for matrix scanning) |
 | 4 | keys direct | one pin per key, key index order; each key goes from the pin to GND with the internal pull up. Requires `rows*cols == count`. |
-| 5 | keys matrix | `diode`, `nrows`, `ncols`, then `nrows` row pins, then `ncols` column pins. `diode`: 0 none (the keys ghost; allowed but warned in the app), 1 diode anode on the column (current flows column to row), 2 anode on the row. Key index = `row * ncols + col`. Scanning drives rows, reads columns with pull ups (diode 1) or the reverse (diode 2). 5 ms debounce. |
+| 5 | keys matrix | `diode`, `nrows`, `ncols`, then `nrows` row pins, then `ncols` column pins. `diode`: 0 none (the keys ghost; allowed but warned in the app), 1 diode anode on the column (current flows column to row), 2 anode on the row. Key index = `row * ncols + col`. Scanning: diodes 0 and 1 drive rows low one at a time and read the columns with pull ups; diode 2 drives columns and reads rows with pull ups (AVR and RP2040 inputs have pull ups, so "reverse" never means driving high). 5 ms debounce. |
 | 6 | encoder | repeated, one per encoder: `pinA`, `pinB`, `pinButton` (0xFF none), `flags` (bit0 reverse direction, bit1 two counts per detent instead of four) |
 | 7 | slider | repeated: `pin`, `flags` (bit0 invert) |
 | 8 | pages | `count` (1..8), `indicator`, then data. `indicator`: 0 none, 1 plain LEDs (data: one pin per page, `flags` byte last: bit0 active low), 2 WS2812 strip (data: `pin`, `count`; pixel `n` lights for page `n`), 3 screen (shows the page number and name) |
 | 9 | screen | `kind`, then params (below) |
 | 10 | buzzer | `pin`, `flags` (bit0 beep on page change) |
+
+### Chip limits
+
+Firmware is free to be stricter than the descriptor format and answers `ERR <why>` to `CC` when it is. The Pro Micro
+accepts at most 4 encoders, 4 sliders, 18 direct keys or a matrix with `rows + cols <= 18`, sliders only on A0 to A3,
+I2C screens only on pins 2 (SDA) and 3 (SCL) (the `sda`/`scl` params are ignored there), and 34 stored actions in all.
+`Chip::check` in `crates/opendesk-device/src/descriptor.rs` mirrors these so the wizard can warn before writing.
 
 ### Screen kinds
 
@@ -142,7 +149,7 @@ Used for the **Media Display** role and for custom indicators. All coordinates a
 | `TC` | `OK` | Clear the screen. |
 | `TW <row> <col> <text>` | `OK` | Write ASCII text (rest of the line, at most 40 bytes). Existing text under it is overwritten. |
 | `TB <row> <col> <width> <pct>` | `OK` | Draw a horizontal bar `width` cells wide filled to `pct` percent. |
-| `TN <page> <name>` | `OK` | Name of page `page` (at most 12 ASCII bytes), shown by indicator 3. Not stored. |
+| `TN <page> <name>` | `OK` | Name of page `page` (at most 12 ASCII bytes), shown by indicator 3. Not stored: the app resends the names after every connect. |
 | `TL <0-255>` | `OK` | Brightness or backlight. |
 | `BZ <hz> <ms>` | `OK` | Play a tone; `hz = 0` is silence. At most 2000 ms. |
 

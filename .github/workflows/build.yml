@@ -98,19 +98,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
+      - name: Firmware tests that need no board
+        run: |
+          python3 firmware/promicro/tests/test_protocol.py --selftest
+          python3 firmware/promicro/tests/test_protocol.py --mock --reconfigure
+          python3 firmware/promicro/tests/host/run_host_tests.py
       - name: Compile
         run: |
           arduino-cli core update-index
           arduino-cli core install arduino:avr
           arduino-cli lib install "HID-Project"
+          # v1 (protocol 1): kept until v2 is verified on hardware.
           arduino-cli compile --fqbn arduino:avr:leonardo \
             --build-property build.vid=0x1B4F --build-property build.pid=0x9206 \
             --build-property 'build.usb_product="OpenDesk"' \
-            --output-dir build firmware/deck
+            --output-dir build/deck firmware/deck
+          # v2 (protocol 2): one generic firmware configured by a descriptor.
+          arduino-cli compile --fqbn arduino:avr:leonardo \
+            --build-property build.vid=0x1B4F --build-property build.pid=0x9206 \
+            --build-property 'build.usb_product="OpenDesk"' \
+            --output-dir build/promicro firmware/promicro
+          mkdir -p build/out
+          cp build/deck/deck.ino.hex build/promicro/promicro.ino.hex build/out/
       - uses: actions/upload-artifact@v4
         with:
           name: firmware
-          path: build/deck.ino.hex
+          path: build/out/*.hex
           if-no-files-found: error
 
   release:

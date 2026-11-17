@@ -417,6 +417,11 @@ pub struct Problem {
     pub text: String,
 }
 
+/// Total length of a descriptor blob (header included), once its first 4 bytes are known.
+pub fn blob_len(b: &[u8]) -> Option<usize> {
+    (b.len() >= 4 && &b[0..2] == b"OD").then(|| 4 + b[3] as usize)
+}
+
 /// CRC-8 (polynomial 0x07, initial 0) over the whole blob, as `CC` expects.
 pub fn crc8(data: &[u8]) -> u8 {
     let mut crc = 0u8;
@@ -553,6 +558,16 @@ mod tests {
         assert_eq!(d.key_count(), 7); // one encoder has a button
         assert_eq!(d.inputs_per_page(), 11);
         assert_eq!(d.slots_needed(), 33);
+    }
+
+    #[test]
+    fn blob_len_reads_the_header() {
+        assert_eq!(blob_len(&[]), None);
+        assert_eq!(blob_len(b"OD"), None);
+        assert_eq!(blob_len(&[b'O', b'D', 1, 28, 0]), Some(32));
+        assert_eq!(blob_len(&[b'X', b'D', 1, 28]), None);
+        let f = Descriptor::factory_promicro().to_bytes().unwrap();
+        assert_eq!(blob_len(&f), Some(f.len()));
     }
 
     #[test]

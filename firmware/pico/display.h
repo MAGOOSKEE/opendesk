@@ -12,7 +12,7 @@
 #include "font.h"
 #include "layout.h"
 #include "ws2812.h"
-#include "../common/opendesk_logo.h"
+#include "opendesk_logo.h"   // a copy of firmware/common/opendesk_logo.h: arduino-cli builds a copy of the sketch folder, so a ../ include cannot work; tests/host/run_host_tests.py fails when the two differ
 
 #define HAVE_TFT (HAVE_ST7789 || HAVE_ILI9341 || HAVE_ST7735)
 #if HAVE_ST7789
@@ -170,6 +170,16 @@ static void oledBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t p
   oledData(c, px, total);
 }
 
+// A 1 bit bitmap (layout.h) at pixel x0 and a y0 that is a multiple of 8, w <= 64 and h a multiple of 8.
+static void oledBitmap(const Cfg &c, const uint8_t *bmp, uint8_t w, uint8_t h, uint8_t x0, uint8_t y0) {
+  uint8_t px[64];
+  for (uint8_t p = 0; p < h / 8; p++) {
+    for (uint8_t x = 0; x < w; x++) px[x] = bmpColByte(bmp, w, x, p);
+    oledPos(c, y0 / 8 + p, x0);
+    oledData(c, px, w);
+  }
+}
+
 // ---- HD44780 character LCD ----
 // I2C backpack: the common PCF8574 wiring, P0 RS, P1 RW (low), P2 EN, P3 backlight, P4..P7 D4..D7.
 // Bytes are collected in `lb` and sent as one I2C transaction (I2C) or written straight to the pins (parallel).
@@ -235,13 +245,8 @@ static void lcdBegin(const Cfg &c) {
   lcdFlush(c);
 }
 
-static uint8_t lcdRowBase(const Cfg &c, uint8_t row) {
-  static const uint8_t base[] = {0x00, 0x40};
-  return row < 2 ? base[row] : (row == 2 ? c.scrCols : 0x40 + c.scrCols);
-}
-
 static void lcdText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
-  lcdByte(c, 0x80 | (lcdRowBase(c, row) + col), 0);
+  lcdByte(c, 0x80 | (lcdRowAddr(c.scrCols, row) + col), 0);
   while (n--) {
     uint8_t ch = (uint8_t)*s++;
     lcdByte(c, (ch < 0x20 || ch > 0x7E) ? 0x20 : ch, 1);
@@ -250,8 +255,8 @@ static void lcdText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8
 }
 
 static void lcdBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
-  lcdByte(c, 0x80 | (lcdRowBase(c, row) + col), 0);
-  uint8_t filled = (uint8_t)(((uint16_t)w * pct + 50) / 100);
+  lcdByte(c, 0x80 | (lcdRowAddr(c.scrCols, row) + col), 0);
+  uint8_t filled = barFilledCells(w, pct);
   for (uint8_t k = 0; k < w; k++) lcdByte(c, k < filled ? 0x00 : '-', 1);
   lcdFlush(c);
 }
@@ -298,6 +303,18 @@ static void tftBar(uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
   tft->drawRect(x, y, total, 6, 0xFFFF);
   if (filled > 0) tft->fillRect(x + 1, y + 1, filled, 4, 0x07E0);
 }
+
+// A 1 bit bitmap scaled by `sc`, one filled rectangle per horizontal run of lit pixels.
+static void tftBitmap(const uint8_t *bmp, uint8_t w, uint8_t h, int16_t x0, int16_t y0, uint8_t sc) {
+  for (uint8_t y = 0; y < h; y++)
+    for (uint8_t x = 0; x < w;) {
+      if (!bmpPix(bmp, w, x, y)) { x++; continue; }
+      uint8_t x1 = x;
+      while (x1 < w && bmpPix(bmp, w, x1, y)) x1++;
+      tft->fillRect(x0 + x * sc, y0 + y * sc, (x1 - x) * sc, sc, 0xFFFF);
+      x = x1;
+    }
+}
 #endif
 
 // ---- common text API (character cells) ----
@@ -335,8 +352,9 @@ static void scrClear(const Cfg &c) {
 }
 
 static void scrText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
-  if (!scrOk || row >= c.scrRows || col >= c.scrCols) return;
-  if (n > c.scrCols - col) n = c.scrCols - col;
+  if (!scrOk) return;
+  n = clipLen(c.scrCols, c.scrRows, row, col, n);
+  if (!n) return;
   if (c.scrKind <= SCR_SH1106) oledText(c, row, col, s, n);
   else if (c.scrKind <= SCR_LCD_PAR) lcdText(c, row, col, s, n);
 #if HAVE_TFT
@@ -369,6 +387,55 @@ static void scrLevel(const Cfg &c, uint8_t v) {
   }
 }
 
+static void scrCentered(const Cfg &c, uint8_t row, const char *s) {
+  uint8_t n = (uint8_t)strlen(s);
+  scrText(c, row, centerCol(c.scrCols, n), s, n);
+}
+
+// Boot logo (v2.1). Graphic screens: the OpenDesk bitmap centred (64x64, or 32x32 on the 32 pixel high OLED) with the
+// word under it when there is room (TFTs; a 64 pixel OLED has none). Character LCDs: the name, then the version.
+static void scrLogo(const Cfg &c) {
+  if (!scrOk) return;
+  scrClear(c);
+  if (c.scrKind <= SCR_SH1106) {
+    if (c.scrKind == SCR_SSD1306_32) oledBitmap(c, OD_LOGO_32, OD_LOGO_32_W, OD_LOGO_32_H, (128 - OD_LOGO_32_W) / 2, 0);
+    else oledBitmap(c, OD_LOGO_64, OD_LOGO_64_W, OD_LOGO_64_H, (128 - OD_LOGO_64_W) / 2, 0);
+  } else if (c.scrKind <= SCR_LCD_PAR) {
+    scrCentered(c, 0, "OpenDesk");
+    if (c.scrRows > 1) scrCentered(c, 1, FW_NAME);
+  }
+#if HAVE_TFT
+  else {
+    int16_t W = tft->width(), H = tft->height();
+    int16_t sc = W / 64;
+    if ((H - 14) / 64 < sc) sc = (H - 14) / 64;   // keep room for the word under the bitmap
+    if (sc < 1) sc = 1;
+    int16_t size = 64 * sc;
+    int16_t y0 = (H - (size + 12)) / 2;
+    if (y0 < 0) y0 = 0;
+    tftBitmap(OD_LOGO_64, OD_LOGO_64_W, OD_LOGO_64_H, (W - size) / 2, y0, sc);
+    int16_t row = (y0 + size + 4) / 8;
+    if (row < c.scrRows) scrCentered(c, row, "OpenDesk");
+  }
+#endif
+}
+
+// "App not found" (v2.1): the lines and the warning sign come from layout.h.
+static void scrNoApp(const Cfg &c) {
+  if (!scrOk) return;
+  scrClear(c);
+  bool graphic = c.scrKind <= SCR_SH1106 || c.scrKind >= SCR_ST7789;
+  NoApp m = noAppLayout(c.scrCols, c.scrRows, graphic);
+  if (m.signRow >= 0) {
+    int16_t x = (c.scrCols * 8 - OD_WARN_W) / 2;
+    if (c.scrKind <= SCR_SH1106) oledBitmap(c, OD_WARN_16, OD_WARN_W, OD_WARN_H, x, m.signRow * 8);
+#if HAVE_TFT
+    else tftBitmap(OD_WARN_16, OD_WARN_W, OD_WARN_H, x, m.signRow * 8, 1);
+#endif
+  }
+  for (uint8_t i = 0; i < m.n; i++) scrCentered(c, m.textRow + i, m.line[i]);
+}
+
 // Runs one queued operation (core 1).
 static void dispRun(const Cfg &c, const DispOp &o) {
   switch (o.op) {
@@ -376,6 +443,7 @@ static void dispRun(const Cfg &c, const DispOp &o) {
     case OP_TEXT: scrText(c, o.a, o.b, o.t, o.c); break;
     case OP_BAR: scrBar(c, o.a, o.b, o.c, o.d); break;
     case OP_LEVEL: scrLevel(c, o.a); break;
-    case OP_STRIP: wsShow(c.stripCount, o.a, o.b); break;
+    case OP_STRIP: wsShow(c.stripCount, o.a, o.b, o.c); break;
+    case OP_NOAPP: scrNoApp(c); break;
   }
 }

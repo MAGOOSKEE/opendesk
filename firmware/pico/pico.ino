@@ -12,6 +12,8 @@
 #include <EEPROM.h>
 #include <hardware/flash.h>
 #include <hardware/gpio.h>
+#include <hardware/pwm.h>
+#include <hardware/clocks.h>
 #include <hardware/sync.h>
 #include <pico/time.h>
 #include <pico/unique_id.h>
@@ -34,6 +36,9 @@ struct Slot {
   char text[SLOT_SIZE - 5];
 };
 static_assert(sizeof(Slot) == SLOT_SIZE, "slot size");
+
+// One note of a buzzer sound (defined up here because arduino-cli generates function prototypes above the first function)
+struct Note { uint16_t hz, ms; uint8_t duty; };
 
 // ---- flash layout ----
 //   EEPROM emulation sector (256 bytes used): 0 magic, 1 layout, 6 descriptor length (0 = none, use the built in
@@ -84,6 +89,14 @@ static uint8_t slSendAt = 0;
 
 static bool wasDtr = false;
 static bool txStuck = false;
+
+// Boot logo and "App not found" (v2.1), all decided on core 0; core 1 only draws what it is told, in order.
+#define LOGO_MS 2000        // the logo stays this long after power up
+#define APP_GONE_MS 3000    // role 2: the host has been away this long -> the message returns
+static uint8_t bootPhase = 0;       // 0 no screen, 1 the logo is up, 2 normal operation
+static uint32_t bootAt = 0;
+static bool msgShown = false;       // "App not found" is on the screen
+static uint32_t dtrLowAt = 0;       // when DTR last went low (or the start)
 
 static inline bool getBit(const uint8_t *a, uint8_t i) { return a[i >> 3] & (1 << (i & 7)); }
 static inline void setBit(uint8_t *a, uint8_t i, bool v) {
@@ -244,16 +257,21 @@ static void drawPage() {
   dqText(1, 0, t, cols);
 }
 
+// The page indicator. `fill` (v2.1) lights pages 0..current like a progress bar, otherwise only the current page.
 static void showIndicator() {
   switch (cfg.indicator) {
     case IND_LEDS:
-      for (uint8_t i = 0; i < cfg.pages; i++) digitalWrite(cfg.ledPin[i], (i == page) ^ cfg.ledLow);
+      for (uint8_t i = 0; i < cfg.pages; i++) {
+        bool lit = cfg.ledFill ? (i <= page) : (i == page);
+        digitalWrite(cfg.ledPin[i], lit ^ cfg.ledLow);
+      }
       break;
     case IND_STRIP:
-      dqStrip(page, stripLevel);
+      dqStrip(page, stripLevel, cfg.stripFill);
       break;
     case IND_SCREEN:
-      if (autoDraw()) {
+      if (autoDraw() && bootPhase != 1) {   // while the logo is up, the end of the logo draws it
+        msgShown = false;
         dqClear();
         drawPage();
       }
@@ -261,12 +279,91 @@ static void showIndicator() {
   }
 }
 
+// ---- buzzer ----
+// A small sequencer on the RP2040's PWM: a sound is a list of notes (hz 0 = silence), started by playSound() and
+// advanced from loop() by soundTick(), so nothing ever waits for a note to finish. Every GPIO can do PWM. `duty` is
+// the share of the period the pin is high: 50 is the loudest square wave, a low duty is quieter on a passive buzzer.
+
+static const Note SND_CLICK[]   = {{2000, 6, 50}};
+static const Note SND_TICK[]    = {{1500, 4, 50}};
+static const Note SND_CONFIRM[] = {{2200, 35, 10}};                       // the quiet one
+static const Note SND_BACK[]    = {{1600, 25, 50}, {1100, 35, 50}};
+static const Note SND_ERROR[]   = {{300, 80, 50}, {0, 50, 0}, {300, 80, 50}};
+static const Note SND_BOOT[]    = {{1200, 50, 50}, {1800, 50, 50}, {2400, 50, 50}};
+
+static const Note *sqNotes = NULL;
+static uint8_t sqLen = 0, sqIdx = 0;
+static uint32_t sqEndUs = 0;
+static Note sqCustom;
+
+static void buzSilence() {
+  gpio_set_function(cfg.buzPin, GPIO_FUNC_SIO);
+  gpio_set_dir(cfg.buzPin, GPIO_OUT);
+  gpio_put(cfg.buzPin, 0);
+}
+
+static void buzNote(const Note &n) {
+  if (n.hz == 0) { buzSilence(); return; }
+  uint16_t hz = n.hz < 31 ? 31 : (n.hz > 20000 ? 20000 : n.hz);
+  uint32_t clk = clock_get_hz(clk_sys);
+  float div = (float)clk / ((float)hz * 65536.0f);   // the 16 bit counter fits every note from 31 Hz up
+  if (div < 1.0f) div = 1.0f;
+  uint32_t wrap = (uint32_t)((float)clk / (div * hz));
+  wrap = wrap > 65536 ? 65535 : wrap - 1;
+  uint slice = pwm_gpio_to_slice_num(cfg.buzPin);
+  pwm_set_clkdiv(slice, div);
+  pwm_set_wrap(slice, wrap);
+  pwm_set_gpio_level(cfg.buzPin, (uint32_t)wrap * n.duty / 100);
+  gpio_set_function(cfg.buzPin, GPIO_FUNC_PWM);
+  pwm_set_enabled(slice, true);
+}
+
+static void soundStep() {
+  buzNote(sqNotes[sqIdx]);
+  sqEndUs = time_us_32() + (uint32_t)sqNotes[sqIdx].ms * 1000;
+}
+
+static void soundStop() {
+  if (!sqLen) return;
+  sqLen = 0;
+  buzSilence();
+}
+
+static void soundStart(const Note *notes, uint8_t len) {
+  if (cfg.buzPin == NONE) return;
+  sqNotes = notes;
+  sqLen = len;
+  sqIdx = 0;
+  soundStep();
+}
+
+// UI sound `id` (BS): 1 click, 2 tick, 3 confirm, 4 back, 5 error, 6 boot; 0 stops.
+static void playSound(uint8_t id) {
+  switch (id) {
+    case 0: soundStop(); break;
+    case 1: soundStart(SND_CLICK, 1); break;
+    case 2: soundStart(SND_TICK, 1); break;
+    case 3: soundStart(SND_CONFIRM, 1); break;
+    case 4: soundStart(SND_BACK, 2); break;
+    case 5: soundStart(SND_ERROR, 3); break;
+    case 6: soundStart(SND_BOOT, 3); break;
+  }
+}
+
+static void soundTick() {
+  if (!sqLen || (int32_t)(time_us_32() - sqEndUs) < 0) return;
+  if (++sqIdx >= sqLen) soundStop();
+  else soundStep();
+}
+
+// BZ: one custom tone at full volume (50 percent duty), 2000 ms at most; ms 0 stops whatever is playing.
 static void beep(uint16_t hz, uint16_t ms) {
   if (cfg.buzPin == NONE) return;
-  if (hz == 0 || ms == 0) { noTone(cfg.buzPin); return; }
-  if (hz < 31) hz = 31;
-  if (hz > 20000) hz = 20000;
-  tone(cfg.buzPin, hz, ms > 2000 ? 2000 : ms);
+  if (ms == 0) { soundStop(); return; }
+  sqCustom.hz = hz;
+  sqCustom.ms = ms > 2000 ? 2000 : ms;
+  sqCustom.duty = 50;
+  soundStart(&sqCustom, 1);
 }
 
 // ---- actions ----
@@ -284,7 +381,7 @@ static bool changePage(uint8_t n) {
   page = n;
   hostOwnsScreen = false;
   showIndicator();
-  if (cfg.buzFlags & 1) beep(2000, 30);
+  if (cfg.buzFlags & 1) playSound(1);   // click
   return true;
 }
 
@@ -512,9 +609,38 @@ static void pollSliders() {
   }
 }
 
+// ---- boot logo and "App not found" ----
+
+static void showNoApp() {
+  dqNoApp();
+  msgShown = true;
+  hostOwnsScreen = false;
+}
+
+// A host appeared (DTR high) or drew on the screen: the message goes, the normal content (or the page) takes over.
+static void hideNoApp() {
+  if (!msgShown) return;
+  msgShown = false;
+  dqClear();
+  showIndicator();
+}
+
+static void bootTick(bool dtr) {
+  if (bootPhase == 0) return;
+  uint32_t now = millis();
+  if (bootPhase == 1) {
+    if (now - bootAt < LOGO_MS) return;
+    bootPhase = 2;                                    // core 1 holds queued drawing back until its own logo timer ends
+    if (!dtr) showNoApp(); else showIndicator();
+  } else if (!dtr && !msgShown && (cfg.role & 2) && now - dtrLowAt > APP_GONE_MS) {
+    showNoApp();                                      // media display: never freeze on old information
+  }
+}
+
 static void onConnect() {
   txStuck = false;
   for (uint8_t i = 0; i < MAX_SLIDERS; i++) slSent[i] = -1;  // report every slider once
+  hideNoApp();
   emitP();
 }
 
@@ -593,6 +719,8 @@ static void cmdHello() {
   os(" rows=");
   onum(cfg.scrRows);
   os(" screens=" SCREENS_TOKEN " chip=" CHIP_NAME);
+  if (cfg.buzPin != NONE) os(" sounds=1");
+  if (cfg.scrKind != SCR_NONE) os(" boot=1");
   oeol();
 }
 
@@ -673,11 +801,20 @@ static bool needScreen() {
 // Role 1: the firmware owns the screen until the host sends TC.
 static bool screenIsHostsToDraw() { return !autoDraw() || hostOwnsScreen; }
 
+// A host command that draws is proof the host is there, whatever DTR says: "App not found" goes, and the role 2
+// "host away" timer starts again.
+static void hostDrew() {
+  dtrLowAt = millis();
+  if (msgShown) { msgShown = false; dqClear(); }
+}
+
 static void cmdText(char *cmd, char *p) {
   uint16_t a, b, c, d;
   switch (cmd[1]) {
     case 'C':
       if (!needScreen()) return;
+      msgShown = false;
+      dtrLowAt = millis();
       dqClear();
       hostOwnsScreen = true;
       ok();
@@ -688,7 +825,7 @@ static void cmdText(char *cmd, char *p) {
       if (a >= cfg.scrRows || b >= cfg.scrCols) { err("range"); return; }
       size_t n = strlen(p);
       if (n > 40) n = 40;
-      if (screenIsHostsToDraw()) dqText(a, b, p, n);
+      if (screenIsHostsToDraw()) { hostDrew(); dqText(a, b, p, n); }
       ok();
       return;
     }
@@ -696,7 +833,7 @@ static void cmdText(char *cmd, char *p) {
       if (!needScreen()) return;
       if (!parseU(nextTok(p), a) || !parseU(nextTok(p), b) || !parseU(nextTok(p), c) || !parseU(nextTok(p), d)) { err("format"); return; }
       if (a >= cfg.scrRows || b >= cfg.scrCols) { err("range"); return; }
-      if (screenIsHostsToDraw()) dqBar(a, b, c > 255 ? 255 : c, d > 100 ? 100 : d);
+      if (screenIsHostsToDraw()) { hostDrew(); dqBar(a, b, c > 255 ? 255 : c, d > 100 ? 100 : d); }
       ok();
       return;
     case 'N': {
@@ -762,6 +899,14 @@ static void handle(char *l) {
     if (cfg.buzPin == NONE) { err("nobuzzer"); return; }
     if (!parseU(nextTok(p), hz) || !parseU(nextTok(p), ms)) { err("format"); return; }
     beep(hz, ms);
+    ok();
+  } else if (!strcmp(cmd, "BS")) {
+    uint16_t id;
+    if (cfg.buzPin == NONE) { err("nobuzzer"); return; }
+    if (!(cfg.buzFlags & 2)) { err("sounds"); return; }   // UI sounds are off in the buzzer flags
+    if (!parseU(nextTok(p), id)) { err("format"); return; }
+    if (id > 6) { err("range"); return; }
+    playSound(id);
     ok();
   } else if (cmd[0] == 'T' && cmd[1] && !cmd[2]) {
     cmdText(cmd, p);
@@ -837,32 +982,63 @@ void setup() {
   initPins();
   Serial.begin(115200);         // the baud rate is ignored; the core already started USB
   usbBegin();
+  dtrLowAt = bootAt = millis();
+  if (cfg.scrKind != SCR_NONE) {
+    bootPhase = 1;                // the logo (drawn by core 1 as soon as the screen is up), then the page or the message
+    if (cfg.buzFlags & 2) playSound(6);
+  }
   showIndicator();
   if (cfg.nEnc) add_repeating_timer_us(-1000, encTick, NULL, &encTimer);
 }
 
 void loop() {
+  // The host's DTR edge first: a command that arrives in the same burst as the connection must see its effects.
+  bool dtr = Serial.dtr();
+  if (dtr != wasDtr) {
+    wasDtr = dtr;
+    if (dtr) onConnect(); else dtrLowAt = millis();
+  }
   scanKeys();
   pollEncoders();
   pollSliders();
   pollSerial();
   hidTick();
   typeTick();
+  soundTick();
+  bootTick(dtr);
   if (actDirty && millis() - actDirtyAt > ACT_FLUSH_IDLE_MS) actFlush();
-
-  bool dtr = Serial.dtr();
-  if (dtr && !wasDtr) onConnect();
-  wasDtr = dtr;
 }
 
 // Core 1: screens and the LED strip. Nothing here is ever waited for by core 0.
+static bool logoUp = false;       // the boot logo is on the screen
+static uint32_t logoUntil = 0;
+
 void setup1() {
   while (!cfgReady) delay(1);
-  if (cfg.scrKind != SCR_NONE) scrBegin(cfg);
+  if (cfg.scrKind != SCR_NONE) {
+    scrBegin(cfg);
+    if (scrOk) {
+      scrLogo(cfg);
+      logoUntil = millis() + LOGO_MS;
+      logoUp = true;
+    }
+  }
   if (cfg.indicator == IND_STRIP) wsBegin(cfg.stripPin);
 }
 
 void loop1() {
+  if (logoUp) {
+    // Everything queued meanwhile waits behind the logo, in order, except the LED strip. When the logo time is up the
+    // screen is cleared and the queue (the page, the message, or what a host drew) runs.
+    if ((int32_t)(millis() - logoUntil) < 0) {
+      DispOp o;
+      if (dqPeekOp() == OP_STRIP && dqPop(o)) dispRun(cfg, o);
+      else sleep_us(500);
+      return;
+    }
+    logoUp = false;
+    scrClear(cfg);
+  }
   DispOp o;
   if (dqPop(o)) dispRun(cfg, o);
   else sleep_us(200);

@@ -134,6 +134,7 @@ def test_hello(link):
     h = hello_fields(r)
     check(re.fullmatch(r"[0-9A-F]{8}", h.get("id", "")) is not None, "id is 8 upper case hex digits", h.get("id"))
     check(h.get("fw", "").startswith("pico-"), "fw is pico-<version>", h.get("fw"))
+    check(h.get("fw", "") >= "pico-2.1", "fw is 2.1 or newer (sounds, boot logo, fill modes)", h.get("fw"))
     check(h.get("chip") == "rp2040", "chip=rp2040", h.get("chip"))
     check(h.get("slot") == "32", "slot=32", h.get("slot"))
     check(h.get("slots") == "256", "slots=256 (8 KB of flash)", h.get("slots"))
@@ -143,7 +144,7 @@ def test_hello(link):
     keys, pages, enc = int(h["keys"]), int(h["pages"]), int(h["enc"])
     check(1 <= pages <= 8, "pages in 1..8")
     check(pages * (keys + 2 * enc) <= int(h["slots"]), "pages * (keys + 2*enc) fits in slots")
-    check(len(r) < 200, "hello line is short enough", str(len(r)))
+    check(len(r) < 250, "hello line is short enough", str(len(r)))
     r2 = link.ask("H", "OK OPENDESK")
     check(r2 == r, "a second H gives the identical line (id is stable)")
     return h
@@ -162,6 +163,11 @@ def test_descriptor_read(link, h):
     check(d["sliders"] == int(h["sliders"]), "descriptor sliders equal hello sliders")
     check(d["pages"] == int(h["pages"]), "descriptor pages equal hello pages")
     check(d["name"].replace(" ", "_") == h["name"], "descriptor name equals hello name", f"{d['name']!r} {h['name']}")
+    check(h.get("sounds") == ("1" if d["buzzer"] else None), "hello says sounds=1 exactly when a buzzer is configured",
+          f"{h.get('sounds')} {d['buzzer']}")
+    shown = d["screen"] is not None and d["screen"][0] in (1, 2, 3, 4, 5, 6, 7, 8) and str(d["screen"][0]) in h.get("screens", "").split(",")
+    check(h.get("boot") == ("1" if shown else None), "hello says boot=1 exactly when a screen is configured",
+          f"{h.get('boot')} {d['screen']}")
     r = link.ask("CR 0 64", "C 0 ")
     check(r is not None and len(r.split(" ")[2]) <= 64, "CR returns at most 32 bytes", r)
     r = link.ask("CR 191 32", "C 191")
@@ -278,7 +284,13 @@ def test_errors(link, h):
     adc = D.build(name="Adc", keys=("direct", [4, 5]), sliders=[(9, 0)])
     i2c = D.build(name="I2c", keys=("direct", [6, 7]), screen=(1, 0x3C, 4, 6))
     leds = D.build(name="Leds", keys=("direct", [4, 5]), pages=2, indicator=("leds", [6], False))
-    for name, blob in [("duplicate pin", dup), ("a pin that does not exist", illegal), ("9 pages", badpage),
+    # v2.1: no grid keys is only for a media display (role exactly 2) with at least one encoder
+    nokeys1 = D.build(name="NoKeys1", role=1, grid=(0, 0), keys=None, encoders=[(9, 10, 14, 0)])
+    nokeys3 = D.build(name="NoKeys3", role=3, grid=(0, 0), keys=None, encoders=[(9, 10, 14, 0)])
+    nokeysE = D.build(name="NoKeysE", role=2, grid=(0, 0), keys=None)
+    for name, blob in [("duplicate pin", dup), ("no keys on a deck (role 1)", nokeys1),
+                       ("no keys on a deck + media display (role 3)", nokeys3),
+                       ("no keys and no encoder on a media display", nokeysE), ("a pin that does not exist", illegal), ("9 pages", badpage),
                        ("more actions than slots", toomany), ("a slider on a digital pin", adc),
                        ("I2C pins that are not a bus pair", i2c),
                        ("one LED for two pages", leds)]:
@@ -314,6 +326,17 @@ def test_screen_commands(link, h):
     check(r is not None and r.startswith("ERR"), "TN for a page that does not exist gives ERR", r)
     r = link.ask("BZ 0 0", "")
     check(r is not None and (r == "OK" or r.startswith("ERR")), "BZ answers OK or ERR (no buzzer configured)", r)
+    if h.get("sounds") == "1":
+        for cmd in ("BS 0", "BS 1", "BS 6"):
+            r = link.ask(cmd, "")
+            check(r == "OK" or r == "ERR sounds", f"'{cmd}' answers OK (or 'ERR sounds' when UI sounds are off in the flags)", r)
+        link.ask("BS 0", "")
+    else:
+        r = link.ask("BS 1", "")
+        check(r is not None and r.startswith("ERR"), "BS without a buzzer gives ERR", r)
+    for cmd in ("BS 7", "BS x", "BS"):
+        r = link.ask(cmd, "")
+        check(r is not None and r.startswith("ERR"), f"'{cmd}' gives ERR", r)
 
 
 def test_events_while_idle(link):
@@ -356,7 +379,7 @@ def test_reconfigure(link, h0):
     test = D.build(
         name="Test Rig", role=1, grid=(2, 3), keys=("matrix", 1, [4, 5], [6, 7, 8]),
         encoders=[(9, 10, 14, 0), (15, 16, D.NONE, 3)], sliders=[(26, 1), (27, 0)],
-        pages=3, indicator=("leds", [0, 1, 21], True), buzzer=None)
+        pages=3, indicator=("leds", [0, 1, 21], True, True), buzzer=None)
     r = write_descriptor(link, test)
     check(r == "OK", "CW x N + CC with a valid CRC is accepted", r)
     r = reconnect(link)
@@ -403,6 +426,37 @@ def test_reconfigure(link, h0):
             r = link.ask(cmd, "")
             check(r is not None and r.startswith("ERR"), f"'{cmd}' gives ERR", r)
         check(read_descriptor(link) == scr, "CR reads back the screen descriptor")
+        check(h.get("sounds") == "1" and h.get("boot") == "1", "hello says sounds=1 boot=1", f"{h.get('sounds')} {h.get('boot')}")
+        r = link.ask("BS 1", "")
+        check(r is not None and r.startswith("ERR"), "BS is refused when the buzzer flags leave UI sounds off", r)
+
+    # Third stage (v2.1): a media display without grid keys: two encoders (one push button), a 20x4 character LCD on
+    # GP4/GP5, a buzzer with UI sounds, a filled WS2812 progress strip on GP22.
+    pan = D.build(name="Info Panel", role=2, grid=(0, 0), keys=None, encoders=[(9, 10, 14, 0), (15, 16, D.NONE, 3)],
+                  pages=3, indicator=("strip", 22, 3, True), screen=(4, 0x27, 20, 4, 4, 5), buzzer=(17, 3))
+    r = write_descriptor(link, pan)
+    check(r == "OK", "a keyless media display (role 2, grid 0x0, 2 encoders) with a 20x4 LCD is accepted", r)
+    r = reconnect(link)
+    if check(r is not None, "the board comes back as the keyless media display"):
+        h = hello_fields(r)
+        check((h.get("keys"), h.get("enc"), h.get("role"), h.get("pages")) == ("1", "2", "2", "3"),
+              "keys=1 (the one encoder button) enc=2 role=2 pages=3", f"{h.get('keys')} {h.get('enc')} {h.get('role')} {h.get('pages')}")
+        check((h.get("cols"), h.get("rows")) == ("20", "4"), "cols=20 rows=4", f"{h.get('cols')} {h.get('rows')}")
+        check(h.get("sounds") == "1" and h.get("boot") == "1", "hello says sounds=1 boot=1", f"{h.get('sounds')} {h.get('boot')}")
+        check(read_descriptor(link) == pan, "CR reads back the keyless descriptor")
+        for cmd in ("TC", "TW 0 0 hello", "TW 3 19 x", "TW 3 0 " + "x" * 40, "TB 3 0 20 100", "TB 2 5 15 50", "TL 100", "BS 0",
+                    "BS 1", "BS 2", "BS 3", "BS 4", "BS 5", "BS 6", "BS 0"):
+            r = link.ask(cmd, "")
+            check(r == "OK", f"'{cmd}' is acknowledged", r)
+        for cmd in ("TW 4 0 x", "TW 0 20 x", "TB 4 0 4 50", "BS 7", "BS x"):
+            r = link.ask(cmd, "")
+            check(r is not None and r.startswith("ERR"), f"'{cmd}' gives ERR", r)
+        r = link.ask("R 14", "S 14 ")
+        check(r is not None and not r.startswith("ERR"), "slot 14 (last of 3 pages x (1 + 4)) can be read", r)
+        for n in range(3):
+            r = link.ask(f"PS {n}", "P ")
+            check(r == f"P {n}", f"PS {n} works with 3 pages", r)
+        link.ask("PS 0", "P ")
 
     # Restore.
     if was_factory:

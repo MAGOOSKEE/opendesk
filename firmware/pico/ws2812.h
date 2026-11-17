@@ -1,5 +1,5 @@
 // WS2812 strip on a PIO state machine (the usual pico-sdk program: 800 kHz, 10 PIO cycles per bit). Runs on core 1.
-// Shows one lit pixel `lit` of `count`, GRB order, in a dim teal scaled by `level`.
+// Shows pixel `lit` of `count` (or, with fill, pixels 0..lit), GRB order, in a dim teal scaled by `level`.
 #pragma once
 #include <Arduino.h>
 #include "hardware/pio.h"
@@ -39,13 +39,14 @@ static bool wsBegin(uint8_t pin) {
   return true;
 }
 
-static void wsShow(uint8_t count, uint8_t lit, uint8_t level) {
+// `fill`: light pixels 0..lit (a progress bar) instead of only pixel `lit`.
+static void wsShow(uint8_t count, uint8_t lit, uint8_t level, uint8_t fill) {
   if (wsSm < 0) return;
   while ((uint32_t)(time_us_32() - wsLastUs) < 600) {}   // 280 us of low latches a frame; the FIFO may still be shifting out the last pixels
   uint8_t g = (uint16_t)0x40 * level / 255;
   uint8_t b = (uint16_t)0x30 * level / 255;
   for (uint8_t i = 0; i < count; i++) {
-    bool on = (i == lit);
+    bool on = fill ? (i <= lit) : (i == lit);
     pio_sm_put_blocking(wsPio, wsSm, ((uint32_t)(on ? g : 0) << 24) | ((uint32_t)(on ? b : 0) << 8));
   }
   wsLastUs = time_us_32();

@@ -1,10 +1,22 @@
 // Reads one descriptor per line (hex) on stdin and prints how config.h's parseDesc judges it.
-#include "../../config.h"
+// With the argument "sounds" it prints the UI sound table instead (id, then hz:ms:quiet per note).
 #include <iostream>
 #include <string>
 #include <vector>
+#include "../../config.h"
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "sounds") {
+    for (int id = 1; id <= SOUND_MAX; id++) {
+      printf("%d", id);
+      for (int k = 0; k < SOUND_LEN[id - 1]; k++) {
+        const Note &n = NOTES[SOUND_FIRST[id - 1] + k];
+        printf(" %u:%u:%u", n.hz, n.ms, n.quiet);
+      }
+      printf("\n");
+    }
+    return 0;
+  }
   std::string line;
   while (std::getline(std::cin, line)) {
     std::vector<uint8_t> b;
@@ -15,8 +27,8 @@ int main() {
       printf("ERR %s\n", why);
       continue;
     }
-    printf("OK name=%s role=%u keys=%u grid=%ux%u matrix=%u diode=%u nGrid=%u nX=%u enc=%u sl=%u pages=%u ind=%u scr=%u:%u:%ux%u buz=%u\n",
+    printf("OK name=%s role=%u keys=%u grid=%ux%u matrix=%u diode=%u nGrid=%u nX=%u enc=%u sl=%u pages=%u ind=%u scr=%u:%u:%ux%u buz=%u fill=%u buzf=%u strip=%u\n",
            c.name, c.role, c.nKeys, c.gridRows, c.gridCols, c.matrix, c.diode, c.nGrid, c.nX, c.nEnc, c.nSl, c.pages,
-           c.indicator, c.scrKind, c.scrAddr, c.scrCols, c.scrRows, c.buzPin);
+           c.indicator, c.scrKind, c.scrAddr, c.scrCols, c.scrRows, c.buzPin, c.fill, c.buzFlags, c.stripCount);
   }
 }

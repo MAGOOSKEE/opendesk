@@ -25,8 +25,10 @@ def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=()
     encoders: (a, b, button, flags); sliders: (pin, flags);
     indicator: ("none",) / ("leds", [pins], active_low) / ("strip", pin, count) / ("screen",);
     screen: (kind, *params) raw bytes after the tag; buzzer: (pin, flags)."""
-    body = tlv(1, name.encode()) + tlv(2, bytes([role])) + tlv(3, bytes(grid))
-    if keys[0] == "direct":
+    body = tlv(1, name.encode()) + tlv(2, bytes([role])) + (tlv(3, bytes(grid)) if grid is not None else b"")
+    if keys is None:
+        pass
+    elif keys[0] == "direct":
         body += tlv(4, bytes(keys[1]))
     else:
         _, diode, rows, cols = keys
@@ -38,9 +40,10 @@ def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=()
     if indicator[0] == "none":
         p = bytes([pages, 0])
     elif indicator[0] == "leds":
-        p = bytes([pages, 1] + list(indicator[1]) + [1 if indicator[2] else 0])
+        fill = indicator[3] if len(indicator) > 3 else False
+        p = bytes([pages, 1] + list(indicator[1]) + [(1 if indicator[2] else 0) | (2 if fill else 0)])
     elif indicator[0] == "strip":
-        p = bytes([pages, 2, indicator[1], indicator[2]])
+        p = bytes([pages, 2, indicator[1], indicator[2]] + ([indicator[3]] if len(indicator) > 3 else []))
     else:
         p = bytes([pages, 3])
     body += tlv(8, p)
@@ -56,7 +59,9 @@ def parse(blob: bytes) -> dict:
     """Minimal decoder: counts the things the hello line reports."""
     assert blob[:2] == b"OD" and blob[2] == 1, "not a descriptor"
     body = blob[4:4 + blob[3]]
-    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None}
+    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None,
+           "buzzer": None, "indicator": 0, "slider_pins": [], "led_pins": [], "strip": None, "grid": None,
+           "key_pins": [], "has_keys": False}
     i = 0
     while i + 2 <= len(body):
         tag, n = body[i], body[i + 1]
@@ -66,18 +71,34 @@ def parse(blob: bytes) -> dict:
             out["name"] = v.decode()
         elif tag == 2:
             out["role"] = v[0]
+        elif tag == 3:
+            out["grid"] = (v[0], v[1])
         elif tag == 4:
             out["grid_keys"] = len(v)
+            out["key_pins"] = list(v)
+            out["has_keys"] = True
         elif tag == 5:
             out["grid_keys"] = v[1] * v[2]
+            out["key_pins"] = list(v[3:])
+            out["has_keys"] = True
         elif tag == 6:
             out["encoders"].append(tuple(v))
         elif tag == 7:
             out["sliders"] += 1
+            out["slider_pins"].append(v[0])
         elif tag == 8:
             out["pages"] = v[0]
+            out["indicator"] = v[1] if len(v) > 1 else 0
+            if out["indicator"] == 1:
+                out["led_pins"] = list(v[2:-1])
+                out["fill"] = bool(v[-1] & 2)
+            elif out["indicator"] == 2:
+                out["strip"] = (v[2], v[3], v[4] if len(v) > 4 else 0)
+                out["fill"] = bool(len(v) > 4 and v[4] & 2)
         elif tag == 9:
             out["screen"] = tuple(v)
+        elif tag == 10:
+            out["buzzer"] = (v[0], v[1])
     out["keys"] = out["grid_keys"] + sum(1 for e in out["encoders"] if e[2] != NONE)
     return out
 
@@ -101,5 +122,24 @@ GOLDEN = {
         "4F4401260108 4C6364204465636B020101030201020402040508040202060409090510020708090A0E0F".replace(" ", ""),
         build(name="Lcd Deck", grid=(1, 2), keys=("direct", [4, 5]), pages=2, indicator=("strip", 6, 4),
               screen=(5, 16, 2, 7, 8, 9, 10, 14, 15)),
+    ),
+    # v2.1 (flags: LED fill is bit 1 of the LED flags byte, strip fill is an optional trailing flags byte, buzzer bit 1 = UI sounds).
+    "fill_leds": (
+        "4F440122010946696C6C204C656473020101030201020402040508060301060708030A020902",
+        build(name="Fill Leds", grid=(1, 2), keys=("direct", [4, 5]), pages=3,
+              indicator=("leds", [6, 7, 8], True, True), buzzer=(9, 2)),
+    ),
+    "fill_strip": (
+        "4F44011E010A46696C6C205374726970020101030201020402040508050402060802",
+        build(name="Fill Strip", grid=(1, 2), keys=("direct", [4, 5]), pages=4, indicator=("strip", 6, 8, 2)),
+    ),
+    "strip_plain": (
+        "4F44011D010A46696C6C2053747269700201010302010204020405080404020608",
+        build(name="Fill Strip", grid=(1, 2), keys=("direct", [4, 5]), pages=4, indicator=("strip", 6, 8)),
+    ),
+    "media": (
+        "4F44013001094D65646961205269670201020302000004000604040506000604070809000802010009060427140402030A021503",
+        build(name="Media Rig", role=2, grid=(0, 0), keys=("direct", []), encoders=[(4, 5, 6, 0), (7, 8, 9, 0)],
+              pages=1, indicator=("none",), screen=(4, 0x27, 20, 4, 2, 3), buzzer=(21, 3)),
     ),
 }

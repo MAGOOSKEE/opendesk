@@ -1,4 +1,4 @@
-"""A software model of the v2 firmware's serial protocol, used to test the test script itself
+"""A software model of the v2.1 firmware's serial protocol, used to test the test script itself
 (`python test_protocol.py --mock`) when no board is attached. It is NOT the firmware: it only mirrors what
 docs/PROTOCOL-v2.md and firmware/promicro say, so a green run against it proves the script, not the board."""
 
@@ -11,6 +11,24 @@ from descriptor import FACTORY, MAX_LEN, crc8, parse
 SLOT = 24
 SLOTS = 34
 LEGAL = set(range(0, 11)) | {14, 15, 16, 18, 19, 20, 21}
+STRIP_MAX = 16
+FW = "promicro-2.1.0"
+
+
+def screen_size(screen):
+    """(cols, rows) of the screen tuple of a descriptor (kind, params...), (0, 0) for none or unknown kinds."""
+    if not screen:
+        return 0, 0
+    kind = screen[0]
+    if kind in (1, 3):
+        return 16, 8
+    if kind == 2:
+        return 16, 4
+    if kind == 4:
+        return screen[2], screen[3]
+    if kind == 5:
+        return screen[1], screen[2]
+    return 0, 0
 
 
 class FakeSerial:
@@ -27,6 +45,8 @@ class FakeSerial:
         self.is_open = True
         self._reboot_at = 0.0
         self._lock = threading.Lock()
+        self.screen_grid = None   # list of rows of characters, for tests that look at what was drawn
+        self.played = []          # sound ids / tones the buzzer was asked for
         self._factory_slots()
 
     # ---- device model ----
@@ -55,35 +75,56 @@ class FakeSerial:
         if blob[3] != len(blob) - 4:
             return "length"
         body, i, used = blob[4:], 0, []
-        pages, leds, sliders, nkeys, nenc = 1, None, [], 0, 0
+        pages, sliders, ngrid, nenc, nbtn, role = 1, [], 0, 0, 0, 1
+        grid, indicator, screen = None, 0, None
         while i + 2 <= len(body):
             tag, n = body[i], body[i + 1]
             if i + 2 + n > len(body):
                 return "truncated"
             v = body[i + 2:i + 2 + n]
             i += 2 + n
-            if tag == 4:
+            if tag == 2 and n >= 1:
+                role = v[0]
+            elif tag == 3 and n >= 2:
+                grid = (v[0], v[1])
+            elif tag == 4:
                 used += list(v)
-                nkeys += len(v)
+                ngrid = len(v)
             elif tag == 5:
                 used += list(v[3:])
-                nkeys += v[1] * v[2]
+                ngrid = v[1] * v[2]
             elif tag == 6:
                 used += [p for p in v[:3] if p != 0xFF]
                 nenc += 1
-                nkeys += 1 if v[2] != 0xFF else 0
+                nbtn += 1 if v[2] != 0xFF else 0
             elif tag == 7:
                 used += [v[0]]
                 sliders.append(v[0])
             elif tag == 8:
                 pages = v[0]
+                indicator = v[1] if n > 1 else 0
                 if not 1 <= pages <= 8:
                     return "pages"
-                if v[1] == 1:
+                if indicator == 1:
                     leds = list(v[2:-1])
                     used += leds
                     if len(leds) != pages:
                         return "leds"
+                elif indicator == 2:
+                    count = v[3] if n >= 4 else 0
+                    if n < 4 or count < pages or count > STRIP_MAX:
+                        return "strip"
+                    used.append(v[2])
+            elif tag == 9:
+                screen = tuple(v)
+            elif tag == 10 and n >= 2:
+                used.append(v[0])
+        if ngrid == 0 and not (role == 2 and nenc >= 1):
+            return "keys"
+        if ngrid == 0 and grid not in (None, (0, 0)):
+            return "grid"
+        if indicator == 3 and screen is None:
+            return "no screen"
         for p in used:
             if p == 0xFF:
                 continue
@@ -93,21 +134,34 @@ class FakeSerial:
             return "dup pin"
         if any(p not in (18, 19, 20, 21) for p in sliders):
             return "slider pin"
-        if pages * (nkeys + 2 * nenc) > SLOTS:
+        if pages * (ngrid + nbtn + 2 * nenc) > SLOTS:
             return "slots"
         return None
+
+    def _draw(self, row, col, text):
+        for i, ch in enumerate(text):
+            if col + i < len(self.screen_grid[row]):
+                self.screen_grid[row][col + i] = ch
 
     def _handle(self, line):
         t = line.split(" ")
         c = t[0]
         cfg = self._cfg()
+        cols, rows = screen_size(cfg["screen"])
         ipp = cfg["keys"] + 2 * len(cfg["encoders"])
+        if self.screen_grid is None or len(self.screen_grid) != rows or (rows and len(self.screen_grid[0]) != cols):
+            self.screen_grid = [[" "] * cols for _ in range(rows)]
         if c == "H":
             name = cfg["name"].replace(" ", "_")
+            extra = ""
+            if cfg["buzzer"]:
+                extra += " sounds=1"
+            if rows:
+                extra += " boot=1"
             self._reply(
-                f"OK OPENDESK 2 id={self.id} name={name} fw=promicro-2.0.0 keys={cfg['keys']} pages={cfg['pages']} "
+                f"OK OPENDESK 2 id={self.id} name={name} fw={FW} keys={cfg['keys']} pages={cfg['pages']} "
                 f"enc={len(cfg['encoders'])} sliders={cfg['sliders']} slot={SLOT} slots={SLOTS} role={cfg['role']} "
-                f"cols=0 rows=0 screens=1,2,3,4,5 chip=atmega32u4")
+                f"cols={cols} rows={rows} screens=1,2,3,4,5 chip=atmega32u4{extra}")
         elif c == "R" and len(t) == 2:
             if not t[1].isdigit() or int(t[1]) >= SLOTS:
                 return self._reply("ERR index")
@@ -156,19 +210,62 @@ class FakeSerial:
                 return self._reply("ERR " + why)
             self.desc = blob
             self.page = 0
+            self.screen_grid = None
             self._reply("OK")
             self._reboot_at = time.time() + 0.3
         elif c == "CZ":
             self.desc = None
             self.page = 0
+            self.screen_grid = None
             self._reply("OK")
             self._reboot_at = time.time() + 0.3
         elif c in ("TC", "TW", "TB", "TL"):
-            self._reply("ERR noscreen")
+            if not rows:
+                return self._reply("ERR noscreen")
+            try:
+                if c == "TC":
+                    self.screen_grid = [[" "] * cols for _ in range(rows)]
+                elif c == "TW":
+                    r, k = int(t[1]), int(t[2])
+                    if r >= rows or k >= cols:
+                        return self._reply("ERR range")
+                    self._draw(r, k, " ".join(t[3:])[:40])
+                elif c == "TB":
+                    r, k, w, pct = int(t[1]), int(t[2]), int(t[3]), int(t[4])
+                    if r >= rows or k >= cols:
+                        return self._reply("ERR range")
+                    w = min(w, cols - k)
+                    filled = (w * min(pct, 100) + 50) // 100
+                    self._draw(r, k, "#" * filled + "-" * (w - filled))
+                else:
+                    if not 0 <= int(t[1]) <= 255:
+                        return self._reply("ERR format")
+            except (ValueError, IndexError):
+                return self._reply("ERR format")
+            self._reply("OK")
         elif c == "TN":
             self._reply("OK" if len(t) >= 2 and t[1].isdigit() and int(t[1]) < cfg["pages"] else "ERR range")
         elif c == "BZ":
-            self._reply("ERR nobuzzer")
+            if not cfg["buzzer"]:
+                return self._reply("ERR nobuzzer")
+            try:
+                self.played.append(("tone", int(t[1]), int(t[2])))
+            except (ValueError, IndexError):
+                return self._reply("ERR format")
+            self._reply("OK")
+        elif c == "BS":
+            if not cfg["buzzer"]:
+                return self._reply("ERR nobuzzer")
+            try:
+                sid = int(t[1])
+            except (ValueError, IndexError):
+                return self._reply("ERR range")
+            if not 0 <= sid <= 6:
+                return self._reply("ERR range")
+            if sid and not cfg["buzzer"][1] & 2:
+                return self._reply("ERR sounds")
+            self.played.append(("sound", sid))
+            self._reply("OK")
         else:
             self._reply("ERR unknown")
 

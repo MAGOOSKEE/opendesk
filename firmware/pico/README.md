@@ -15,14 +15,28 @@ text screens: SSD1306 128x64 and 128x32, SH1106, HD44780 through a PCF8574 backp
 (own drivers), and ST7789, ILI9341 and ST7735 SPI TFTs (Adafruit libraries). 256 stored actions of 32 bytes.
 Hello advertises `screens=1,2,3,4,5,6,7,8`.
 
-**Status: compiles, and the protocol and descriptor logic are tested on a PC. Nothing here has been run on a
-real Pico yet** (see "Not verified without hardware" in `SPEC-NOTES.md`).
+Protocol v2.1 additions (`docs/PROTOCOL-v2.md`, "v2.1 additions"):
+
+- **UI sounds** `BS <id>` (click, tick, confirm, back, error, boot) on the buzzer through a non blocking PWM sequencer;
+  buzzer flag bit0 clicks on page change, bit1 allows `BS`. Hello says `sounds=1` when a buzzer is configured.
+- **Fill mode** for plain LEDs (flags bit1) and the WS2812 strip (optional flags byte after the count): pages
+  0..current are lit instead of only the current one.
+- **Boot logo and "App not found"**: every screen shows the OpenDesk logo for 2 seconds after power up (bitmap on
+  OLEDs and TFTs, text on character LCDs), then the "App not found" message while no host has the port open
+  (rules for role 1 and role 2 in the spec). Hello says `boot=1` when a screen is configured.
+- **Media displays without keys**: role exactly 2, grid `0, 0`, no keys tag, at least one encoder.
+- **20x4 HD44780** (WH2004A): kinds 4 and 5 with 20 columns and 4 rows use the row addresses 0x00, 0x40, 0x14, 0x54.
+
+**Status:** protocol v2.0 was flashed and tested on a real Pico (95 checks read only, 129 with `--reconfigure`,
+and action persistence over a reboot). The v2.1 additions compile and are tested on a PC only; see "Not verified
+without hardware" in `SPEC-NOTES.md`.
 
 ## Pins
 
 | What | Pins |
 |---|---|
 | Any key, encoder, LED, buzzer, strip, LCD line | GP0-GP22 and GP26-GP28 (GP23-25 and GP29 are board internals) |
+| Buzzer | any of those pins (every RP2040 pin has PWM). A passive buzzer is driven with a square wave; keep the pin off the PWM slice of a TFT backlight pin (two pins share a slice when `(GPIO number / 2) mod 8` is the same: GP0, GP1, GP16 and GP17 are one slice) |
 | Sliders | GP26, GP27, GP28 (ADC0-2) |
 | I2C screens | the descriptor's `sda`/`scl`: a hardware pair, SCL = SDA + 1: GP0/1, 4/5, 8/9, 12/13, 16/17, 20/21 (I2C0) or GP2/3, 6/7, 10/11, 14/15, 18/19, 26/27 (I2C1). Left at 0xFF they mean GP4/GP5 |
 | TFT screens | SPI0 on **GP18 (SCK) and GP19 (MOSI)**, fixed (the descriptor names only CS, DC, RESET and backlight); nothing else may use those two |
@@ -49,7 +63,12 @@ arduino-cli compile --fqbn rp2040:rp2040:rpipico:usbstack=tinyusb --output-dir b
 `usbstack=tinyusb` (Adafruit TinyUSB) is required: it gives one USB device with a HID keyboard, HID consumer control
 and CDC serial. The result is `build/pico.ino.uf2` (and `.bin`/`.elf`).
 
-Size: **112 KB of the 2 MB flash** (5 %), **33.5 KB of the 264 KB RAM** (12 %).
+Size: **113,780 bytes of the 2 MB flash** (5 %), **33,496 bytes of the 264 KB RAM** (12 %).
+
+The boot logo comes from `firmware/common/opendesk_logo.h` (generated from the brand icon). arduino-cli builds a
+copy of the sketch folder, so a `../common` include cannot work: the sketch includes its **own copy,
+`firmware/pico/opendesk_logo.h`**, and `tests/host/run_host_tests.py` (also run by CI) fails when the two differ.
+After regenerating the logo run `cp firmware/common/opendesk_logo.h firmware/pico/opendesk_logo.h`.
 
 Without the three Adafruit libraries (no TFT support), build with `-DOD_NO_TFT`; kinds 6-8 then disappear from the
 hello `screens=` token and are ignored in descriptors:
@@ -59,7 +78,7 @@ arduino-cli compile --fqbn rp2040:rp2040:rpipico:usbstack=tinyusb \
   --build-property "compiler.cpp.extra_flags=-DOD_NO_TFT" --output-dir build firmware/pico
 ```
 
-(10 KB smaller, `screens=1,2,3,4,5`. Arduino's library finder cannot detect a missing library by itself, hence the switch.)
+(12 KB smaller, 101,336 bytes, `screens=1,2,3,4,5`. Arduino's library finder cannot detect a missing library by itself, hence the switch.)
 
 ## USB identity
 
@@ -75,10 +94,40 @@ The sketch sets the USB identity at start up (`hid.h`):
 The Pro Micro build is `1B4F:9206`; the two never clash. On Linux the udev rule in
 `packaging/linux/70-opendesk.rules` only names the Pro Micro: add a line for `2e8a:de5c` there.
 
-Note: opening the serial port at **1200 baud** reboots the Pico into its bootloader (BOOTSEL), a feature of the
-TinyUSB stack. OpenDesk opens at 115200, so it never happens by accident; do not point other tools at the port.
+Note: the 1200 baud "touch" (next section) reboots the Pico into its bootloader. OpenDesk talks at 115200, so it never
+happens by accident; do not point other tools that use 1200 baud at the port.
+
+## Bootloader from software (no BOOTSEL button): the 1200 baud touch
+
+Works with `usbstack=tinyusb`. Checked in the core source (arduino-pico 6.3.2, Adafruit TinyUSB 3.7.7:
+`Adafruit_USBD_CDC.cpp`, `tud_cdc_line_state_cb`, and `TinyUSB_Port_EnterDFU` in `ports/rp2040/Adafruit_TinyUSB_rp2040.cpp`):
+
+- **Trigger:** the host drops DTR on the first CDC port (the only one this firmware has) **while the line coding is
+  1200 baud**. The reboot happens on the *falling edge of DTR*, not on opening the port. In practice: open the port,
+  set 1200 baud (this sends SET_LINE_CODING), make sure DTR was high, then close the port or set DTR low. Data bits,
+  parity and stop bits do not matter, and nothing has to be sent. Windows drops DTR when the handle is closed;
+  with pyserial `Serial("COMn", 1200)` then `.close()` is enough; with the Rust `serialport` crate open at 1200 baud,
+  `write_data_terminal_ready(true)`, then `(false)`, then drop the port.
+- **What the firmware does:** calls `reset_usb_boot(0, 0)` (the RP2040 ROM function): the chip resets straight into the
+  ROM bootloader with both interfaces, mass storage and PICOBOOT. It does not write anything first, so a flash write
+  that is just running (up to 300 ms after the last `W`, see SPEC-NOTES item 2) is lost: wait a moment after
+  the last action write.
+- **How it shows up:** the OpenDesk USB device disappears and, within about a second, a new device appears with
+  **VID `2E8A`, PID `0003`** (product "RP2 Boot") and a **mass storage drive labelled `RPI-RP2`** (the drive letter is
+  assigned by the OS; `INFO_UF2.txt` and `INDEX.HTM` are on it). Copy the `.uf2` onto it (drag and drop, or a plain file
+  copy from the app); the board reboots into the new firmware by itself when the copy finishes and the drive vanishes.
+  The stored descriptor and actions survive (see Flash below).
+- **Not covered:** a Pico that runs a sketch without the touch (the stock one, or a build with another USB stack) and a
+  board that is hung: those still need BOOTSEL held while plugging in. If a host stack cannot do the DTR edge, an
+  alternative would be a `BL` serial command that calls `reset_usb_boot(0, 0)` (a few lines; not in the spec, not
+  implemented here).
+- Not tested on the board (the touch was verified by reading the source only: nothing on a user's board was touched).
 
 ## Flash
+
+**The prebuilt file:** CI builds it on every push. The workflow artifact is **`firmware-pico`** and holds exactly one
+file, **`pico.ino.uf2`** (path `build/out/pico.ino.uf2` in the job); a tagged release carries it as the release asset
+`pico.ino.uf2`, next to `deck.ino.hex` and `promicro.ino.hex`. The app can bundle that file.
 
 **Drag and drop** (works with any Pico): hold the BOOTSEL button while plugging the USB cable in (or press BOOTSEL
 and tap RESET). A drive called `RPI-RP2` appears; copy `build/pico.ino.uf2` onto it. The Pico reboots by itself.
@@ -107,7 +156,7 @@ what you have: a key between any pin and GND, an encoder A/B/button between thre
 ```bash
 python firmware/pico/tests/test_protocol.py --selftest   # descriptor encoder == Rust's bytes
 python firmware/pico/tests/test_protocol.py --mock       # the test script against a software model of the protocol
-python firmware/pico/tests/host/run_host_tests.py        # compiles config.h on the PC and tests the descriptor parser
+python firmware/pico/tests/host/run_host_tests.py        # compiles config.h and layout.h on the PC: descriptor parser, 20x4 LCD addresses, logo bitmaps (150 checks)
 ```
 
 (the host tests need g++, clang++ or Visual Studio Build Tools; the CI job installs g++.)
@@ -123,8 +172,10 @@ python firmware/pico/tests/test_protocol.py COM7 --reconfigure
 
 It checks the hello line, descriptor round trip with CRC, action read/write at the reported size, `PS`/`PG`, the
 `ERR` replies for bad input (bad CRC, duplicate or illegal pins, too many actions, bad hex, 640 byte lines), and with
-`--reconfigure` writes two test descriptors (a matrix with 2 encoders, 2 sliders and LED indicator on GP0/GP1/GP21, then an
-OLED on GP4/GP5 with a buzzer on GP15), checks them after the reboot, and puts your original descriptor back.
+`--reconfigure` writes three test descriptors (a matrix with 2 encoders, 2 sliders and fill mode LEDs on GP0/GP1/GP21; an
+OLED on GP4/GP5 with a buzzer on GP15; a keyless media display with 2 encoders, a 20x4 LCD on GP4/GP5, a buzzer with UI sounds
+on GP17 and a fill mode strip on GP22), checks them after the reboot, and puts your original descriptor back. It reconfigures
+the board for a few seconds: run it only on a port you named and only when the board's attached hardware may flicker and beep.
 
 ## How it is built
 
@@ -132,6 +183,8 @@ OLED on GP4/GP5 with a buzzer on GP15), checks them after the reboot, and puts y
 |---|---|
 | `pico.ino` | core 0: keys, encoders (1 kHz timer interrupt), sliders, pages, actions, serial protocol, flash storage. Core 1: `setup1`/`loop1` run the screen and strip |
 | `config.h` | storage limits, descriptor parser and pin legality checks (compiled on a PC by the host tests) |
+| `layout.h` | pure screen helpers (HD44780 row addresses, clipping, bars, the "App not found" layout, bitmap to OLED page bytes), also compiled on a PC |
+| `opendesk_logo.h` | copy of `firmware/common/opendesk_logo.h` (see Build) |
 | `hid.h` | USB identity, HID report descriptor (NKRO bitmap keyboard + consumer), report queue, typing text |
 | `display.h`, `font.h` | operation queue from core 0 to core 1, OLED/LCD drivers (no frame buffer), TFT through Adafruit GFX |
 | `ws2812.h` | WS2812 strip on a PIO state machine |

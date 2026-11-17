@@ -164,7 +164,7 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
   if (b[2] != 1) return PSTR("version");
   if (b[3] != len - 4) return PSTR("length");
 
-  bool haveGrid = false, haveScreenTag = false, haveKeys = false;
+  bool haveGrid = false, haveScreenTag = false;
   uint8_t i = 4;
   while (i + 2 <= len) {
     uint8_t tag = b[i], n = b[i + 1];
@@ -192,7 +192,6 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
         memcpy(c.kpin, v, n);
         c.matrix = 0;
         c.nGrid = n;
-        haveKeys = true;
         break;
       case 5: {  // keys, matrix
         if (n < 3) return PSTR("matrix");
@@ -207,7 +206,6 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
         c.nRows = nr;
         c.nCols = nc;
         c.nGrid = nr * nc;
-        haveKeys = true;
         break;
       }
       case 6:  // encoder

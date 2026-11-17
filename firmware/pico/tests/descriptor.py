@@ -21,12 +21,15 @@ def tlv(tag: int, value: bytes) -> bytes:
 
 def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=(), sliders=(),
           pages=1, indicator=("none",), screen=None, buzzer=None, extra=b"") -> bytes:
-    """keys: ("direct", [pins]) or ("matrix", diode, [row pins], [col pins]);
+    """keys: ("direct", [pins]) or ("matrix", diode, [row pins], [col pins]), or None for no keys tag at all;
     encoders: (a, b, button, flags); sliders: (pin, flags);
-    indicator: ("none",) / ("leds", [pins], active_low) / ("strip", pin, count) / ("screen",);
-    screen: (kind, *params) raw bytes after the tag; buzzer: (pin, flags)."""
+    indicator: ("none",) / ("leds", [pins], active_low[, fill]) / ("strip", pin, count[, fill]) / ("screen",)
+    (fill, v2.1: the LEDs or pixels 0..current are lit; a strip without the fill argument has no flags byte);
+    screen: (kind, *params) raw bytes after the tag; buzzer: (pin, flags: bit0 click, bit1 UI sounds)."""
     body = tlv(1, name.encode()) + tlv(2, bytes([role])) + tlv(3, bytes(grid))
-    if keys[0] == "direct":
+    if keys is None:
+        pass
+    elif keys[0] == "direct":
         body += tlv(4, bytes(keys[1]))
     else:
         _, diode, rows, cols = keys
@@ -38,9 +41,12 @@ def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=()
     if indicator[0] == "none":
         p = bytes([pages, 0])
     elif indicator[0] == "leds":
-        p = bytes([pages, 1] + list(indicator[1]) + [1 if indicator[2] else 0])
+        fill = len(indicator) > 3 and indicator[3]
+        p = bytes([pages, 1] + list(indicator[1]) + [(1 if indicator[2] else 0) | (2 if fill else 0)])
     elif indicator[0] == "strip":
         p = bytes([pages, 2, indicator[1], indicator[2]])
+        if len(indicator) > 3:
+            p += bytes([2 if indicator[3] else 0])
     else:
         p = bytes([pages, 3])
     body += tlv(8, p)
@@ -56,7 +62,8 @@ def parse(blob: bytes) -> dict:
     """Minimal decoder: counts the things the hello line reports."""
     assert blob[:2] == b"OD" and blob[2] == 1, "not a descriptor"
     body = blob[4:4 + blob[3]]
-    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None, "buzzer": None}
+    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None, "buzzer": None,
+           "indicator": 0}
     i = 0
     while i + 2 <= len(body):
         tag, n = body[i], body[i + 1]
@@ -76,6 +83,7 @@ def parse(blob: bytes) -> dict:
             out["sliders"] += 1
         elif tag == 8:
             out["pages"] = v[0]
+            out["indicator"] = v[1] if len(v) > 1 else 0
         elif tag == 9:
             out["screen"] = tuple(v)
         elif tag == 10:

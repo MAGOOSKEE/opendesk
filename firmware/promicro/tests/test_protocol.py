@@ -163,6 +163,12 @@ def test_descriptor_read(link, h):
     check(d["sliders"] == int(h["sliders"]), "descriptor sliders equal hello sliders")
     check(d["pages"] == int(h["pages"]), "descriptor pages equal hello pages")
     check(d["name"].replace(" ", "_") == h["name"], "descriptor name equals hello name", f"{d['name']!r} {h['name']}")
+    check(("boot" in h) == (int(h["rows"]) > 0), "boot=1 is advertised exactly when a screen is configured",
+          f"boot={h.get('boot')} rows={h['rows']}")
+    check(("sounds" in h) == (d["buzzer"] is not None), "sounds=1 is advertised exactly when a buzzer is configured",
+          f"sounds={h.get('sounds')} buzzer={d['buzzer']}")
+    if d["grid_keys"] == 0:
+        check(d["role"] == 2 and len(d["encoders"]) >= 1, "no grid keys only on a role 2 device with an encoder")
     r = link.ask("CR 0 64", "C 0 ")
     check(r is not None and len(r.split(" ")[2]) <= 64, "CR returns at most 32 bytes", r)
     r = link.ask("CR 191 32", "C 191")
@@ -276,7 +282,12 @@ def test_errors(link, h):
     toomany = D.build(name="Slots", grid=(1, 8), keys=("direct", [2, 3, 4, 5, 6, 7, 8, 9]), pages=8)
     adc = D.build(name="Adc", keys=("direct", [4, 5]), sliders=[(9, 0)])
     leds = D.build(name="Leds", keys=("direct", [4, 5]), pages=2, indicator=("leds", [6], False))
-    for name, blob in [("duplicate pin", dup), ("a pin that does not exist", illegal), ("9 pages", badpage),
+    nokeys1 = D.build(name="NoKeys", role=1, grid=(0, 0), keys=None, encoders=[(4, 5, 6, 0)])
+    nokeys3 = D.build(name="NoKeys3", role=3, grid=(0, 0), keys=None, encoders=[(4, 5, 6, 0)])
+    nokeys_noenc = D.build(name="NoEnc", role=2, grid=(0, 0), keys=None)
+    longstrip = D.build(name="Strip", pages=2, indicator=("strip", 6, 17))
+    for name, blob in [("no keys on a deck (role 1)", nokeys1), ("no keys on role 3 (exactly 2 only)", nokeys3),
+                       ("no keys and no encoder", nokeys_noenc), ("a 17 pixel strip", longstrip),("duplicate pin", dup), ("a pin that does not exist", illegal), ("9 pages", badpage),
                        ("more actions than slots", toomany), ("a slider on a digital pin", adc),
                        ("one LED for two pages", leds)]:
         bad[name] = (blob, D.crc8(blob), len(blob))
@@ -311,6 +322,41 @@ def test_screen_commands(link, h):
     check(r is not None and r.startswith("ERR"), "TN for a page that does not exist gives ERR", r)
     r = link.ask("BZ 0 0", "")
     check(r is not None and (r == "OK" or r.startswith("ERR")), "BZ answers OK or ERR (no buzzer configured)", r)
+    if (cols, rows) == (20, 4):
+        for cmd in ("TW 3 19 x", "TW 2 0 row two", "TB 3 0 20 100", "TB 2 10 10 50"):
+            r = link.ask(cmd, "")
+            check(r == "OK", f"20x4 grid: '{cmd}' is acknowledged", r)
+        for cmd in ("TW 4 0 x", "TW 0 20 x", "TB 4 0 5 5", "TB 0 20 5 5"):
+            r = link.ask(cmd, "")
+            check(r is not None and r.startswith("ERR"), f"20x4 grid: '{cmd}' is outside the grid and gives ERR", r)
+    test_sounds(link, h)
+
+
+def test_sounds(link, h):
+    print("UI sounds (BS)")
+    blob = read_descriptor(link)
+    buzzer = D.parse(blob)["buzzer"] if blob else None
+    if buzzer is None:
+        check("sounds" not in h, "no buzzer configured: no sounds token in the hello")
+        for cmd in ("BS 1", "BS 0"):
+            r = link.ask(cmd, "")
+            check(r is not None and r.startswith("ERR"), f"'{cmd}' without a buzzer gives ERR", r)
+        return
+    check(h.get("sounds") == "1", "a buzzer is configured: sounds=1 in the hello", h.get("sounds"))
+    if buzzer[1] & 2:
+        for sid in range(7):
+            r = link.ask(f"BS {sid}", "")
+            check(r == "OK", f"BS {sid} is acknowledged", r)
+            time.sleep(0.2 if sid else 0)  # let a sound finish; the firmware never blocks on it
+        link.ask("BS 0", "")
+    else:
+        r = link.ask("BS 1", "")
+        check(r is not None and r.startswith("ERR"), "UI sounds are off in the buzzer flags: BS 1 gives ERR", r)
+        r = link.ask("BS 0", "")
+        check(r == "OK", "BS 0 (stop) is still accepted", r)
+    for cmd in ("BS 7", "BS 99", "BS x", "BS", "BS -1"):
+        r = link.ask(cmd, "")
+        check(r is not None and r.startswith("ERR"), f"'{cmd}' gives ERR", r)
 
 
 def test_events_while_idle(link):
@@ -353,7 +399,7 @@ def test_reconfigure(link, h0):
     test = D.build(
         name="Test Rig", role=1, grid=(2, 3), keys=("matrix", 1, [4, 5], [6, 7, 8]),
         encoders=[(9, 10, 14, 0), (15, 16, D.NONE, 3)], sliders=[(18, 1), (19, 0)],
-        pages=3, indicator=("leds", [0, 1, 21], True), buzzer=None)
+        pages=3, indicator=("leds", [0, 1, 21], True, True), buzzer=None)   # active low, fill mode (v2.1)
     r = write_descriptor(link, test)
     check(r == "OK", "CW x N + CC with a valid CRC is accepted", r)
     r = reconnect(link)
@@ -381,6 +427,42 @@ def test_reconfigure(link, h0):
     link.events.clear()
     link.drain(0.5)
     check(not [e for e in link.events if e.startswith(("K ", "R "))], "no key or encoder events from unconnected pins")
+    check("boot" not in h and "sounds" not in h, "no screen and no buzzer: no boot= or sounds= token")
+
+    # v2.1: a media display without grid keys, a 20x4 screen and a buzzer with UI sounds. Encoder pins are inputs with
+    # pull ups (4..9 are key pins on the factory deck), the buzzer is on 21, which the factory deck does not use.
+    media = D.build(name="Media Rig", role=2, grid=(0, 0), keys=None,
+                    encoders=[(4, 5, 6, 0), (7, 8, 9, 0)], pages=1, indicator=("none",),
+                    screen=(4, 0x27, 20, 4, 2, 3), buzzer=(21, 3))
+    r = write_descriptor(link, media)
+    check(r == "OK", "v2.1: a zero key media display descriptor is accepted", r)
+    r = reconnect(link)
+    if check(r is not None, "v2.1: the board comes back"):
+        h = hello_fields(r)
+        check(h.get("name") == "Media_Rig", "v2.1: name from the descriptor", h.get("name"))
+        check((h.get("keys"), h.get("enc"), h.get("role"), h.get("cols"), h.get("rows")) == ("2", "2", "2", "20", "4"),
+              "v2.1: keys=2 (encoder buttons only) enc=2 role=2 cols=20 rows=4",
+              f"{h.get('keys')} {h.get('enc')} {h.get('role')} {h.get('cols')} {h.get('rows')}")
+        check(h.get("sounds") == "1" and h.get("boot") == "1", "v2.1: sounds=1 and boot=1 in the hello",
+              f"{h.get('sounds')} {h.get('boot')}")
+        check(read_descriptor(link) == media, "v2.1: CR reads back the media display descriptor")
+        # 1 page * (2 buttons + 4 turn slots) = 6 slots
+        r = link.ask("R 5", "S 5 ")
+        check(r is not None and not r.startswith("ERR"), "v2.1: slot 5 (last of 6 in use) can be read", r)
+        test_screen_commands(link, h)
+        # Rename: the same descriptor with another name, written with CC, shows in the hello and in CR after the reboot.
+        renamed = D.build(name="Renamed Pad 2", role=2, grid=(0, 0), keys=None,
+                          encoders=[(4, 5, 6, 0), (7, 8, 9, 0)], pages=1, indicator=("none",),
+                          screen=(4, 0x27, 20, 4, 2, 3), buzzer=(21, 3))
+        r = write_descriptor(link, renamed)
+        check(r == "OK", "v2.1: a descriptor with a new name is accepted", r)
+        r = reconnect(link)
+        if check(r is not None, "v2.1: the board comes back after the rename"):
+            h = hello_fields(r)
+            check(h.get("name") == "Renamed_Pad_2", "v2.1: the hello shows the new name (spaces as underscores)", h.get("name"))
+            blob = read_descriptor(link)
+            check(blob == renamed and D.parse(blob)["name"] == "Renamed Pad 2", "v2.1: CR returns the new name")
+            check(h.get("id") == h0.get("id"), "v2.1: the id is unchanged by a rename")
 
     # Restore.
     if was_factory:

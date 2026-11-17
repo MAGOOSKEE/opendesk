@@ -6,6 +6,7 @@ GPIO legality (0-22, 26-28), I2C pin pairs, SPI TFT pins, the 256 action limit a
     python run_host_tests.py
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,35 @@ def compile_driver(out, defs=()):
 def parse(exe, blob):
     p = subprocess.run([exe], input=blob.hex() + "\n", capture_output=True, text=True)
     return p.stdout.strip().splitlines()[0]
+
+
+def ask(exe, cmd):
+    """One text command of parse_driver.cpp (ROW, CLIP, BAR, NOAPP, COLS64 ...)."""
+    p = subprocess.run([exe], input=cmd + "\n", capture_output=True, text=True)
+    return p.stdout.strip().splitlines()[0]
+
+
+def logo_arrays(path):
+    """The byte arrays of opendesk_logo.h, parsed in Python (an independent reading of the bitmap)."""
+    src = open(path, encoding="utf-8").read()
+    out = {}
+    for name, body in re.findall(r"static const uint8_t (\w+)\[\d+\] PROGMEM = \{(.*?)\};", src, re.S):
+        out[name] = bytes(int(x, 16) for x in re.findall(r"0x[0-9A-Fa-f]{2}", body))
+    return out
+
+
+def page_bytes(bmp, w, h):
+    """SSD1306 page bytes of a row-major 1 bit bitmap: bit k of page p, column x is the pixel at (x, 8p + k)."""
+    out = bytearray()
+    for p in range(h // 8):
+        for x in range(w):
+            v = 0
+            for k in range(8):
+                y = p * 8 + k
+                if bmp[y * (w // 8) + x // 8] >> (7 - x % 8) & 1:
+                    v |= 1 << k
+            out.append(v)
+    return bytes(out)
 
 
 def main():
@@ -159,6 +189,104 @@ def main():
     expect("name too long", b(name="x" * 21), "ERR name")
     big = b(name="Big", extra=bytes([200, 100]) + bytes(100))
     expect("a descriptor close to the 192 byte limit", big, "OK name=Big")
+
+    # ---- v2.1: LED fill modes ----
+    leds_head = "OK name=Test role=1 keys=2 grid=1x2 matrix=0 diode=0 nGrid=2 nX=0 enc=0 sl=0 pages=2 ind=1 scr=0:0:0x0 buz=255 i2c=0/0/0 tft=0x0/0 "
+    expect("plain LEDs, single (flags 0)", b(pages=2, indicator=("leds", [6, 7], False)), leds_head + "ledlow=0 ledfill=0")
+    expect("plain LEDs, fill", b(pages=2, indicator=("leds", [6, 7], False, True)), leds_head + "ledlow=0 ledfill=1")
+    expect("plain LEDs, active low and fill", b(pages=2, indicator=("leds", [6, 7], True, True)), leds_head + "ledlow=1 ledfill=1")
+    strip_head = "OK name=Test role=1 keys=2 grid=1x2 matrix=0 diode=0 nGrid=2 nX=0 enc=0 sl=0 pages=3 ind=2 scr=0:0:0x0 buz=255 i2c=0/0/0 tft=0x0/0 ledlow=0 ledfill=0 "
+    expect("strip without a flags byte (v2.0): single", b(pages=3, indicator=("strip", 6, 5)), strip_head + "stripfill=0")
+    expect("strip with a flags byte, no fill", b(pages=3, indicator=("strip", 6, 5, False)), strip_head + "stripfill=0")
+    expect("strip, fill", b(pages=3, indicator=("strip", 6, 5, True)), strip_head + "stripfill=1")
+    expect("strip still needs count >= pages with a flags byte", b(pages=3, indicator=("strip", 6, 2, True)), "ERR strip")
+    expect("buzzer flags are kept (click + UI sounds)", b(buzzer=(15, 3)),
+           "OK name=Test role=1 keys=2 grid=1x2 matrix=0 diode=0 nGrid=2 nX=0 enc=0 sl=0 pages=1 ind=0 scr=0:0:0x0 buz=15 i2c=0/0/0 tft=0x0/0 ledlow=0 ledfill=0 stripfill=0 buzf=3")
+
+    # ---- v2.1: media display without grid keys ----
+    k0 = dict(name="Panel", role=2, grid=(0, 0), keys=None)
+    expect("zero keys: role 2, one encoder with a push button", b(encoders=[(9, 10, 14, 0)], **k0),
+           "OK name=Panel role=2 keys=1 grid=0x0 matrix=0 diode=0 nGrid=0 nX=1 enc=1")
+    expect("zero keys: an empty direct keys tag is the same", b(encoders=[(9, 10, 14, 0)], **{**k0, "keys": ("direct", [])}),
+           "OK name=Panel role=2 keys=1 grid=0x0 matrix=0 diode=0 nGrid=0 nX=1 enc=1")
+    expect("zero keys: two encoders, one button", b(encoders=[(9, 10, 14, 0), (15, 16, D.NONE, 3)], **k0),
+           "OK name=Panel role=2 keys=1 grid=0x0 matrix=0 diode=0 nGrid=0 nX=1 enc=2")
+    expect("zero keys: two encoders with buttons", b(encoders=[(9, 10, 14, 0), (15, 16, 17, 0)], **k0),
+           "OK name=Panel role=2 keys=2 grid=0x0 matrix=0 diode=0 nGrid=0 nX=2 enc=2")
+    expect("zero keys: encoders without any button (keys=0)", b(encoders=[(9, 10, D.NONE, 0)], **k0),
+           "OK name=Panel role=2 keys=0 grid=0x0 matrix=0 diode=0 nGrid=0 nX=0 enc=1")
+    expect("zero keys: 4 encoders with buttons, 8 pages = 8 * (4 + 8) = 96 actions",
+           b(encoders=[(0, 1, 2, 0), (3, 4, 5, 0), (6, 7, 8, 0), (9, 10, 11, 0)], pages=8, indicator=("none",), **k0),
+           "OK name=Panel role=2 keys=4")
+    expect("zero keys: with a 20x4 LCD and a strip", b(encoders=[(9, 10, 14, 0)], pages=2, indicator=("strip", 6, 4, True),
+                                                       screen=(4, 0x27, 20, 4, 4, 5), **k0),
+           "OK name=Panel role=2 keys=1 grid=0x0 matrix=0 diode=0 nGrid=0 nX=1 enc=1 sl=0 pages=2 ind=2 scr=4:39:20x4")
+    expect("zero keys on a deck (role 1) is refused", b(encoders=[(9, 10, 14, 0)], **{**k0, "role": 1}), "ERR keys")
+    expect("zero keys on a deck + media display (role 3) is refused", b(encoders=[(9, 10, 14, 0)], **{**k0, "role": 3}), "ERR keys")
+    expect("zero keys on role 0 is refused", b(encoders=[(9, 10, 14, 0)], **{**k0, "role": 0}), "ERR keys")
+    expect("zero keys without an encoder is refused", b(**k0), "ERR keys")
+    expect("zero keys, grid says 2x3", b(encoders=[(9, 10, 14, 0)], **{**k0, "grid": (2, 3)}), "ERR grid")
+    expect("grid 0x0 but one direct key", b(encoders=[(9, 10, 14, 0)], **{**k0, "keys": ("direct", [4])}), "ERR grid")
+    expect("role 2 with keys works as before", b(role=2), "OK name=Test role=2 keys=2")
+
+    # ---- v2.1: 20x4 HD44780 (WH2004A) ----
+    expect("parallel lcd 20x4", b(screen=(5, 20, 4, 6, 7, 8, 9, 10, 11)), base2 + "enc=0 sl=0 pages=1 ind=0 scr=5:0:20x4")
+    expect("parallel lcd 16x4", b(screen=(5, 16, 4, 6, 7, 8, 9, 10, 11)), base2 + "enc=0 sl=0 pages=1 ind=0 scr=5:0:16x4")
+    expect("lcd i2c 16x2 on 0x3F", b(keys=("direct", [6, 7]), screen=(4, 0x3F, 16, 2, 4, 5)), base2 + "enc=0 sl=0 pages=1 ind=0 scr=4:63:16x2")
+
+    def check_ask(label, cmd, want):
+        got = ask(exe, cmd)
+        ok = got == want
+        print(("  ok    " if ok else "  FAIL  ") + f"{label}: {cmd} -> {got}")
+        if not ok:
+            fails.append(f"{label}: {cmd}")
+            print(f"        wanted: {want}")
+
+    for cols_, row, want in [(16, 0, 0x00), (16, 1, 0x40), (20, 0, 0x00), (20, 1, 0x40), (20, 2, 0x14), (20, 3, 0x54),
+                             (16, 2, 0x10), (16, 3, 0x50), (8, 3, 0x48)]:
+        check_ask(f"HD44780 row {row} of a {cols_} column LCD", f"ROW {cols_} {row}", f"ROW 0x{want:02X}")
+    # text and bars on a 20x4 grid
+    for cmd, want in [("CLIP 20 4 0 0 20", 20), ("CLIP 20 4 3 0 40", 20), ("CLIP 20 4 3 19 5", 1), ("CLIP 20 4 3 5 10", 10),
+                      ("CLIP 20 4 0 15 10", 5), ("CLIP 20 4 4 0 5", 0), ("CLIP 20 4 0 20 5", 0), ("CLIP 20 4 2 19 1", 1),
+                      ("CLIP 16 2 1 0 40", 16), ("CLIP 16 2 2 0 1", 0), ("CLIP 20 4 1 10 0", 0)]:
+        check_ask("characters that fit", cmd, f"CLIP {want}")
+    for cmd, want in [("BAR 20 0", 0), ("BAR 20 50", 10), ("BAR 20 100", 20), ("BAR 20 250", 20), ("BAR 10 33", 3), ("BAR 10 35", 4),
+                      ("BAR 16 25", 4), ("BAR 5 10", 1), ("BAR 5 9", 0)]:
+        check_ask("filled cells of a bar", cmd, f"BAR {want}")
+
+    # ---- v2.1: "App not found" layouts ----
+    for cmd, want in [
+        ("NOAPP 20 4 0", "NOAPP n=4 sign=-1 text=0|OpenDesk|App not found|Start OpenDesk on|your computer"),
+        ("NOAPP 16 2 0", "NOAPP n=2 sign=-1 text=0|OpenDesk|App not found"),
+        ("NOAPP 16 4 0", "NOAPP n=4 sign=-1 text=0|OpenDesk|App not found|Start OpenDesk|on your computer"),
+        ("NOAPP 16 1 0", "NOAPP n=1 sign=-1 text=0|App not found"),
+        ("NOAPP 16 8 1", "NOAPP n=4 sign=0 text=3|OpenDesk|App not found|Start OpenDesk|on your computer"),   # 128x64 OLED
+        ("NOAPP 16 4 1", "NOAPP n=4 sign=-1 text=0|OpenDesk|App not found|Start OpenDesk|on your computer"),   # 128x32 OLED: no room for the sign
+        ("NOAPP 40 30 1", "NOAPP n=4 sign=11 text=14|OpenDesk|App not found|Start OpenDesk on|your computer"),  # 320x240 TFT
+        ("NOAPP 16 20 1", "NOAPP n=4 sign=6 text=9|OpenDesk|App not found|Start OpenDesk|on your computer"),    # 128x160 TFT
+    ]:
+        check_ask("App not found", cmd, want)
+
+    # ---- v2.1: the logo bitmaps and the OLED page bytes ----
+    here_logo = os.path.join(os.path.dirname(HERE), "..", "opendesk_logo.h")
+    common_logo = os.path.join(os.path.dirname(HERE), "..", "..", "common", "opendesk_logo.h")
+    same = open(here_logo, "rb").read() == open(common_logo, "rb").read()
+    print(("  ok    " if same else "  FAIL  ") + "firmware/pico/opendesk_logo.h is identical to firmware/common/opendesk_logo.h")
+    if not same:
+        print("        refresh it:  cp firmware/common/opendesk_logo.h firmware/pico/opendesk_logo.h")
+        fails.append("logo copy differs")
+    arrays = logo_arrays(common_logo)
+    arrays["OD_WARN_16"] = bytes([0x01, 0x80, 0x01, 0x80, 0x03, 0xC0, 0x03, 0xC0, 0x06, 0x60, 0x06, 0x60, 0x0D, 0xB0, 0x0D, 0xB0,
+                                  0x19, 0x98, 0x19, 0x98, 0x31, 0x8C, 0x30, 0x0C, 0x61, 0x86, 0x61, 0x86, 0xC0, 0x03, 0xFF, 0xFF])
+    for cmd, arr, w, h in [("COLS64", "OD_LOGO_64", 64, 64), ("COLS32", "OD_LOGO_32", 32, 32), ("COLSWARN", "OD_WARN_16", 16, 16)]:
+        bmp = arrays[arr]
+        got = ask(exe, cmd)
+        lit = sum(bin(x).count("1") for x in bmp)
+        want = f"{cmd} lit={lit} " + page_bytes(bmp, w, h).hex().upper()
+        ok = len(bmp) == w * h // 8 and got == want and lit > 0
+        print(("  ok    " if ok else "  FAIL  ") + f"{arr}: {w}x{h}, {lit} lit pixels, OLED page bytes equal an independent transposition")
+        if not ok:
+            fails.append(arr)
 
     # The same parser compiled without the TFT libraries must leave kinds 6-8 out, like any unknown kind.
     exe2 = os.path.join(d, "parse_driver_notft.exe" if os.name == "nt" else "parse_driver_notft")

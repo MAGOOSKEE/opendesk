@@ -13,6 +13,7 @@ SLOTS = 256
 LEGAL = set(range(0, 23)) | {26, 27, 28}
 ANALOG = (26, 27, 28)
 SCREENS = "1,2,3,4,5,6,7,8"
+FW = "pico-2.1.0"
 
 
 def i2c_bus(sda, scl):
@@ -86,19 +87,23 @@ class FakeSerial:
         if blob[3] != len(blob) - 4:
             return "length"
         body, i, used = blob[4:], 0, []
-        pages, leds, sliders, nkeys, nenc = 1, None, [], 0, 0
+        pages, leds, sliders, nkeys, nenc, role, ngrid = 1, None, [], 0, 0, 1, 0
         while i + 2 <= len(body):
             tag, n = body[i], body[i + 1]
             if i + 2 + n > len(body):
                 return "truncated"
             v = body[i + 2:i + 2 + n]
             i += 2 + n
-            if tag == 4:
+            if tag == 2 and n >= 1:
+                role = v[0]
+            elif tag == 4:
                 used += list(v)
                 nkeys += len(v)
+                ngrid += len(v)
             elif tag == 5:
                 used += list(v[3:])
                 nkeys += v[1] * v[2]
+                ngrid += v[1] * v[2]
             elif tag == 6:
                 used += [p for p in v[:3] if p != 0xFF]
                 nenc += 1
@@ -124,6 +129,15 @@ class FakeSerial:
                     used += leds
                     if len(leds) != pages:
                         return "leds"
+                elif v[1] == 2:
+                    if len(v) < 4 or not pages <= v[3] <= 64:
+                        return "strip"
+                    used.append(v[2])
+        # v2.1: no grid keys is for a media display (role exactly 2) with an encoder, nothing else
+        if ngrid == 0 and (role != 2 or nenc < 1):
+            return "keys"
+        if nkeys > 64:
+            return "keys"
         for p in used:
             if p == 0xFF:
                 continue
@@ -146,9 +160,10 @@ class FakeSerial:
             name = cfg["name"].replace(" ", "_")
             cols, rows = self._grid(cfg["screen"])
             self._reply(
-                f"OK OPENDESK 2 id={self.id} name={name} fw=pico-2.0.0 keys={cfg['keys']} pages={cfg['pages']} "
+                f"OK OPENDESK 2 id={self.id} name={name} fw={FW} keys={cfg['keys']} pages={cfg['pages']} "
                 f"enc={len(cfg['encoders'])} sliders={cfg['sliders']} slot={SLOT} slots={SLOTS} role={cfg['role']} "
-                f"cols={cols} rows={rows} screens={SCREENS} chip=rp2040")
+                f"cols={cols} rows={rows} screens={SCREENS} chip=rp2040"
+                + (" sounds=1" if cfg["buzzer"] else "") + (" boot=1" if cols else ""))
         elif c == "R" and len(t) == 2:
             if not t[1].isdigit() or int(t[1]) >= SLOTS:
                 return self._reply("ERR index")
@@ -224,6 +239,14 @@ class FakeSerial:
                 return self._reply("ERR nobuzzer")
             ok = len(t) == 3 and t[1].isdigit() and t[2].isdigit()
             self._reply("OK" if ok else "ERR format")
+        elif c == "BS":
+            if not cfg["buzzer"]:
+                return self._reply("ERR nobuzzer")
+            if not cfg["buzzer"][1] & 2:
+                return self._reply("ERR sounds")
+            if len(t) != 2 or not t[1].isdigit():
+                return self._reply("ERR format")
+            self._reply("OK" if int(t[1]) <= 6 else "ERR range")
         else:
             self._reply("ERR unknown")
 

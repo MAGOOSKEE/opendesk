@@ -150,6 +150,9 @@ jobs:
           arduino-cli compile --fqbn rp2040:rp2040:rpipico:usbstack=tinyusb --output-dir build/pico firmware/pico
           mkdir -p build/out
           cp build/pico/pico.ino.uf2 build/out/
+          ls -l build/out
+      # The app bundles this file: the workflow artifact is called `firmware-pico` and holds exactly `pico.ino.uf2`
+      # (a tagged release carries it as the asset `pico.ino.uf2`, next to deck.ino.hex and promicro.ino.hex).
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-pico

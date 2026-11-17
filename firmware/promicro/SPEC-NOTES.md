@@ -1,5 +1,7 @@
 # Notes on `docs/PROTOCOL-v2.md` from the Pro Micro firmware
 
+(Items 1-25: protocol v2.0. Items 26-41 and the section before "Not verified": the v2.1 additions.)
+
 Deviations, interpretations and open questions found while implementing the spec for the ATmega32U4
 (28 KB flash, 2.5 KB RAM, 1 KB EEPROM). Nothing in the spec file was changed. Items 1-3 deserve a decision.
 
@@ -55,7 +57,7 @@ every descriptor change, even a rename, scramble the stored actions. Hello there
     ignored, and its pins are not claimed. A page indicator of 3 on such a screen is treated as 0 (none).
 13. **I2C screens** always use pins 2 (SDA) and 3 (SCL), the fixed hardware I2C pins; the `sda`/`scl` params are
     ignored, and both pins are claimed, so a key on pin 2 or 3 together with an I2C screen is `ERR dup pin`.
-14. **`CC` rules** beyond the spec's: at most 4 encoders and 4 sliders; at least 1 key; at most 18 direct keys or
+14. **`CC` rules** beyond the spec's: at most 4 encoders and 4 sliders; at least 1 key (v2.1: none is allowed on a role 2 device with an encoder, see 32); at most 18 direct keys or
     `rows + cols <= 18` for a matrix; encoders need pins A and B; sliders only on A0-A3; LCD 8-40 columns, 1-4
     rows; I2C address 0x08-0x77; LED indicator needs exactly one pin per page; a WS2812 strip is at most 16 pixels
     (interrupts are off while a frame is sent, about 30 us per pixel) and at least `pages`. Reasons are short:
@@ -91,6 +93,90 @@ every descriptor change, even a rename, scramble the stored actions. Hello there
 24. **Hello name:** spaces in the name are sent as `_`; a real underscore therefore reads back as a space.
 25. **`CR` offsets** beyond the end give an empty chunk (see item 1); `CR` with a length above 32 is clamped to 32.
 
+## v2.1 additions (firmware `promicro-2.1.0`)
+
+Implemented from the "v2.1 additions" section of the spec (commit 604ec9e). Flash with these: **24,236 of 28,672
+bytes (84 %)**, static RAM **1,016 of 2,560 bytes (39 %)**, 1,544 bytes left for the stack. That is +2,526 B flash and
++22 B RAM over v2.0 (21,710 B / 994 B); it all fits, nothing was dropped. If flash ever gets tight, the things to drop
+first, cheapest first: the 32x32 logo (128 B; a 32 pixel screen would show no logo), the quiet PWM notes (about 250 B;
+the confirm sound would always be the 20 ms fallback), the warning sign bitmap (32 B).
+
+**Decision for you: the shared logo is copied into the sketch folder.** `arduino-cli` copies only the sketch folder to
+its build directory, so `#include "../common/opendesk_logo.h"` does not compile (tried: "No such file"). The firmware
+therefore has its own copy, `firmware/promicro/opendesk_logo.h`, and `tests/host/run_host_tests.py` fails when it
+differs from `firmware/common/opendesk_logo.h`, so CI catches a drift. After regenerating the logo:
+`cp firmware/common/opendesk_logo.h firmware/promicro/`. No change to `.github/workflows/build.yml` was needed (its
+firmware job already runs the host tests and compiles the folder).
+
+### Interpretations (implemented, please confirm)
+
+26. **`BS` replies.** `ERR nobuzzer` without a buzzer, `ERR range` for an id above 6 or a non number, `ERR sounds` when
+    the buzzer flag bit 1 is off. `BS 0` (stop) is accepted whenever a buzzer exists, even with UI sounds off, and also
+    stops a `BZ` tone. A new sound or tone replaces the one playing.
+27. **Hello tokens.** `sounds=1` whenever a buzzer is configured (even when bit 1 is off: the app has its own copy of
+    the flags and `BS` would answer `ERR sounds`). `boot=1` whenever a screen this firmware can drive is configured
+    (TFT kinds are ignored, so no `boot=1` for them).
+28. **Which flag plays what.** Bit 0 plays `click` on every page change made on the device (by a page key, or by `PS`),
+    with or without bit 1. The `boot` sound needs bit 1 and a screen (the spec: "plays with the logo"); a device without
+    a screen does nothing at boot, as the spec says.
+29. **Quiet notes.** Hardware PWM at about 10 % duty, prescaler 8, only on pins 9 and 10 (Timer1, channels A and B) and
+    pin 5 (Timer3). Every other pin plays the 20 ms fallback (pin 6 and 13 have Timer4 PWM but are not supported).
+    Plain notes use `tone()` at 50 % duty. A reduced duty only makes a passive piezo or speaker quieter; an active buzzer
+    (built in oscillator) is just on or off. `tone()` uses Timer3 as well, so pin 5 is fine: the sequencer reconfigures
+    the timer for every note.
+30. **Sequencer timing.** The main loop moves to the next note when `millis()` says the note is over, so a note is
+    1 ms accurate when the loop is fast, and longer by the length of whatever the loop was busy with (a full OLED
+    redraw is about 25 ms, see below). `click` (6 ms) and `tick` (4 ms) are the notes this affects. Nothing waits: serial,
+    keys, encoders and sliders keep running while a sound plays (shown on a fake clock in `tests/host`).
+31. **Fill mode.** LED flags bit 1 and the optional strip flags byte bit 1; other bits are ignored. A strip without
+    the byte, or with the byte 0, is single mode. A second `pages` tag in one descriptor replaces the first
+    completely, including its fill flag.
+32. **Zero key media display.** `CC` accepts grid `0,0` with no keys tag or an empty one only when the role is exactly
+    2 and at least one encoder exists; otherwise `ERR keys` (role 1, role 3, or no encoder). A grid that is not `0,0`
+    but has no keys is `ERR grid`; grid `0,0` with keys is `ERR grid`. An encoder without a button on such a device is
+    accepted (zero keys, only the turn slots). Matrix with no rows or columns is still `ERR matrix`. Slot indexing is as
+    before: input `K + 2e` is encoder `e` clockwise, with `K` counting only the push buttons.
+33. **Boot logo timing.** The logo goes up when the screen has been initialised (after about 0.1 s of LCD init) and stays
+    for 2 s, then the message or the normal content takes over. A host that draws earlier cuts it short: the first
+    `TC`, `TW` or `TB` that arrives while the logo or the message is up clears the screen and lets the host draw, because
+    otherwise a host that connects in the first two seconds would lose its first frame. Open question: if you would
+    rather hold the logo for the full 2 s, the host's drawing during that time has to be queued, which costs RAM.
+34. **Message rules.** "Host present" is `Serial.dtr()`. After the logo: DTR high, or a host seen since power up, goes
+    straight to normal content; otherwise the message appears. Role bit 2 (so also role 3, deck plus display) shows the
+    message again when DTR has been low for more than 3 s, measured from the last loop in which DTR was high, and removes
+    it when DTR returns. Role 1 only at power up: a deck that never sees a host shows the message until one comes. Normal
+    content on leaving the message is: the page indicator for a role 1 deck with the screen indicator, otherwise a
+    cleared screen. A role 2 host must therefore redraw everything after DTR returns (a fresh connection normally does).
+    USB suspend or a hung app that keeps the port open leaves DTR high, so the firmware cannot notice it.
+35. **While the logo or message is up**, page changes still update LEDs, strip and sounds; the screen's `PAGE n/N` is
+    drawn when normal content returns.
+36. **Logo size and text.** 64x64 bitmap centred on 128x64 OLEDs (SSD1306, SH1106), 32x32 centred on the 128x32 one. There
+    is no room for the word `OpenDesk` under it on either (64 of 64 pixels, 32 of 32), so no text is drawn there. Character
+    LCDs: `OpenDesk` centred on row 0 and the firmware name (`promicro-2.1.0`) centred on row 1.
+37. **"App not found" layouts.** 20x4: the four lines of the spec, centred. 16x2: the first two lines. 1 row: `App not
+    found` only. 3 rows: first two lines. **16 columns cannot hold `Start OpenDesk on` (17 characters)**, so screens with
+    fewer than 17 columns (16x4 LCDs and every OLED, whose grid is 16 wide) use `Start OpenDesk` / `on your computer`.
+    128x64: the 16x16 sign centred on top, four lines below. 128x32: the sign top left, `OpenDesk` and `App not found`
+    beside it, the other two lines below. The sign is my own 16x16 bitmap (`WARN_SIGN` in `splash.h`).
+38. **Drawing time** (computed, not measured): the 64x64 logo is 512 data bytes plus cursor commands, about 15 ms on I2C at
+    400 kHz; clearing a 128x64 OLED about 25 ms; an I2C character LCD clear 2 ms plus text. Key scanning pauses for that
+    long once (the 1 kHz encoder interrupt keeps running). Page redraws on an OLED are unchanged from v2.0.
+39. **20x4 (WH2004A).** Row start addresses come from `lcdRowAddr(cols, row)` in `config.h`: `0x00, 0x40, cols, 0x40+cols`,
+    which is `0x00, 0x40, 0x14, 0x54` for 20 columns and `0x10, 0x50` for rows 2 and 3 of a 16x4. Row 2 and 3 on a 16x2 are
+    not addressable (the commands refuse them with `ERR range`, as before). Function set `0x28` already selects the
+    2 line (multiplexed) mode that 4 line modules use. Behaviour on a real module is unverified.
+40. **Names.** A name written with `CC` is stored with the descriptor and reported by `H` (`name=`, spaces as
+    underscores) and by `CR`. A rename needs the usual `CC` reboot. No change to the format.
+41. **Firmware version** is now `promicro-2.1.0` (hello `fw=` and the second line of an LCD logo).
+
+### Proposals for the spec (not edited)
+
+- Say that `BS 0` stops any sound and is accepted without UI sounds, and name the errors (`nobuzzer`, `sounds`, `range`).
+- Say whether host drawing may cut the boot logo short (the firmware does, see 33).
+- Say which role bits repeat the message (the firmware uses bit 2).
+- The 16 column grid of the OLEDs cannot show the 17 character `Start OpenDesk on`; allow the two line variant (37).
+- A 64 pixel OLED has no room for text under a 64x64 logo; the spec's "when there is room" may as well say "never on OLED".
+
 ## Not verified without hardware
 
 Compiled and unit tested on a PC only (see below); never run on a board. Specifically unverified:
@@ -101,6 +187,11 @@ Compiled and unit tested on a PC only (see below); never run on a board. Specifi
   starting the sketch after a watchdog reset (true for the SparkFun Pro Micro and Arduino Leonardo bootloaders).
 - EEPROM timing (a full `Z` or a 192 byte `CC` is a few hundred milliseconds), first boot id generation, v1
   conversion.
+- v2.1: the whole screen side (boot logo and message on real OLEDs and LCDs, 20x4 row addresses on a real WH2004A, the
+  cost of a redraw), the buzzer (tone() and the Timer1/Timer3 PWM on a real piezo, how quiet the confirm note is, the
+  length of the 4 and 6 ms notes under load), WS2812 fill mode on a strip, and a zero key media display with real
+  encoders. The DTR based "host present" rules were not tried with a real host (Windows, macOS, Linux differ in when DTR
+  drops).
 - Real OLED and LCD init sequences (written from the datasheets and common drivers: SSD1306 charge pump,
   SH1106 column offset of 2, PCF8574 wiring P0 RS / P2 EN / P3 backlight / P4-P7 data), WS2812 timing (cycle
   counted by hand: 13 cycles high for a 1 bit, 6 for a 0 bit at 16 MHz), `tone()`, the 1 kHz encoder interrupt
@@ -112,3 +203,11 @@ against the bytes the Rust crate produces and against about 45 good and bad desc
 (`tests/host/run_host_tests.py`); the encoder decoder was simulated in Python (bounce, half step, lost samples);
 the font table was rendered and inspected; `tests/test_protocol.py` runs green against a software model
 (`--mock`). The serial test script itself has not yet talked to a real board.
+
+v2.1 on the PC (`tests/host/run_host_tests.py`, 149 checks): the descriptors Rust writes for fill, strip flags, buzzer
+flags and a zero key media display; the sound table against the spec table; the real `sounds.h` sequencer on a fake
+clock (every sound's timeline, PWM channel, frequency and duty, `BS 0`, re triggering, clamps); the real `display.h` and
+`splash.h` against a simulated HD44780 (parallel and PCF8574 backpack; 16x2, 20x4, 16x4: row addresses, text, bars,
+clipping, logo and "App not found" screens) and a simulated SSD1306 / SH1106 (the logo and the message pixel for pixel).
+The simulators encode the datasheet addresses (0x14 / 0x54 for a 20x4) separately from the firmware; a deliberate
+bug in the row address or the bitmap orientation makes 13 of the checks fail.

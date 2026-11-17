@@ -6,7 +6,8 @@
 // USB: HID keyboard (NKRO) + HID consumer control + CDC serial (115200 baud, DTR high to receive events).
 // Build: Arduino AVR core, board "Arduino Leonardo", library "HID-Project". See README.md.
 //
-// Files: config.h (EEPROM layout, descriptor parser), display.h + font.h (screens), ws2812.h (LED strip).
+// Files: config.h (EEPROM layout, descriptor parser, sound table), display.h + font.h (screens), splash.h + opendesk_logo.h
+// (boot logo, "App not found"), sounds.h (buzzer sequencer), ws2812.h (LED strip).
 
 #include <avr/wdt.h>
 #include <avr/eeprom.h>
@@ -15,6 +16,7 @@
 #include "config.h"
 #include "display.h"
 #include "ws2812.h"
+#include "splash.h"        // boot logo and "App not found" (uses opendesk_logo.h, a copy of firmware/common/opendesk_logo.h)
 
 #define DEBOUNCE_MS 5
 #define SLIDER_DEADBAND 3
@@ -40,6 +42,7 @@ static_assert(sizeof(Slot) == SLOT_SIZE, "slot size");
 // ---- state ----
 
 static Cfg cfg;
+#include "sounds.h"      // the buzzer sequencer (needs the global `cfg`)
 static uint8_t stage[DESC_MAX];   // descriptor staging buffer (CW writes here, CC commits it); also scratch at boot
 static uint8_t descLen;           // length of the active descriptor
 static bool descStored;           // false: the built in default is active
@@ -261,94 +264,40 @@ static void showIndicator() {
   }
 }
 
-// ---- buzzer: a small non blocking sequencer ----
-// A sound is one to three notes (config.h). soundPoll() runs every loop and moves on when a note is over, so key
-// scanning and the serial port never wait for a beep. Plain notes use tone() (Timer3, 50 % duty). A *quiet* note
-// uses a reduced (about 10 %) duty cycle when the buzzer pin has Timer1 or Timer3 PWM (pins 9, 10 and 5);
-// elsewhere the same note is shortened to 20 ms.
+// ---- boot logo and "App not found" (v2.1) ----
+// The logo goes up at power on for about 2 s. After that, with no host (DTR low and never seen), the screen says
+// "App not found". A deck (role 1) shows that only at power up, until a host has been seen once. A media display
+// (role bit 2) also shows it whenever DTR has been low for more than 3 s, and drops it when the host returns.
+// The message and the logo give way the moment the host draws something (TC, TW, TB) or DTR goes high.
 
-static const Note *sndSeq;      // PROGMEM sequence being played, NULL for the custom (BZ) note
-static Note sndCustom;
-static uint8_t sndIdx, sndLen;
-static bool sndOn = false;
-static uint8_t sndPwm = 0;      // PWM channel running now: 1 = OC1A, 2 = OC1B, 3 = OC3A, 0 = tone() or silence
-static uint16_t sndT0, sndMs;   // millis() at the start of the current note, and its length
+static void enterNormal() {
+  scrMode = SM_NORMAL;
+  hostOwnsScreen = false;
+  scrClear(cfg);
+  if (autoDraw()) drawPage();
+}
 
-static uint8_t pwmChannel(uint8_t pin) { return pin == 9 ? 1 : pin == 10 ? 2 : pin == 5 ? 3 : 0; }
+static void leaveSplash() { if (scrMode != SM_NORMAL) enterNormal(); }
 
-static void soundOut(uint16_t hz, uint8_t quietPwm) {  // quietPwm: PWM channel, or 0 for a plain tone
-  if (!hz) return;
-  if (quietPwm) {
-    uint16_t top = (uint16_t)(2000000UL / hz) - 1;  // prescaler 8
-    uint16_t duty = top / 10;
-    if (quietPwm == 3) {
-      TCCR3A = _BV(COM3A1) | _BV(WGM31);
-      TCCR3B = _BV(WGM33) | _BV(WGM32) | _BV(CS31);
-      ICR3 = top; OCR3A = duty; TCNT3 = 0;
-    } else {
-      TCCR1A = _BV(quietPwm == 1 ? COM1A1 : COM1B1) | _BV(WGM11);
-      TCCR1B = _BV(WGM13) | _BV(WGM12) | _BV(CS11);
-      ICR1 = top;
-      if (quietPwm == 1) OCR1A = duty; else OCR1B = duty;
-      TCNT1 = 0;
-    }
-    sndPwm = quietPwm;
-  } else {
-    tone(cfg.buzPin, hz);
+static void splashPoll(bool dtr) {
+  uint16_t now = (uint16_t)millis();
+  if (dtr) { hostSeen = true; dtrLowT0 = now; }
+  switch (scrMode) {
+    case SM_LOGO:
+      if ((uint16_t)(now - splashT0) >= 2000) {
+        if (dtr || hostSeen) enterNormal();
+        else { scrMode = SM_MSG; splashNotFound(cfg); }
+      }
+      break;
+    case SM_MSG:
+      if (dtr) enterNormal();
+      break;
+    default:
+      if (scrOk && (cfg.role & 2) && cfg.scrKind != SCR_NONE && !dtr && (uint16_t)(now - dtrLowT0) > 3000) {
+        scrMode = SM_MSG;
+        splashNotFound(cfg);
+      }
   }
-}
-
-static void soundSilence() {
-  if (sndPwm == 3) { TCCR3A = 0; TCCR3B = 0; }
-  else if (sndPwm) { TCCR1A = 0; TCCR1B = 0; }
-  sndPwm = 0;
-  noTone(cfg.buzPin);   // also drives the pin low
-}
-
-static void soundNote() {
-  Note n;
-  if (sndSeq) memcpy_P(&n, sndSeq + sndIdx, sizeof(Note)); else n = sndCustom;
-  uint8_t ch = n.quiet ? pwmChannel(cfg.buzPin) : 0;
-  if (n.quiet && !ch && n.ms > 20) n.ms = 20;
-  soundSilence();
-  soundOut(n.hz, ch);
-  sndT0 = (uint16_t)millis();
-  sndMs = n.ms;
-}
-
-static void soundStop() {
-  if (cfg.buzPin == NONE) return;
-  sndOn = false;
-  soundSilence();
-}
-
-static void soundPlay(uint8_t id) {   // 1..SOUND_MAX, 0 = stop
-  if (cfg.buzPin == NONE) return;
-  if (id == 0 || id > SOUND_MAX) { soundStop(); return; }
-  sndSeq = NOTES + pgm_read_byte(&SOUND_FIRST[id - 1]);
-  sndLen = pgm_read_byte(&SOUND_LEN[id - 1]);
-  sndIdx = 0;
-  sndOn = true;
-  soundNote();
-}
-
-static void soundTone(uint16_t hz, uint16_t ms) {   // BZ: one custom note, hz 0 = silence
-  if (cfg.buzPin == NONE) return;
-  if (hz == 0 || ms == 0) { soundStop(); return; }
-  sndCustom.hz = hz < 31 ? 31 : hz > 8000 ? 8000 : hz;
-  sndCustom.ms = ms > 2000 ? 2000 : ms;
-  sndCustom.quiet = 0;
-  sndSeq = NULL;
-  sndLen = 1;
-  sndIdx = 0;
-  sndOn = true;
-  soundNote();
-}
-
-static void soundPoll() {
-  if (!sndOn || (uint16_t)((uint16_t)millis() - sndT0) < sndMs) return;
-  if (++sndIdx < sndLen) { soundNote(); return; }
-  soundStop();
 }
 
 // ---- actions ----
@@ -680,6 +629,8 @@ static void cmdHello() {
   osP(PSTR(" rows="));
   onum(cfg.scrRows);
   osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4"));
+  if (cfg.buzPin != NONE) osP(PSTR(" sounds=1"));      // BS is understood
+  if (cfg.scrKind != SCR_NONE) osP(PSTR(" boot=1"));   // logo and "App not found"
   oeol();
 }
 
@@ -765,6 +716,7 @@ static void cmdText(char *cmd, char *p) {
   switch (cmd[1]) {
     case 'C':
       if (!needScreen()) return;
+      leaveSplash();
       scrClear(cfg);
       hostOwnsScreen = true;
       ok();
@@ -775,6 +727,7 @@ static void cmdText(char *cmd, char *p) {
       if (a >= cfg.scrRows || b >= cfg.scrCols) { err(PSTR("range")); return; }
       uint8_t n = strlen(p);
       if (n > 40) n = 40;
+      leaveSplash();
       if (screenIsHostsToDraw()) scrText(cfg, a, b, p, n);
       ok();
       return;
@@ -783,6 +736,7 @@ static void cmdText(char *cmd, char *p) {
       if (!needScreen()) return;
       if (!parseU(nextTok(p), a) || !parseU(nextTok(p), b) || !parseU(nextTok(p), c) || !parseU(nextTok(p), d)) { err(PSTR("format")); return; }
       if (a >= cfg.scrRows || b >= cfg.scrCols) { err(PSTR("range")); return; }
+      leaveSplash();
       if (screenIsHostsToDraw()) scrBar(cfg, a, b, c > 255 ? 255 : c, d > 100 ? 100 : d);
       ok();
       return;
@@ -791,7 +745,7 @@ static void cmdText(char *cmd, char *p) {
       memset(pageName[a], 0, NAME_LEN);
       for (uint8_t k = 0, o = 0; p[k] && o < NAME_LEN; k++)
         if ((uint8_t)p[k] >= 0x20 && (uint8_t)p[k] < 0x7F) pageName[a][o++] = p[k];
-      if (a == page && autoDraw() && !hostOwnsScreen) drawPage();
+      if (a == page && autoDraw() && !hostOwnsScreen && scrMode == SM_NORMAL) drawPage();
       ok();
       return;
     }
@@ -845,7 +799,14 @@ static void handle(char *l) {
     uint16_t hz, ms;
     if (cfg.buzPin == NONE) { err(PSTR("nobuzzer")); return; }
     if (!parseU(nextTok(p), hz) || !parseU(nextTok(p), ms)) { err(PSTR("format")); return; }
-    beep(hz, ms);
+    soundTone(hz, ms);
+    ok();
+  } else if (!strcmp_P(cmd, PSTR("BS"))) {
+    uint16_t id;
+    if (cfg.buzPin == NONE) { err(PSTR("nobuzzer")); return; }
+    if (!parseU(nextTok(p), id) || id > SOUND_MAX) { err(PSTR("range")); return; }
+    if (id && !(cfg.buzFlags & 2)) { err(PSTR("sounds")); return; }   // UI sounds are off; BS 0 (stop) still works
+    soundPlay(id);
     ok();
   } else if (cmd[0] == 'T' && cmd[1] && !cmd[2]) {
     cmdText(cmd, p);
@@ -920,9 +881,15 @@ void setup() {
   NKROKeyboard.begin();
   Consumer.begin();
 
+  dtrLowT0 = (uint16_t)millis();
   if (cfg.scrKind != SCR_NONE) {
     scrBegin(cfg);
-    scrClear(cfg);
+    if (scrOk) {
+      splashLogo(cfg);
+      scrMode = SM_LOGO;
+      splashT0 = (uint16_t)millis();
+      if (cfg.buzFlags & 2) soundPlay(6);  // boot sound with the logo
+    }
   }
   showIndicator();
 
@@ -937,8 +904,10 @@ void loop() {
   pollEncoders();
   pollSliders();
   pollSerial();
+  soundPoll();
 
   bool dtr = Serial.dtr();
   if (dtr && !wasDtr) onConnect();
   wasDtr = dtr;
+  splashPoll(dtr);
 }

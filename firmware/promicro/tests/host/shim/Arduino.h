@@ -7,5 +7,6 @@
 #define PSTR(s) (s)
 #define strcpy_P strcpy
 #define memcpy_P memcpy
+#define strlen_P strlen
 #define pgm_read_byte(p) (*(const uint8_t *)(p))
 #define E2END 1023

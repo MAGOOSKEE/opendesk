@@ -93,10 +93,11 @@ The firmware answers `ERR <why>` to `CC` in these cases that `Descriptor::check`
 13. **I2C:** the screen's `sda`/`scl` are honoured (400 kHz for OLEDs, 100 kHz for the PCF8574 backpack). They must be a
     pair of one hardware I2C block (see the table above), otherwise `ERR i2c pins`; the block (I2C0 or I2C1) follows from
     the pins. Left at 0xFF/0xFF: GP4/GP5.
-14. **WS2812** is driven by a PIO state machine (the usual 800 kHz program), one lit pixel in a dim teal scaled by `TL`,
-    up to 64 pixels. It uses one state machine and a few instruction slots of `pio0` or `pio1`.
-15. **Buzzer:** `tone()` from the core; `BZ` returns `OK` at once, frequency clamped to 31-20000 Hz, at most 2000 ms.
-    Beep on page change is 2000 Hz for 30 ms.
+14. **WS2812** is driven by a PIO state machine (the usual 800 kHz program), one lit pixel (v2.1 fill mode: pixels
+    0..current) in a dim teal scaled by `TL`, up to 64 pixels. It uses one state machine and a few instruction slots of
+    `pio0` or `pio1`.
+15. **Buzzer:** since v2.1 every tone comes from the firmware's own PWM sequencer (see "v2.1" below), not `tone()`.
+    `BZ` returns `OK` at once, frequency clamped to 31-20000 Hz, at most 2000 ms, 50 percent duty; `BZ <hz> 0` stops.
 16. **`id`** is a 32 bit FNV-1a hash of the chip's 64 bit unique id (`pico_get_unique_board_id`, the flash chip's id),
     the same after every reboot and reflash. Two Picos virtually never collide. The USB serial number is the full id.
 17. **`Z`** zeroes all 32 bytes of every slot (RAM is cheap; the Pro Micro only cleared 5 bytes of each), then sets the
@@ -120,11 +121,67 @@ The firmware answers `ERR <why>` to `CC` in these cases that `Descriptor::check`
     `rpipicow`, and RP2350 boards need `rpipico2`; the sketch uses nothing RP2040 specific except `chip=rp2040` and the
     flash layout.
 
+## v2.1 (sounds, fill modes, keyless media displays, boot logo, 20x4)
+
+Everything in `docs/PROTOCOL-v2.md` "v2.1 additions" is implemented. Choices the spec leaves open:
+
+24. **`BS` and the hello.** `sounds=1` is advertised whenever a buzzer is configured (the spec's wording), even when
+    bit1 of the buzzer flags is off; `BS` then answers `ERR sounds` (`ERR nobuzzer` with no buzzer, `ERR range` for an id
+    above 6, `ERR format` without a number). If the app should only offer sounds the user switched on, the cleaner
+    hello would be `sounds=1` only when bit1 is set; that is a one line change in `cmdHello`, say if you want it.
+    `BS 0` stops a sound. A new sound replaces one in progress. `BZ` and `BS` share the sequencer.
+25. **Sound table, exact:** 1 click 2000 Hz 6 ms, 2 tick 1500 Hz 4 ms, 3 confirm 2200 Hz 35 ms at **10 percent duty**
+    (the only quiet one), 4 back 1600 Hz 25 ms then 1100 Hz 35 ms, 5 error 300 Hz 80 ms / silence 50 ms / 300 Hz 80 ms,
+    6 boot 1200, 1800, 2400 Hz 50 ms each. All others are 50 percent duty (loudest on a passive buzzer; an active buzzer
+    ignores the frequency). The sequencer runs from `loop()` and uses the microsecond timer, so a 4 ms tick is 4 ms
+    to within one loop pass; the notes stretch only while a flash write (about 60 ms) stops core 0. Page change click
+    (flag bit0) is sound 1 (6 ms), no longer 2000 Hz for 30 ms. The boot sound plays at power up only when a screen
+    is configured and flag bit1 is set (the spec ties it to the logo, and says a device without a screen does nothing).
+26. **Fill modes:** plain LEDs: flags bit1 (the last byte of the tag, as before). Strip: the optional byte after
+    `count`, bit1. Both are read leniently: bit0 of the strip flags is ignored. The strip is still driven as a whole
+    frame, `TL` still scales its brightness.
+27. **Zero grid keys:** accepted when `role == 2` exactly and at least one encoder exists, with or without a keys tag
+    (an empty tag is fine); `ERR keys` in every other case (role 0, 1, 3, or no encoder). Declaring a non empty grid
+    with no keys is `ERR grid` as before. Hello `keys=` is the number of encoder push buttons (possibly 0); the grid reports as
+    `0x0`. A device with encoders without buttons and no grid has `keys=0`, which this firmware accepts.
+28. **Boot logo timing.** Core 1 draws the logo as soon as the screen answers and holds every other drawing operation
+    behind it for 2000 ms (an LCD's own initialisation, about 300 ms, comes before). Operations that core 0 queues in that
+    time (a page, the message, even a host's `TW`) run in order afterwards, so a host that connects during the logo
+    does not cut it short and loses nothing. The LED strip is not held back. A screen that does not answer at boot gets
+    no logo and no waiting.
+29. **"App not found".** *Host present* is `Serial.dtr()`, read on core 0 at the top of every loop pass, before any
+    command is parsed. At the end of the logo: no host -> the message; host -> the normal content (role 1 with a
+    screen indicator: `PAGE n/N` and the name). The message goes (clear, then the page or nothing) as soon as DTR goes
+    high. Role 1: never comes back after that, even if the host leaves. **Role 2 is taken as "bit1 set"**, so role 3
+    (deck and media display) follows the media rule too: the message returns when DTR has been low for more than 3 seconds and goes when it returns. A key
+    that changes the page on a deck that still shows the message draws the page over it (the deck has to be usable
+    without the app). A `TC`/`TW`/`TB` that arrives while the message is up counts as a host (it removes the message and
+    restarts the 3 second timer) even if DTR is low, because some terminals never raise DTR.
+30. **Layouts.** Character LCDs 20x4: the four lines of the spec from row 0 (`OpenDesk`, `App not found`,
+    `Start OpenDesk on`, `your computer`); 16x4: same lines but `Start OpenDesk` / `on your computer` (17 characters do not
+    fit 16 columns); 16x2: the first two; smaller than 13 columns: one line. Graphic screens (OLED, TFT): the same lines centred,
+    plus a 16x16 warning sign when the grid has 7 rows or more (so on a 128x64 OLED and every TFT, not on the 128x32 OLED where the four
+    lines fill the screen); the block is centred vertically. Logo: the 64x64 bitmap centred on a 128x64 OLED and the 32x32 bitmap on a
+    128x32 OLED. **A 64 pixel OLED has no room under the 64 pixel bitmap, so no word there** (spec: "when there is room");
+    on a TFT the bitmap is scaled by the largest whole factor that leaves 14 pixels for the word `OpenDesk` (3x on 240x240,
+    2x on 128x160) and the word is placed under it in 8x8 cells. LCD logo: `OpenDesk` on row 0, the firmware name and version
+    (`pico-2.1.0`) on row 1.
+31. **20x4:** kinds 4 and 5 already accepted 20x4. Rows 2 and 3 start at `cols` and `0x40 + cols`: 0x14 and 0x54 for 20
+    columns, 0x10 and 0x50 for 16 (tested on a PC in `tests/host`). Both controllers of a 40x4 are not supported (cols are
+    accepted up to 40, rows 2 and 3 of such a display would be wrong).
+32. **Shared logo header.** `#include "../common/..."` does not compile: arduino-cli builds from a copy of the sketch
+    folder. The sketch therefore carries a **copy of `firmware/common/opendesk_logo.h` in `firmware/pico/`**; the host
+    tests (run by CI) fail when the copy differs from the original. The warning sign is in `layout.h`.
+33. **1200 baud touch:** see README ("Bootloader from software"). It works with the TinyUSB stack, but the trigger is
+    DTR going low while the line coding is 1200 baud (closing the port), not opening it. **Correction to the v2.0
+    notes below and to the earlier README text, which said "opening".** A `BL` command is not needed; if a host
+    library cannot drop DTR, `reset_usb_boot(0, 0)` from a `BL` command is the alternative.
+
 ## Things in the spec that cannot be done on the Pico as written
 
 - **"CDC serial at 115200 baud (ignored on Pico)"** is true, with one trap: the TinyUSB stack reboots the Pico into
-  BOOTSEL when a host opens the port at 1200 baud. OpenDesk never does, but a generic serial monitor or a port
-  scanner that uses 1200 baud will.
+  the UF2 bootloader when the host closes (drops DTR on) the port while it is set to 1200 baud. OpenDesk never does,
+  but a generic serial monitor or a port scanner that uses 1200 baud will. The app uses it on purpose for flashing.
 - **"Stored immediately"** (`W`) is relaxed, see item 2.
 - **"The Pro Micro build id is random, the Pico's comes from the chip"**: no problem; the descriptor's `name` is the only
   per-user value.
@@ -133,20 +190,28 @@ The firmware answers `ERR <why>` to `CC` in these cases that `Descriptor::check`
 
 ## Not verified without hardware
 
-Compiled with arduino-cli (arduino-pico 6.3.2, Adafruit GFX 1.13.0, ST7735 and ST7789 1.12.0, ILI9341 1.7.0: no warnings from this
-code) and tested on a PC only; never run on a board. Specifically unverified:
+**v2.0** ran on a real Pico (flashed, `tests/test_protocol.py COM8` 95 checks, 129 with `--reconfigure`, action persistence
+over a reboot; no screen, encoder, slider, buzzer or strip was attached then). **The v2.1 firmware has not been flashed
+or run**; it compiles (arduino-cli, arduino-pico 6.3.2, Adafruit GFX 1.13.0, ST7735 and ST7789 1.12.0, ILI9341 1.7.0, no warnings
+from this code) and is tested on a PC only. Specifically unverified:
 
-- USB enumeration of the composite device after the detach/attach at start-up, Windows/macOS/Linux behaviour of the 224 bit
-  NKRO keyboard report, the consumer report, `Serial.dtr()`, the output guard with a stalled host.
-- The flash writes (`flash_range_erase`/`program` with core 1 parked, from `loop()`), the first-boot format, the reboot
-  after `CC`, reading the action area through the XIP window.
 - All screen drivers on real hardware: OLED and LCD init sequences (ported from the Pro Micro code, itself written from
-  datasheets), the TFT libraries on core 1, I2C pin selection through `Wire`/`Wire1`.
-- The PIO WS2812 program (the stock pico-sdk program words) and `tone()` on a chosen GPIO.
-- The encoder decoder on real encoders (simulated in Python for the Pro Micro), matrix scanning with real diodes, ADC noise.
+  datasheets), the TFT libraries on core 1, I2C pin selection through `Wire`/`Wire1`, the logo and "App not found" drawing
+  (the bitmap transposition is checked on a PC against an independent implementation, the pixels on a screen are not),
+  the 20x4 row addresses on a WH2004A (the address math is tested, the glass is not).
+- The PWM sequencer on a real buzzer: note timing, the 10 percent duty confirm, the boot jingle. Only checked by reading
+  the pico-sdk PWM calls.
+- The PIO WS2812 program (the stock pico-sdk program words) and the fill mode on a real strip.
+- The 1200 baud touch (source reading only, see README), the DTR edge timing of the "App not found" rules with real hosts
+  (Windows closing the port drops DTR; a host that never raises DTR is treated as absent), the timing of a host that
+  connects during the 2 second logo.
+- NKRO typing on a host, the encoder decoder on real encoders, matrix scanning with real diodes, ADC noise, a zero key
+  device with real encoders.
 
-What was verified: the sketch compiles with and without `-DOD_NO_TFT` (112,340 B flash / 33,548 B RAM and 101,408 B / 33,080 B);
-`config.h` is compiled on a PC and checked against the bytes the Rust crate produces and 80+ good and bad descriptors
-(`tests/host/run_host_tests.py`, including the Pico pin set, I2C pairs, TFT pins and the 256 action limit);
-`tests/test_protocol.py --selftest` and `--mock --reconfigure` run green (129 checks against a software model of the
-protocol: the test script itself has not yet talked to a real board).
+What was verified: the sketch compiles with and without `-DOD_NO_TFT` (113,780 B flash / 33,496 B RAM and 101,336 B / 33,044 B);
+`config.h` and `layout.h` are compiled on a PC and checked against the bytes the Rust crate produces and 150 checks
+(`tests/host/run_host_tests.py`: good and bad descriptors including fill flags and keyless displays, the Pico pin set, I2C pairs,
+TFT pins, the 256 action limit, HD44780 row addresses 16x2 / 20x4 / 16x4, text clipping and bars on a 20x4 grid, the "App not found"
+layouts, the logo bitmaps against an independent transposition, and that the logo header copy matches `firmware/common`);
+`tests/test_protocol.py --selftest` and `--mock --reconfigure` run green (171 checks against a software model of the protocol,
+now including `BS`, fill modes and a keyless 20x4 media display).

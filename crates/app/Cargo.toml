@@ -1,0 +1,29 @@
+[package]
+name = "opendesk"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+description = "OpenDesk: unified control software for macro decks and mixers"
+license-file = "../../LICENSE"
+
+[[bin]]
+name = "opendesk"
+path = "src/main.rs"
+
+[dependencies]
+opendesk-device = { path = "../opendesk-device" }
+slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
+tray-icon = { version = "0.21", default-features = false }
+auto-launch = "0.5"
+single-instance = "0.3"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+sha2 = "0.10"
+base64 = "0.22"
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[build-dependencies]
+slint-build = "1"
+embed-resource = "3"

@@ -1,0 +1,135 @@
+//! What a "PC" key can do. Runs on its own thread so a slow program never freezes the window or the deck.
+
+use crate::config::ObsSettings;
+use crate::obs::{self, Obs};
+use std::sync::mpsc::{self, Sender};
+
+pub struct Kind {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Placeholder for the argument box. Empty means the action takes no argument.
+    pub hint: &'static str,
+}
+
+pub const KINDS: &[Kind] = &[
+    Kind { id: "launch", label: "Open program, folder or link", hint: "Path or web address" },
+    Kind { id: "obs.scene", label: "OBS: switch scene", hint: "Scene name" },
+    Kind { id: "obs.record", label: "OBS: start / stop recording", hint: "" },
+    Kind { id: "obs.stream", label: "OBS: start / stop streaming", hint: "" },
+    Kind { id: "obs.mute", label: "OBS: mute / unmute an input", hint: "Input name, for example Mic/Aux" },
+    Kind { id: "obs.replay", label: "OBS: save replay buffer", hint: "" },
+    Kind { id: "obs.vcam", label: "OBS: start / stop virtual camera", hint: "" },
+];
+
+pub fn kind_index(id: &str) -> usize {
+    KINDS.iter().position(|k| k.id == id).unwrap_or(0)
+}
+
+pub fn describe(kind: &str, arg: &str) -> String {
+    let label = KINDS.iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not set");
+    if arg.trim().is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({})", arg.trim())
+    }
+}
+
+pub enum Job {
+    Run { kind: String, arg: String },
+    Settings(ObsSettings),
+    TestObs,
+}
+
+/// What the runner reports back to the window.
+pub enum Report {
+    Done(String),
+    Failed(String),
+    /// Result of connecting to OBS: connected or not, and a message.
+    Obs(bool, String),
+}
+
+pub fn spawn(notify: impl Fn(Report) + Send + 'static, initial: ObsSettings) -> Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    std::thread::spawn(move || {
+        let mut settings = initial;
+        let mut client: Option<Obs> = None;
+        while let Ok(job) = rx.recv() {
+            match job {
+                Job::Settings(s) => {
+                    settings = s;
+                    client = None;
+                }
+                Job::TestObs => {
+                    client = None;
+                    match Obs::connect(&settings) {
+                        Ok(c) => {
+                            client = Some(c);
+                            notify(Report::Obs(true, format!("Connected to OBS on {}:{}", settings.host, settings.port)));
+                        }
+                        Err(e) => notify(Report::Obs(false, e)),
+                    }
+                }
+                Job::Run { kind, arg } if kind == "launch" => match launch(&arg) {
+                    Ok(()) => notify(Report::Done(format!("Opened {}", arg.trim()))),
+                    Err(e) => notify(Report::Failed(e)),
+                },
+                Job::Run { kind, arg } if kind.starts_with("obs.") => {
+                    let result = run_obs(&mut client, &settings, &kind, &arg);
+                    match result {
+                        Ok(m) => {
+                            notify(Report::Obs(true, "Connected to OBS".into()));
+                            notify(Report::Done(m));
+                        }
+                        Err(e) => {
+                            client = None;
+                            notify(Report::Obs(false, e.clone()));
+                            notify(Report::Failed(e));
+                        }
+                    }
+                }
+                Job::Run { .. } => notify(Report::Failed("This key has no PC action yet.".into())),
+            }
+        }
+    });
+    tx
+}
+
+/// Uses the open connection, and reconnects once if OBS was restarted in the meantime.
+fn run_obs(client: &mut Option<Obs>, settings: &ObsSettings, kind: &str, arg: &str) -> Result<String, String> {
+    if let Some(c) = client.as_mut() {
+        if let Ok(m) = obs::run(c, kind, arg) {
+            return Ok(m);
+        }
+        *client = None;
+    }
+    let mut c = Obs::connect(settings)?;
+    let r = obs::run(&mut c, kind, arg);
+    if r.is_ok() {
+        *client = Some(c);
+    }
+    r
+}
+
+/// Opens a program, folder or web address the way the Run box would.
+pub fn launch(cmd: &str) -> Result<(), String> {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return Err("Nothing to open. Enter a program, folder or web address.".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .raw_arg(format!("/C start \"\" {cmd}"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        std::process::Command::new(opener).arg(cmd).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+}

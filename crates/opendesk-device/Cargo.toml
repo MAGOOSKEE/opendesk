@@ -1,0 +1,9 @@
+[package]
+name = "opendesk-device"
+version = "0.1.0"
+edition = "2021"
+description = "Serial protocol for OpenDesk devices"
+license-file = "../../LICENSE"
+
+[dependencies]
+serialport = { version = "4", default-features = false }

@@ -1,0 +1,185 @@
+//! Minimal obs-websocket v5 client (OBS 28 and newer have the server built in).
+//! Protocol: https://github.com/obsproject/obs-websocket/blob/master/docs/generated/protocol.md
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::HeaderValue;
+use tungstenite::{Message, WebSocket};
+
+use crate::config::ObsSettings;
+
+pub struct Obs {
+    ws: WebSocket<TcpStream>,
+    next_id: u64,
+}
+
+/// `base64(sha256(base64(sha256(password + salt)) + challenge))`
+pub fn auth_string(password: &str, salt: &str, challenge: &str) -> String {
+    let secret = B64.encode(Sha256::digest(format!("{password}{salt}")));
+    B64.encode(Sha256::digest(format!("{secret}{challenge}")))
+}
+
+impl Obs {
+    pub fn connect(s: &ObsSettings) -> Result<Obs, String> {
+        let addr = (s.host.as_str(), s.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Bad OBS address: {e}"))?
+            .next()
+            .ok_or("Bad OBS address")?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|_| "Could not reach OBS. Is it running with the WebSocket server enabled?".to_string())?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_nodelay(true);
+
+        let mut req = format!("ws://{}:{}", s.host, s.port).into_client_request().map_err(|e| e.to_string())?;
+        req.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static("obswebsocket.json"));
+        let (ws, _) = tungstenite::client(req, stream).map_err(|e| format!("OBS handshake failed: {e}"))?;
+        let mut obs = Obs { ws, next_id: 1 };
+
+        // Hello (op 0), then Identify (op 1), then Identified (op 2).
+        let hello = obs.read_json()?;
+        if hello["op"] != 0 {
+            return Err("Unexpected reply from OBS".into());
+        }
+        let mut identify = json!({"rpcVersion": 1, "eventSubscriptions": 0});
+        if let Some(a) = hello["d"].get("authentication").filter(|a| !a.is_null()) {
+            if s.password.is_empty() {
+                return Err("OBS needs a password. Enter it in Integrations.".into());
+            }
+            let salt = a["salt"].as_str().unwrap_or_default();
+            let challenge = a["challenge"].as_str().unwrap_or_default();
+            identify["authentication"] = json!(auth_string(&s.password, salt, challenge));
+        }
+        obs.send(json!({"op": 1, "d": identify}))?;
+        let reply = obs.read_json().map_err(|_| "OBS rejected the password.".to_string())?;
+        if reply["op"] != 2 {
+            return Err("OBS rejected the password.".into());
+        }
+        Ok(obs)
+    }
+
+    fn send(&mut self, v: Value) -> Result<(), String> {
+        self.ws.send(Message::Text(v.to_string())).map_err(|e| e.to_string())
+    }
+
+    fn read_json(&mut self) -> Result<Value, String> {
+        loop {
+            match self.ws.read().map_err(|e| e.to_string())? {
+                Message::Text(t) => return serde_json::from_str(&t).map_err(|e| e.to_string()),
+                Message::Close(_) => return Err("OBS closed the connection".into()),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn request(&mut self, ty: &str, data: Value) -> Result<Value, String> {
+        let id = format!("od{}", self.next_id);
+        self.next_id += 1;
+        self.send(json!({"op": 6, "d": {"requestType": ty, "requestId": id, "requestData": data}}))?;
+        loop {
+            let v = self.read_json()?;
+            if v["op"] == 7 && v["d"]["requestId"] == id.as_str() {
+                let st = &v["d"]["requestStatus"];
+                if st["result"] == true {
+                    return Ok(v["d"]["responseData"].clone());
+                }
+                return Err(st["comment"].as_str().unwrap_or("OBS refused the request").to_string());
+            }
+        }
+    }
+}
+
+/// Maps a key action to an OBS request.
+pub fn run(obs: &mut Obs, kind: &str, arg: &str) -> Result<String, String> {
+    match kind {
+        "obs.scene" => {
+            obs.request("SetCurrentProgramScene", json!({"sceneName": arg}))?;
+            Ok(format!("OBS scene: {arg}"))
+        }
+        "obs.record" => {
+            let r = obs.request("ToggleRecord", json!({}))?;
+            Ok(if r["outputActive"] == true { "OBS recording started" } else { "OBS recording stopped" }.into())
+        }
+        "obs.stream" => {
+            let r = obs.request("ToggleStream", json!({}))?;
+            Ok(if r["outputActive"] == true { "OBS streaming started" } else { "OBS streaming stopped" }.into())
+        }
+        "obs.mute" => {
+            let r = obs.request("ToggleInputMute", json!({"inputName": arg}))?;
+            Ok(if r["inputMuted"] == true { format!("{arg} muted") } else { format!("{arg} unmuted") })
+        }
+        "obs.replay" => {
+            obs.request("SaveReplayBuffer", json!({}))?;
+            Ok("OBS replay saved".into())
+        }
+        "obs.vcam" => {
+            let r = obs.request("ToggleVirtualCam", json!({}))?;
+            Ok(if r["outputActive"] == true { "OBS virtual camera on" } else { "OBS virtual camera off" }.into())
+        }
+        _ => Err(format!("Unknown OBS action {kind}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use tungstenite::handshake::server::{Request, Response};
+
+    #[test]
+    fn auth_matches_protocol_docs() {
+        // Example from the obs-websocket protocol documentation.
+        assert_eq!(
+            auth_string(
+                "supersecretpassword",
+                "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=",
+                "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY="
+            ),
+            "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4="
+        );
+    }
+
+    /// A tiny fake OBS: Hello with auth, Identify check, then answers one request.
+    #[test]
+    fn talks_to_a_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept_hdr(sock, |req: &Request, mut resp: Response| {
+                assert_eq!(req.headers().get("Sec-WebSocket-Protocol").unwrap(), "obswebsocket.json");
+                resp.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static("obswebsocket.json"));
+                Ok(resp)
+            })
+            .unwrap();
+            let (salt, challenge) = ("saltsalt", "challenge");
+            ws.send(Message::Text(
+                json!({"op":0,"d":{"obsWebSocketVersion":"5.5.0","rpcVersion":1,
+                    "authentication":{"challenge":challenge,"salt":salt}}})
+                .to_string(),
+            ))
+            .unwrap();
+            let id: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(id["d"]["authentication"], auth_string("pw", salt, challenge));
+            ws.send(Message::Text(json!({"op":2,"d":{"negotiatedRpcVersion":1}}).to_string())).unwrap();
+            let req: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(req["d"]["requestType"], "ToggleRecord");
+            ws.send(Message::Text(
+                json!({"op":7,"d":{"requestType":"ToggleRecord","requestId":req["d"]["requestId"],
+                    "requestStatus":{"result":true,"code":100},"responseData":{"outputActive":true}}})
+                .to_string(),
+            ))
+            .unwrap();
+        });
+        let s = ObsSettings { host: "127.0.0.1".into(), port, password: "pw".into() };
+        let mut obs = Obs::connect(&s).unwrap();
+        assert_eq!(run(&mut obs, "obs.record", "").unwrap(), "OBS recording started");
+        server.join().unwrap();
+    }
+}

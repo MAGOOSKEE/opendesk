@@ -1,0 +1,66 @@
+# OpenDesk
+
+One open source app for macro decks and mixers on Windows, macOS and Linux. Build the hardware, flash it,
+and set every key from a desktop app. No cloud, no account.
+
+- Keys are real USB keyboard keys, so shortcuts, media keys and typed text work even when OpenDesk is closed.
+- **PC actions** run while OpenDesk sits in the tray: open programs, folders and links, and control **OBS**.
+- The key map lives on the device itself (EEPROM), so you can move the deck between computers.
+
+## Status
+
+Early. Everything here was built and tested on **Windows 10/11 with a Pro Micro (ATmega32U4) deck of 15 keys**.
+macOS and Linux builds come from CI and are **untested on real hardware**.
+
+| Platform | Download | Notes |
+|---|---|---|
+| Windows | `OpenDesk-<version>-windows-x86_64.zip` | Tested. |
+| Linux x86_64 | `OpenDesk-<version>-linux-x86_64.tar.gz` | Copy `70-opendesk.rules` to `/etc/udev/rules.d/` so you can open the serial port. The tray icon needs GTK 3 and AppIndicator. |
+| macOS | `OpenDesk-<version>-macos-universal.zip` | Not signed: right click, Open the first time. |
+
+## Build the deck
+
+Hardware: a Pro Micro (5 V, 16 MHz) with each key wired between a pin and GND. The pin order is in
+[`firmware/deck/deck.ino`](firmware/deck/deck.ino) (`PINS`).
+
+```
+arduino-cli core install arduino:avr
+arduino-cli lib install "HID-Project"
+arduino-cli compile --fqbn arduino:avr:leonardo --build-property build.vid=0x1B4F --build-property build.pid=0x9206 --build-property 'build.usb_product="OpenDesk"' --output-dir build firmware/deck
+arduino-cli upload -p <port> --fqbn arduino:avr:leonardo --input-dir build
+```
+
+The factory map is F13 to F24 on keys 1 to 12 and play/pause, previous, next on keys 13 to 15. Flashing
+replaces whatever firmware was on the board; it cannot be read back.
+
+## OBS
+
+In OBS open **Tools > WebSocket Server Settings** and enable the server, then enter the port and password in
+OpenDesk under **Integrations**. Give a key the **PC** action and pick what it does.
+
+## Discord
+
+Use Discord's own keybinds today: in Discord open **Settings > Keybinds**, assign Toggle Mute and Toggle
+Deafen to F13 and F14, then give two keys those shortcuts. A direct integration with live mute status is planned.
+
+## Build from source
+
+Needs Rust (stable). On Linux install `libxkbcommon-dev libwayland-dev libfontconfig1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev`.
+
+```
+cargo run -p opendesk
+```
+
+The protocol is in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+
+## Roadmap
+
+- Raspberry Pi Pico firmware with rotary encoders (with buttons) for mixer controls, a buzzer for sound effects,
+  and a plug-in LCD module for common display types.
+- Direct Discord integration (mute and deafen state on the key).
+- Profiles and per-app profile switching, import and export.
+- Installer and signed builds.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE). Free for personal and other non-commercial use.

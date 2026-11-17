@@ -32,8 +32,9 @@
 #define EE_SLOTS_ADDR 8
 #define EE_MAGIC 0xD3
 
-// Keys 10-12 are wired to pins 15, 16, 14 (in that order) on this deck.
-const uint8_t PINS[KEY_COUNT] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 14, A0, A1, A2};
+// Keys 10-12 are wired to pins 16, 14, 15 (in that order) on this deck. Measured by pressing the keys in
+// physical order and reading which index fired (crates/opendesk-device/examples/watch_keys.rs).
+const uint8_t PINS[KEY_COUNT] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 14, 15, A0, A1, A2};
 const uint8_t DEBOUNCE_MS = 5;
 
 struct Slot {

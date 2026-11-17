@@ -10,6 +10,9 @@ pub enum Cmd {
     Write { dev: String, slot: usize, action: Action },
     Reset(String),
     SetPage { dev: String, page: usize },
+    WriteDescriptor { dev: String, desc: Descriptor },
+    FactoryDescriptor(String),
+    ScreenTest(String),
 }
 
 /// Everything the window needs to show a deck that just connected.
@@ -32,6 +35,10 @@ pub enum Msg {
     Saved(String, usize),
     ResetDone(String, Vec<Action>),
     Failed(String),
+    /// Something worth telling the user that is not an error.
+    Notice(String),
+    /// Internal: the deck was told to restart and will disconnect.
+    Rebooting(String),
 }
 
 fn load(d: &mut Deck) -> Result<Found, Error> {
@@ -144,6 +151,27 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             let id = dev.clone();
             run_on(decks, &id, tx, move |d| d.set_page(page).map(|_| Msg::Page(dev, page)));
         }
+        Cmd::WriteDescriptor { dev, desc } => {
+            let id = dev.clone();
+            run_on(decks, &id, tx, move |d| d.write_descriptor(&desc).map(|_| Msg::Rebooting(dev)));
+        }
+        Cmd::FactoryDescriptor(dev) => {
+            let id = dev.clone();
+            run_on(decks, &id, tx, move |d| d.factory_reset_descriptor().map(|_| Msg::Rebooting(dev)));
+        }
+        Cmd::ScreenTest(dev) => {
+            let id = dev.clone();
+            run_on(decks, &id, tx, move |d| {
+                for p in 0..d.caps.pages {
+                    d.page_name(p, &format!("Page {}", p + 1))?;
+                }
+                d.text_clear()?;
+                d.text_write(0, 0, "OpenDesk")?;
+                d.text_write(1, 0, "Screen test")?;
+                d.text_bar(3, 0, d.caps.cols.clamp(4, 16), 60)?;
+                Ok(Msg::Notice("Test text sent to the screen.".into()))
+            });
+        }
     }
 }
 
@@ -157,6 +185,12 @@ fn run_on(decks: &mut Vec<Deck>, id: &str, tx: &Sender<Msg>, f: impl FnOnce(&mut
     match f(&mut decks[pos]) {
         // A page switch is confirmed by the device's own `P` event, not by us.
         Ok(Msg::Page(..)) => {}
+        // The deck restarts into its new setup: forget it now and let the scan find it again.
+        Ok(Msg::Rebooting(id)) => {
+            decks.remove(pos);
+            let _ = tx.send(Msg::Disconnected(id));
+            let _ = tx.send(Msg::Notice("Written. The deck is restarting with its new setup...".into()));
+        }
         Ok(m) => {
             let _ = tx.send(m);
         }

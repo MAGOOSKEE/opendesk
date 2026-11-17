@@ -3,11 +3,13 @@
 //!     cargo run -p opendesk-device --example configure -- COM8 show
 //!     cargo run -p opendesk-device --example configure -- COM8 demo     (3 pages, 2 encoders, 1 slider)
 //!     cargo run -p opendesk-device --example configure -- COM8 page 2   (switch page, print the events)
+//!     cargo run -p opendesk-device --example configure -- COM8 oled     (keys off GP4/GP5, SSD1306 on GP4/GP5, 2 pages)
+//!     cargo run -p opendesk-device --example configure -- COM8 text     (clear the screen and draw sample text and a bar)
 //!     cargo run -p opendesk-device --example configure -- COM8 factory  (erase the stored configuration)
 //!
 //! The port is required on purpose: this writes to the board's memory, so it never guesses which one.
 
-use opendesk_device::descriptor::{Encoder, Indicator, Slider, NONE};
+use opendesk_device::descriptor::{Encoder, Indicator, Keys, Screen, Slider, NONE};
 use opendesk_device::{Chip, Deck, Descriptor};
 
 fn main() {
@@ -51,6 +53,36 @@ fn main() {
             }
             deck.write_descriptor(&d).expect("write descriptor");
             println!("written; the board reboots now");
+        }
+        "oled" => {
+            let mut d = deck.read_descriptor().expect("read descriptor");
+            d.name = "OLED test".into();
+            // Free GP4 and GP5 for the I2C screen: move those two keys to unused pins.
+            d.keys = Keys::Direct(vec![2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19]);
+            d.pages = 2;
+            d.indicator = Indicator::Screen;
+            d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
+            let chip = deck.caps.chip_kind().unwrap_or(Chip::Pico);
+            let problems = d.check(chip, Some(deck.caps.slots));
+            for p in &problems {
+                println!("{}: {}", if p.error { "ERROR" } else { "warning" }, p.text);
+            }
+            if problems.iter().any(|p| p.error) {
+                std::process::exit(1);
+            }
+            deck.write_descriptor(&d).expect("write descriptor");
+            println!("written; the board reboots now");
+        }
+        "text" => {
+            deck.page_name(0, "Main").expect("name 0");
+            deck.page_name(1, "Streaming").expect("name 1");
+            deck.text_clear().expect("clear");
+            deck.text_write(0, 0, "OpenDesk on Pico").expect("write");
+            deck.text_write(2, 0, "CPU").expect("write");
+            deck.text_bar(2, 4, 10, 65).expect("bar");
+            deck.text_write(4, 0, "Hello from the app").expect("write");
+            deck.text_bar(6, 0, 16, 30).expect("bar");
+            println!("sent; cols={} rows={}", deck.caps.cols, deck.caps.rows);
         }
         "page" => {
             let n: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1);

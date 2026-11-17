@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod backup;
+mod board;
 mod config;
 mod devices;
 mod discord;
@@ -7,11 +9,13 @@ mod integrations;
 mod keys;
 mod obs;
 mod tray;
+mod wizard;
 
 use config::{Config, PcAction};
 use devices::{Cmd, Found, Msg as DevMsg};
 use integrations::{Job, Report};
 use opendesk_device::descriptor::NONE;
+use opendesk_device::{Chip, Descriptor as Desc};
 use opendesk_device::{
     max_text, Action, Caps, Descriptor, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, PAGE_GOTO, PAGE_NEXT, PAGE_PREV,
 };
@@ -109,6 +113,21 @@ struct State {
     cfg: Config,
     /// Deck to switch to once it has connected (the `--device` option).
     want_dev: Option<usize>,
+    /// Slot writes from an import still to be confirmed; their toasts are held back.
+    quiet_saves: usize,
+    /// Devices page: designs made in the app, working copies of the forms, and what is selected.
+    designs: Vec<Design>,
+    forms: HashMap<String, wizard::Form>,
+    wiz_sel: usize,
+    wiz_write_to: usize,
+    /// The pin field last clicked in: (section, index). Clicked board pins go there.
+    wiz_focus: Option<(usize, usize)>,
+}
+
+/// A device made in the app. It may or may not have been written to a board.
+struct Design {
+    id: String,
+    chip: Chip,
 }
 
 impl State {
@@ -478,20 +497,56 @@ impl App {
         let _ = self.cmd.send(Cmd::Write { dev: dev_id, slot, action });
     }
 
-    fn reset_defaults(&self) {
-        let (armed, dev) = {
-            let mut st = self.st.borrow_mut();
-            let was = st.reset_armed;
-            st.reset_armed = !was;
-            (was, st.dev().map(|d| d.id.clone()))
+    /// Clears the action of every key, encoder turn and page on the selected deck.
+    fn unmap_all(&self) {
+        let (dev, name, writes) = {
+            let st = self.st.borrow();
+            let Some(d) = st.dev() else { return };
+            let writes: Vec<usize> = d.slots.iter().enumerate().filter(|(_, a)| **a != Action::None).map(|(i, _)| i).collect();
+            (d.id.clone(), st.cfg.display_name(&d.id, &d.caps.name), writes)
         };
-        let Some(dev) = dev else { return };
-        if armed {
-            self.st.borrow_mut().reset_armed = false;
+        if writes.is_empty() {
+            return self.toast("Every key on this deck is already unmapped.");
+        }
+        let answer = rfd::MessageDialog::new()
+            .set_title("Unmap all keys")
+            .set_description(format!("Remove the action from all {} mapped keys on \"{name}\", on every page? Labels are kept.", writes.len()))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.quiet_saves = writes.len();
+            let cur = st.cur;
+            if let Some(d) = st.devs.get_mut(cur) {
+                for &s in &writes {
+                    d.pending.insert(s, Action::None);
+                }
+            }
+        }
+        for slot in writes {
+            let _ = self.cmd.send(Cmd::Write { dev: dev.clone(), slot, action: Action::None });
+        }
+        self.toast("Unmapping keys...");
+    }
+
+    /// Restores the factory key map (F13 to F24 and media keys). The wiring setup is not touched.
+    fn reset_defaults(&self) {
+        let (dev, name) = {
+            let st = self.st.borrow();
+            let Some(d) = st.dev() else { return };
+            (d.id.clone(), st.cfg.display_name(&d.id, &d.caps.name))
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title("Reset to defaults")
+            .set_description(format!("Replace every key on \"{name}\" with the factory map (F13 to F24 and media keys)? The wiring setup is kept."))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
             let _ = self.cmd.send(Cmd::Reset(dev));
             self.set_message("Restoring the default key map...");
-        } else {
-            self.set_message("Click Reset all keys again to replace every key on this deck with the factory map.");
         }
     }
 
@@ -573,6 +628,601 @@ impl App {
         }
     }
 
+    fn snapshots(&self) -> Vec<backup::DeviceSnapshot> {
+        let st = self.st.borrow();
+        st.devs
+            .iter()
+            .map(|d| backup::DeviceSnapshot {
+                id: d.id.clone(),
+                name: st.cfg.display_name(&d.id, &d.caps.name),
+                protocol: d.caps.protocol,
+                slot_size: d.caps.slot_size,
+                keys: d.caps.keys,
+                pages: d.caps.pages,
+                encoders: d.caps.encoders,
+                descriptor: if d.caps.protocol >= 2 { d.desc.to_bytes().ok() } else { None },
+                slots: d.slots.clone(),
+            })
+            .collect()
+    }
+
+    fn export_config(&self) {
+        let text = backup::export(&self.st.borrow().cfg, &self.snapshots());
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export OpenDesk configuration")
+            .set_file_name(format!("opendesk-{}.opendesk", backup::today()))
+            .add_filter("OpenDesk configuration", &["opendesk"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, text) {
+            Ok(()) => self.toast(&format!("Exported to {}", path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
+            Err(e) => self.toast(&format!("Could not write the file: {e}")),
+        }
+    }
+
+    fn import_config(&self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import OpenDesk configuration")
+            .add_filter("OpenDesk configuration", &["opendesk"])
+            .pick_file()
+        else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => return self.toast(&format!("Could not read the file: {e}")),
+        };
+        let b = match backup::parse(&text) {
+            Ok(b) => b,
+            Err(e) => return self.toast(&e),
+        };
+        let connected: Vec<String> = self.st.borrow().devs.iter().map(|d| d.id.clone()).collect();
+        let map: HashMap<String, String> = b
+            .devices
+            .iter()
+            .filter_map(|d| backup::target_for(&d.id, b.devices.len(), &connected).map(|t| (d.id.clone(), t)))
+            .collect();
+        let key_count: usize = b.devices.iter().filter(|d| map.contains_key(&d.id)).map(|d| d.slots.len()).sum();
+        let answer = rfd::MessageDialog::new()
+            .set_title("Import configuration")
+            .set_description(format!(
+                "This replaces your labels, names and PC actions, and rewrites the keys of {} connected deck(s) ({} stored actions). Continue?",
+                map.len(),
+                key_count
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return;
+        }
+
+        let retarget = |id: &String| map.get(id).cloned().unwrap_or_else(|| id.clone());
+        let mut writes: Vec<(String, usize, Action)> = Vec::new();
+        {
+            let mut st = self.st.borrow_mut();
+            for (id, n) in &b.cfg.names {
+                st.cfg.names.insert(retarget(id), n.clone());
+            }
+            for ((id, slot), t) in &b.cfg.labels {
+                st.cfg.labels.insert((retarget(id), *slot), t.clone());
+            }
+            for ((id, slot), a) in &b.cfg.pc {
+                st.cfg.pc.insert((retarget(id), *slot), a.clone());
+            }
+            st.cfg.obs.host = b.cfg.obs.host.clone();
+            st.cfg.obs.port = b.cfg.obs.port;
+            st.cfg.start_hidden = b.cfg.start_hidden;
+            st.cfg.save();
+            for fd in &b.devices {
+                let Some(target) = map.get(&fd.id) else { continue };
+                let Some(dev) = st.devs.iter_mut().find(|d| &d.id == target) else { continue };
+                for (slot, action) in fd.slots.iter().enumerate() {
+                    if slot < dev.slots.len() && dev.slots[slot] != *action {
+                        dev.pending.insert(slot, action.clone());
+                        writes.push((target.clone(), slot, action.clone()));
+                    }
+                }
+            }
+            st.quiet_saves = writes.len();
+        }
+        let n = writes.len();
+        for (dev, slot, action) in writes {
+            let _ = self.cmd.send(Cmd::Write { dev, slot, action });
+        }
+        self.refresh_ui();
+        self.load_editor();
+        self.toast(&if n > 0 { format!("Importing {n} keys...") } else { "Imported".to_string() });
+    }
+
+    // ---- Devices page (setup wizard) ----
+
+    /// Entries on the Devices page: connected decks first, then designs.
+    fn wiz_entry_count(&self, st: &State) -> usize {
+        st.devs.len() + st.designs.len()
+    }
+
+    /// The form being edited and the chip it is for, creating the working copy on first use.
+    fn wiz_form<R>(&self, f: impl FnOnce(&mut wizard::Form, &mut Vec<Design>) -> R) -> Option<R> {
+        let mut st = self.st.borrow_mut();
+        let n = self.wiz_entry_count(&st);
+        if n == 0 {
+            return None;
+        }
+        let sel = st.wiz_sel.min(n - 1);
+        let (key, chip, desc) = if sel < st.devs.len() {
+            let d = &st.devs[sel];
+            if d.caps.protocol < 2 {
+                return None;
+            }
+            (d.id.clone(), d.caps.chip_kind()?, d.desc.clone())
+        } else {
+            let ds = &st.designs[sel - st.devs.len()];
+            let bytes = st.cfg.designs.iter().find(|(id, _, _)| *id == ds.id).map(|(_, _, b)| b.clone())?;
+            (ds.id.clone(), ds.chip, Desc::from_bytes(&bytes).ok()?)
+        };
+        let State { forms, designs, .. } = &mut *st;
+        let form = forms.entry(key).or_insert_with(|| wizard::Form::from_descriptor(&desc, chip));
+        Some(f(form, designs))
+    }
+
+    fn wiz_note_for_unavailable(&self, st: &State) -> String {
+        if self.wiz_entry_count(st) == 0 {
+            return "No device yet. Plug in a deck running OpenDesk firmware, or create a new device above.".into();
+        }
+        let sel = st.wiz_sel.min(self.wiz_entry_count(st) - 1);
+        if let Some(d) = st.devs.get(sel) {
+            if d.caps.protocol < 2 {
+                return "This deck runs the original (v1) firmware, which has a fixed layout. Flash the v2 firmware from firmware/promicro or firmware/pico to configure it here.".into();
+            }
+            if d.caps.chip_kind().is_none() {
+                return "This board's chip is not known to this version of OpenDesk.".into();
+            }
+        }
+        "This device cannot be configured here.".into()
+    }
+
+    /// Redraws the whole Devices page from the selected entry.
+    fn wiz_show(&self) {
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        // Entries row.
+        {
+            let st = self.st.borrow();
+            let mut entries: Vec<DeviceInfo> = st
+                .devs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| DeviceInfo {
+                    name: st.cfg.display_name(&d.id, &d.caps.name).into(),
+                    detail: d.port.as_str().into(),
+                    selected: i == st.wiz_sel,
+                })
+                .collect();
+            entries.extend(st.designs.iter().enumerate().map(|(i, d)| {
+                let name = st
+                    .forms
+                    .get(&d.id)
+                    .map(|f| f.name.clone())
+                    .or_else(|| st.cfg.designs.iter().find(|(id, _, _)| *id == d.id).and_then(|(_, _, bytes)| Desc::from_bytes(bytes).ok()).map(|x| x.name))
+                    .unwrap_or_else(|| "Design".into());
+                DeviceInfo { name: format!("{name} (draft)").into(), detail: d.chip.name().into(), selected: st.devs.len() + i == st.wiz_sel }
+            }));
+            b.set_wiz_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+        }
+
+        let shown = self.wiz_form(|form, _| (form.clone(), form.chip));
+        let Some((form, chip)) = shown else {
+            b.set_wiz_available(false);
+            let note = self.wiz_note_for_unavailable(&self.st.borrow());
+            b.set_wiz_note(note.into());
+            return;
+        };
+        b.set_wiz_available(true);
+
+        let st = self.st.borrow();
+        let n = self.wiz_entry_count(&st);
+        let sel = st.wiz_sel.min(n.saturating_sub(1));
+        let is_draft = sel >= st.devs.len();
+        b.set_wiz_is_draft(is_draft);
+        // Boards a draft can be written to: connected v2 decks with the same chip.
+        let compatible: Vec<String> = st
+            .devs
+            .iter()
+            .filter(|d| d.caps.protocol >= 2 && d.caps.chip_kind() == Some(chip))
+            .map(|d| format!("{} ({})", st.cfg.display_name(&d.id, &d.caps.name), d.port))
+            .collect();
+        b.set_wiz_write_index(st.wiz_write_to.min(compatible.len().saturating_sub(1)) as i32);
+        b.set_wiz_write_names(ModelRc::from(Rc::new(VecModel::from(compatible.into_iter().map(SharedString::from).collect::<Vec<_>>()))));
+
+        // Screen kinds this board can drive (a draft offers everything the chip family supports).
+        let supported: Vec<u8> = if is_draft {
+            match chip {
+                Chip::ProMicro => vec![1, 2, 3, 4, 5],
+                Chip::Pico => vec![1, 2, 3, 4, 5, 6, 7, 8],
+            }
+        } else {
+            st.devs[sel].caps.screens.clone()
+        };
+        let kinds: Vec<(u8, &str)> = wizard::SCREEN_KINDS.iter().copied().filter(|(k, _)| supported.contains(k)).collect();
+        let mut names: Vec<SharedString> = vec!["No screen".into()];
+        names.extend(kinds.iter().map(|(_, n)| SharedString::from(*n)));
+        b.set_wiz_screen_names(ModelRc::from(Rc::new(VecModel::from(names))));
+        b.set_wiz_screen_index(form.screen.and_then(|k| kinds.iter().position(|(x, _)| *x == k)).map_or(0, |i| i as i32 + 1));
+        b.set_wiz_has_screen(form.screen.is_some());
+
+        b.set_wiz_role(match form.role {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        });
+        b.set_wiz_matrix(form.matrix);
+        b.set_wiz_diode(form.diode as i32);
+        b.set_wiz_pages(form.pages as i32);
+        b.set_wiz_indicator(form.indicator as i32);
+        b.set_wiz_led_low(form.led_low);
+        b.set_wiz_enc_reverse(form.enc_reverse);
+        b.set_wiz_enc_half(form.enc_half);
+        b.set_wiz_slider_invert(form.slider_invert);
+        b.set_wiz_beep(form.buzzer_beep);
+
+        let to_model = |s: wizard::Section| {
+            let v: Vec<FormField> = form
+                .fields(s)
+                .into_iter()
+                .map(|f| FormField { label: f.label.into(), value: f.value.into(), hint: f.hint.into() })
+                .collect();
+            ModelRc::from(Rc::new(VecModel::from(v)))
+        };
+        b.set_wiz_f0(to_model(wizard::Section::Device));
+        b.set_wiz_f1(to_model(wizard::Section::Keys));
+        b.set_wiz_f2(to_model(wizard::Section::Encoders));
+        b.set_wiz_f3(to_model(wizard::Section::Sliders));
+        b.set_wiz_f4(to_model(wizard::Section::Pages));
+        b.set_wiz_f5(to_model(wizard::Section::Screen));
+        b.set_wiz_f6(to_model(wizard::Section::Buzzer));
+        drop(st);
+        drop(ui);
+        self.wiz_validate();
+    }
+
+    /// Re-checks the form and shows problems and the summary; also keeps drafts saved.
+    fn wiz_validate(&self) {
+        let info = {
+            let st = self.st.borrow();
+            let n = self.wiz_entry_count(&st);
+            if n == 0 {
+                return;
+            }
+            let sel = st.wiz_sel.min(n - 1);
+            let slots = if sel < st.devs.len() { Some(st.devs[sel].caps.slots) } else { None };
+            (sel, slots, sel >= st.devs.len())
+        };
+        let Some((result, chip)) = self.wiz_form(|f, _| (f.to_descriptor(), f.chip)) else { return };
+        let (problems, summary, ok) = match result {
+            Err(e) => (vec![ProblemInfo { text: e.into(), error: true }], String::from("Fix the highlighted problem to continue."), false),
+            Ok(d) => {
+                let probs = d.check(chip, info.1);
+                let ok = !probs.iter().any(|p| p.error);
+                let summary = format!(
+                    "{} keys{}, {} encoder(s), {} slider(s), {} page(s). {} stored actions needed of {}.",
+                    d.key_count(),
+                    if d.grid_keys() != d.key_count() { " (with encoder buttons)" } else { "" },
+                    d.encoders.len(),
+                    d.sliders.len(),
+                    d.pages,
+                    d.slots_needed(),
+                    info.1.unwrap_or(chip.slot_capacity()),
+                );
+                if info.2 && ok {
+                    // Keep the draft: store the valid descriptor.
+                    if let Ok(bytes) = d.to_bytes() {
+                        let mut st = self.st.borrow_mut();
+                        let design_id = st.designs.get(info.0 - st.devs.len()).map(|x| x.id.clone());
+                        if let Some(id) = design_id {
+                            if let Some(entry) = st.cfg.designs.iter_mut().find(|(i, _, _)| *i == id) {
+                                if entry.2 != bytes {
+                                    entry.2 = bytes;
+                                    st.cfg.save();
+                                }
+                            }
+                        }
+                    }
+                }
+                (probs.into_iter().map(|p| ProblemInfo { text: p.text.into(), error: p.error }).collect::<Vec<_>>(), summary, ok)
+            }
+        };
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        b.set_wiz_problems(ModelRc::from(Rc::new(VecModel::from(problems))));
+        b.set_wiz_summary(summary.into());
+        b.set_wiz_ok(ok);
+        drop(ui);
+        self.wiz_board();
+    }
+
+    /// Draws the board for the form's chip, with pins coloured by how the setup uses them.
+    fn wiz_board(&self) {
+        let Some((desc, chip)) = self.wiz_form(|f, _| (f.to_descriptor().ok(), f.chip)) else { return };
+        let layout = board::board(chip);
+        let roles = desc.map(|d| board::roles(&d, chip)).unwrap_or_default();
+        let pins: Vec<BoardPinInfo> = layout
+            .pins
+            .iter()
+            .map(|p| BoardPinInfo {
+                label: p.label.as_str().into(),
+                alt: p.alt.as_str().into(),
+                pin: p.pin,
+                left: p.left,
+                row: p.row as i32,
+                role: if p.pin >= 0 { roles.get(&(p.pin as u8)).copied().unwrap_or(0) } else { 0 },
+            })
+            .collect();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        b.set_board_pins(ModelRc::from(Rc::new(VecModel::from(pins))));
+        b.set_board_rows(layout.rows as i32);
+        b.set_board_title(layout.title.into());
+    }
+
+    fn wiz_focus(&self, section: i32, index: i32) {
+        self.st.borrow_mut().wiz_focus = Some((section.max(0) as usize, index.max(0) as usize));
+    }
+
+    /// A pin on the board was clicked: add it to (or remove it from) the pin field being edited.
+    fn wiz_pin_click(&self, pin: i32) {
+        use wizard::Id;
+        let Some((sec, idx)) = self.st.borrow().wiz_focus else {
+            return self.toast("Click a pin field first, then click pins on the board.");
+        };
+        let Some(section) = wizard::SECTIONS.get(sec).copied() else { return };
+        let done = self
+            .wiz_form(|f, _| {
+                let field = f.fields(section).get(idx).cloned()?;
+                let name = wizard::pin_text(f.chip, pin as u8);
+                let is_list = matches!(field.id, Id::KeyPins | Id::MatrixRows | Id::MatrixCols | Id::Sliders | Id::LedPins | Id::Enc(_));
+                let current = field.value.trim().to_string();
+                let new = if is_list {
+                    let mut items: Vec<String> = current.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                    if let Some(pos) = items.iter().position(|x| x.eq_ignore_ascii_case(&name)) {
+                        items.remove(pos);
+                    } else {
+                        items.push(name);
+                    }
+                    items.join(", ")
+                } else if current.eq_ignore_ascii_case(&name) {
+                    String::new()
+                } else {
+                    name
+                };
+                f.set(field.id, &new);
+                Some(())
+            })
+            .flatten();
+        if done.is_none() {
+            return self.toast("That field is not for pins.");
+        }
+        self.wiz_show();
+    }
+
+    fn wiz_select(&self, i: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let n = self.wiz_entry_count(&st);
+            if i < 0 || i as usize >= n {
+                return;
+            }
+            st.wiz_sel = i as usize;
+        }
+        self.wiz_show();
+    }
+
+    fn wiz_edit(&self, section: i32, index: i32, text: &str) {
+        let Some(sec) = wizard::SECTIONS.get(section.max(0) as usize).copied() else { return };
+        self.wiz_form(|f, _| {
+            if let Some(field) = f.fields(sec).get(index.max(0) as usize) {
+                f.set(field.id, text);
+            }
+        });
+        // Name edits also rename a draft's tab; everything else only needs checking.
+        if sec == wizard::Section::Device {
+            self.wiz_show_entries_only();
+        }
+        self.wiz_validate();
+    }
+
+    fn wiz_show_entries_only(&self) {
+        // Cheap redraw of just the tab row (keeps focus in the field being typed in).
+        let st = self.st.borrow();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let mut entries: Vec<DeviceInfo> = st
+            .devs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| DeviceInfo { name: st.cfg.display_name(&d.id, &d.caps.name).into(), detail: d.port.as_str().into(), selected: i == st.wiz_sel })
+            .collect();
+        entries.extend(st.designs.iter().enumerate().map(|(i, d)| {
+            let name = st.forms.get(&d.id).map(|f| f.name.clone()).unwrap_or_else(|| "Design".into());
+            DeviceInfo { name: format!("{name} (draft)").into(), detail: d.chip.name().into(), selected: st.devs.len() + i == st.wiz_sel }
+        }));
+        b.set_wiz_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+    }
+
+    fn wiz_choice(&self, kind: &str, v: i32) {
+        if kind == "writeto" {
+            self.st.borrow_mut().wiz_write_to = v.max(0) as usize;
+            return;
+        }
+        let kinds_for_screen = {
+            let st = self.st.borrow();
+            let n = self.wiz_entry_count(&st);
+            if n == 0 {
+                return;
+            }
+            let sel = st.wiz_sel.min(n - 1);
+            let supported: Vec<u8> = if sel >= st.devs.len() {
+                match st.designs[sel - st.devs.len()].chip {
+                    Chip::ProMicro => vec![1, 2, 3, 4, 5],
+                    Chip::Pico => vec![1, 2, 3, 4, 5, 6, 7, 8],
+                }
+            } else {
+                st.devs[sel].caps.screens.clone()
+            };
+            wizard::SCREEN_KINDS.iter().map(|(k, _)| *k).filter(|k| supported.contains(k)).collect::<Vec<u8>>()
+        };
+        self.wiz_form(|f, _| match kind {
+            "role" => f.role = [1, 2, 3][v.clamp(0, 2) as usize],
+            "matrix" => f.matrix = v == 1,
+            "diode" => f.diode = v.clamp(0, 2) as u8,
+            "pages" => f.pages = v.clamp(1, 8) as u8,
+            "indicator" => f.indicator = v.clamp(0, 3) as u8,
+            "ledlow" => f.led_low = v == 1,
+            "encrev" => f.enc_reverse = v == 1,
+            "enchalf" => f.enc_half = v == 1,
+            "sliderinv" => f.slider_invert = v == 1,
+            "beep" => f.buzzer_beep = v == 1,
+            "screen" => f.set_screen(if v <= 0 { None } else { kinds_for_screen.get(v as usize - 1).copied() }),
+            _ => {}
+        });
+        self.wiz_show();
+    }
+
+    fn wiz_revert(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            let n = self.wiz_entry_count(&st);
+            if n == 0 {
+                return;
+            }
+            let sel = st.wiz_sel.min(n - 1);
+            let key = if sel < st.devs.len() { st.devs[sel].id.clone() } else { st.designs[sel - st.devs.len()].id.clone() };
+            st.forms.remove(&key);
+        }
+        self.wiz_show();
+    }
+
+    fn wiz_new(&self, chip_index: i32) {
+        let chip = if chip_index == 0 { Chip::ProMicro } else { Chip::Pico };
+        {
+            let mut st = self.st.borrow_mut();
+            let n = st.designs.iter().filter_map(|d| d.id.strip_prefix("draft-").and_then(|x| x.parse::<usize>().ok())).max().unwrap_or(0) + 1;
+            let id = format!("draft-{n}");
+            let mut d = Desc::factory_promicro();
+            d.name = format!("New deck {n}");
+            let bytes = d.to_bytes().unwrap_or_default();
+            st.cfg.designs.push((id.clone(), if chip == Chip::Pico { "rp2040".into() } else { "atmega32u4".into() }, bytes));
+            st.cfg.save();
+            st.designs.push(Design { id, chip });
+            st.wiz_sel = st.devs.len() + st.designs.len() - 1;
+        }
+        self.wiz_show();
+    }
+
+    fn wiz_delete(&self) {
+        let (id, name) = {
+            let st = self.st.borrow();
+            let n = self.wiz_entry_count(&st);
+            if n == 0 || st.wiz_sel < st.devs.len() {
+                return;
+            }
+            let d = &st.designs[st.wiz_sel.min(n - 1) - st.devs.len()];
+            (d.id.clone(), st.forms.get(&d.id).map_or("this design".to_string(), |f| f.name.clone()))
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title("Delete draft")
+            .set_description(format!("Delete the draft \"{name}\"? A board it was written to keeps its setup."))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.designs.retain(|d| d.id != id);
+            st.cfg.designs.retain(|(i, _, _)| *i != id);
+            st.forms.remove(&id);
+            st.cfg.save();
+            st.wiz_sel = st.wiz_sel.saturating_sub(1);
+        }
+        self.wiz_show();
+    }
+
+    /// The deck a "Write" goes to, with the descriptor to write.
+    fn wiz_write_plan(&self) -> Option<(String, String, Desc)> {
+        let (sel, devs_len, target_pos) = {
+            let st = self.st.borrow();
+            let n = self.wiz_entry_count(&st);
+            if n == 0 {
+                return None;
+            }
+            (st.wiz_sel.min(n - 1), st.devs.len(), st.wiz_write_to)
+        };
+        let desc = self.wiz_form(|f, _| f.to_descriptor())?.ok()?;
+        let st = self.st.borrow();
+        if sel < devs_len {
+            let d = &st.devs[sel];
+            return Some((d.id.clone(), st.cfg.display_name(&d.id, &d.caps.name), desc));
+        }
+        let chip = st.designs[sel - devs_len].chip;
+        let compatible: Vec<&Dev> = st.devs.iter().filter(|d| d.caps.protocol >= 2 && d.caps.chip_kind() == Some(chip)).collect();
+        let d = compatible.get(target_pos.min(compatible.len().saturating_sub(1)))?;
+        Some((d.id.clone(), st.cfg.display_name(&d.id, &d.caps.name), desc))
+    }
+
+    fn wiz_write(&self) {
+        let Some((dev, name, desc)) = self.wiz_write_plan() else {
+            return self.toast("Connect a board with OpenDesk firmware and the same chip to write this to.");
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title("Write to device")
+            .set_description(format!(
+                "This rewrites the wiring setup of \"{name}\" and restarts it. Its key actions stay (as far as they still fit). Continue?"
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            let _ = self.cmd.send(Cmd::WriteDescriptor { dev, desc });
+            self.toast("Writing...");
+        }
+    }
+
+    fn wiz_factory(&self) {
+        let (sel, devs_len) = {
+            let st = self.st.borrow();
+            (st.wiz_sel, st.devs.len())
+        };
+        if sel >= devs_len {
+            return self.toast("A draft has no board to reset. Select a connected deck.");
+        }
+        let (dev, name) = {
+            let st = self.st.borrow();
+            (st.devs[sel].id.clone(), st.cfg.display_name(&st.devs[sel].id, &st.devs[sel].caps.name))
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title("Factory reset")
+            .set_description(format!("Erase the stored wiring setup of \"{name}\" and restart it with the built-in default?"))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            let _ = self.cmd.send(Cmd::FactoryDescriptor(dev));
+        }
+    }
+
+    fn wiz_test_screen(&self) {
+        let dev = {
+            let st = self.st.borrow();
+            st.devs.get(st.wiz_sel).map(|d| d.id.clone())
+        };
+        match dev {
+            Some(dev) => {
+                let _ = self.cmd.send(Cmd::ScreenTest(dev));
+            }
+            None => self.toast("Select a connected deck with a screen to test it."),
+        }
+    }
+
     fn show_window(&self) {
         let ui = self.ui();
         let _ = ui.show();
@@ -610,6 +1260,7 @@ impl App {
                 {
                     let mut st = self.st.borrow_mut();
                     let dev = Dev::new(*found);
+                    st.forms.remove(&dev.id);
                     if let Some(pos) = st.devs.iter().position(|d| d.id == dev.id) {
                         st.devs[pos] = dev;
                     } else {
@@ -626,6 +1277,7 @@ impl App {
                 }
                 self.refresh_ui();
                 self.load_editor();
+                self.wiz_show();
             }
             DevMsg::Disconnected(id) => {
                 {
@@ -639,6 +1291,7 @@ impl App {
                     t.set_tooltip(if none { "OpenDesk: no deck" } else { "OpenDesk" });
                 }
                 self.refresh_ui();
+                self.wiz_show();
             }
             DevMsg::Down(id, i) => {
                 {
@@ -733,8 +1386,19 @@ impl App {
                     b.set_dirty(false);
                     b.set_message("Saved to the deck.".into());
                 }
+                let (quiet, last) = {
+                    let mut st = self.st.borrow_mut();
+                    let q = st.quiet_saves > 0;
+                    if q {
+                        st.quiet_saves -= 1;
+                    }
+                    (q, st.quiet_saves == 0)
+                };
+                if quiet && !last {
+                    return;
+                }
                 self.refresh_ui();
-                self.toast("Saved");
+                self.toast(if quiet { "Import finished" } else { "Saved" });
             }
             DevMsg::ResetDone(id, slots) => {
                 {
@@ -751,6 +1415,8 @@ impl App {
                 self.set_message(&e);
                 self.toast(&e);
             }
+            DevMsg::Notice(t) => self.toast(&t),
+            DevMsg::Rebooting(_) => {}
         }
     }
 
@@ -790,7 +1456,12 @@ fn auto_launch() -> Option<auto_launch::AutoLaunch> {
 
 fn main() {
     // One copy only: a second launch would fight over the serial ports.
-    let instance = single_instance::SingleInstance::new("opendesk-8c1f2a").ok();
+    // `--allow-multiple` is for development (a test copy next to the real one with its own settings).
+    let instance = if std::env::args().any(|a| a == "--allow-multiple") {
+        None
+    } else {
+        single_instance::SingleInstance::new("opendesk-8c1f2a").ok()
+    };
     if instance.as_ref().is_some_and(|i| !i.is_single()) {
         return;
     }
@@ -849,14 +1520,32 @@ fn main() {
             discord: discord::State::default(),
             cfg,
             want_dev: None,
+            quiet_saves: 0,
+            designs: Vec::new(),
+            forms: HashMap::new(),
+            wiz_sel: 0,
+            wiz_write_to: 0,
+            wiz_focus: None,
         }),
         table,
         cmd: cmd_tx,
         jobs,
         tray,
     });
+    {
+        // Saved designs come back as drafts.
+        let mut st = app.st.borrow_mut();
+        let designs: Vec<Design> = st
+            .cfg
+            .designs
+            .iter()
+            .map(|(id, chip, _)| Design { id: id.clone(), chip: if chip == "rp2040" { Chip::Pico } else { Chip::ProMicro } })
+            .collect();
+        st.designs = designs;
+    }
     app.refresh_ui();
     app.update_derived();
+    app.wiz_show();
 
     let b = ui.global::<Backend>();
     {
@@ -877,6 +1566,8 @@ fn main() {
         let a = app.clone();
         b.on_reset_defaults(move || a.reset_defaults());
         let a = app.clone();
+        b.on_unmap_all(move || a.unmap_all());
+        let a = app.clone();
         b.on_capture(move |t, c, s, al, m| a.capture(&t, c, s, al, m));
         let a = app.clone();
         b.on_obs_apply(move || a.obs_apply());
@@ -884,6 +1575,32 @@ fn main() {
         b.on_discord_apply(move || a.discord_apply());
         let a = app.clone();
         b.on_settings_changed(move || a.settings_changed());
+        let a = app.clone();
+        b.on_export_config(move || a.export_config());
+        let a = app.clone();
+        b.on_wiz_select(move |i| a.wiz_select(i));
+        let a = app.clone();
+        b.on_wiz_focus(move |s, i| a.wiz_focus(s, i));
+        let a = app.clone();
+        b.on_wiz_pin_click(move |p| a.wiz_pin_click(p));
+        let a = app.clone();
+        b.on_wiz_edit(move |s, i, t| a.wiz_edit(s, i, &t));
+        let a = app.clone();
+        b.on_wiz_choice(move |k, v| a.wiz_choice(&k, v));
+        let a = app.clone();
+        b.on_wiz_write(move || a.wiz_write());
+        let a = app.clone();
+        b.on_wiz_revert(move || a.wiz_revert());
+        let a = app.clone();
+        b.on_wiz_factory(move || a.wiz_factory());
+        let a = app.clone();
+        b.on_wiz_test_screen(move || a.wiz_test_screen());
+        let a = app.clone();
+        b.on_wiz_new(move |c| a.wiz_new(c));
+        let a = app.clone();
+        b.on_wiz_delete(move || a.wiz_delete());
+        let a = app.clone();
+        b.on_import_config(move || a.import_config());
     }
 
     // Closing the window hides it to the tray; without a tray it quits.

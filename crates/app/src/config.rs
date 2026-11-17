@@ -41,6 +41,8 @@ pub struct Config {
     pub obs: ObsSettings,
     pub discord: discord::Settings,
     pub start_hidden: bool,
+    /// Device designs made in the app and not necessarily written to a board: (id, chip, descriptor bytes).
+    pub designs: Vec<(String, String, Vec<u8>)>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -98,6 +100,11 @@ impl Config {
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match (f.first().copied(), f.len()) {
+                (Some("design"), 4) => {
+                    if let Some(bytes) = unhex(f[3]) {
+                        c.designs.push((f[1].to_string(), f[2].to_string(), bytes));
+                    }
+                }
                 (Some("dev"), 3) => {
                     c.names.insert(f[1].to_string(), f[2].to_string());
                 }
@@ -149,12 +156,25 @@ impl Config {
     }
 
     pub fn serialize(&self) -> String {
+        self.serialize_with(true)
+    }
+
+    /// Everything except passwords and secrets, for the export file.
+    pub fn serialize_for_export(&self) -> String {
+        self.serialize_with(false)
+    }
+
+    fn serialize_with(&self, secrets: bool) -> String {
         let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
         let mut out = String::new();
         let mut names: Vec<_> = self.names.iter().collect();
         names.sort();
         for (id, n) in names {
             out.push_str(&format!("dev\t{}\t{}\n", clean(id), clean(n)));
+        }
+        for (id, chip, bytes) in &self.designs {
+            let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+            out.push_str(&format!("design\t{}\t{}\t{hex}\n", clean(id), clean(chip)));
         }
         let mut labels: Vec<_> = self.labels.iter().collect();
         labels.sort();
@@ -169,13 +189,13 @@ impl Config {
         }
         out.push_str(&format!("set\tobs_host\t{}\n", clean(&self.obs.host)));
         out.push_str(&format!("set\tobs_port\t{}\n", self.obs.port));
-        if !self.obs.password.is_empty() {
+        if secrets && !self.obs.password.is_empty() {
             out.push_str(&format!("set\tobs_password\t{}\n", clean(&self.obs.password)));
         }
-        if !self.discord.client_id.is_empty() {
+        if secrets && !self.discord.client_id.is_empty() {
             out.push_str(&format!("set\tdiscord_client_id\t{}\n", clean(&self.discord.client_id)));
         }
-        if !self.discord.client_secret.is_empty() {
+        if secrets && !self.discord.client_secret.is_empty() {
             out.push_str(&format!("set\tdiscord_client_secret\t{}\n", clean(&self.discord.client_secret)));
         }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
@@ -193,6 +213,13 @@ impl Config {
             let _ = std::fs::rename(&tmp, &p);
         }
     }
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect()
 }
 
 #[cfg(test)]
@@ -222,6 +249,14 @@ mod tests {
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden);
+    }
+
+    #[test]
+    fn designs_round_trip() {
+        let mut c = Config::default();
+        c.designs.push(("draft-1".into(), "rp2040".into(), vec![b'O', b'D', 1, 0]));
+        let d = Config::parse(&c.serialize());
+        assert_eq!(d.designs, c.designs);
     }
 
     #[test]

@@ -1,13 +1,16 @@
-//! App-side settings. The key actions live on the deck itself; this file holds what the deck cannot
-//! store: tile labels, what the "PC" keys do, and the integration settings.
+//! App-side settings. The key actions live on the device itself; this file holds what a device cannot
+//! store: tile labels, what the "PC" keys do, device names, and the integration settings.
 //!
 //! Format, one entry per line, tab separated:
-//!   label <i> <text>
-//!   pc    <i> <kind> <arg>
+//!   dev   <device id> <name>
+//!   label <device id> <slot> <text>
+//!   pc    <device id> <slot> <kind> <arg>
 //!   set   <name> <value>
+//! Older files used `label <slot> <text>` and `pc <slot> <kind> <arg>` for the single v1 deck;
+//! those load as device `v1`.
 
 use crate::discord;
-use opendesk_device::KEY_COUNT;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,25 +32,15 @@ impl Default for ObsSettings {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Config {
-    pub labels: Vec<String>,
-    pub pc: Vec<PcAction>,
+    /// Device id to the name shown in OpenDesk.
+    pub names: HashMap<String, String>,
+    pub labels: HashMap<(String, usize), String>,
+    pub pc: HashMap<(String, usize), PcAction>,
     pub obs: ObsSettings,
     pub discord: discord::Settings,
     pub start_hidden: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            labels: vec![String::new(); KEY_COUNT],
-            pc: vec![PcAction::default(); KEY_COUNT],
-            obs: ObsSettings::default(),
-            discord: discord::Settings::default(),
-            start_hidden: false,
-        }
-    }
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -69,32 +62,79 @@ impl Config {
         Config::parse(&text)
     }
 
+    pub fn label(&self, dev: &str, slot: usize) -> &str {
+        self.labels.get(&(dev.to_string(), slot)).map_or("", |s| s.as_str())
+    }
+
+    pub fn pc_action(&self, dev: &str, slot: usize) -> PcAction {
+        self.pc.get(&(dev.to_string(), slot)).cloned().unwrap_or_default()
+    }
+
+    pub fn set_label(&mut self, dev: &str, slot: usize, text: &str) {
+        let k = (dev.to_string(), slot);
+        if text.trim().is_empty() {
+            self.labels.remove(&k);
+        } else {
+            self.labels.insert(k, text.to_string());
+        }
+    }
+
+    pub fn set_pc(&mut self, dev: &str, slot: usize, a: PcAction) {
+        let k = (dev.to_string(), slot);
+        if a.kind.is_empty() {
+            self.pc.remove(&k);
+        } else {
+            self.pc.insert(k, a);
+        }
+    }
+
+    /// The name to show for a device: the one the user gave, else the device's own.
+    pub fn display_name(&self, dev: &str, device_name: &str) -> String {
+        self.names.get(dev).filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| device_name.to_string())
+    }
+
     pub fn parse(text: &str) -> Config {
         let mut c = Config::default();
         for line in text.lines() {
-            let mut it = line.splitn(4, '\t');
-            let Some(kind) = it.next() else { continue };
-            match kind {
-                "label" | "pc" => {
-                    let (Some(i), Some(a)) = (it.next(), it.next()) else { continue };
-                    let Ok(i) = i.parse::<usize>() else { continue };
-                    if i >= KEY_COUNT {
-                        continue;
-                    }
-                    if kind == "label" {
-                        c.labels[i] = a.to_string();
-                    } else {
-                        c.pc[i] = PcAction { kind: a.to_string(), arg: it.next().unwrap_or("").to_string() };
+            let f: Vec<&str> = line.split('\t').collect();
+            match (f.first().copied(), f.len()) {
+                (Some("dev"), 3) => {
+                    c.names.insert(f[1].to_string(), f[2].to_string());
+                }
+                (Some("label"), 4) => {
+                    if let Ok(slot) = f[2].parse() {
+                        c.labels.insert((f[1].to_string(), slot), f[3].to_string());
                     }
                 }
-                "set" => {
-                    let (Some(name), Some(v)) = (it.next(), it.next()) else { continue };
-                    match name {
-                        "obs_host" => c.obs.host = v.to_string(),
+                (Some("label"), 3) => {
+                    if let Ok(slot) = f[1].parse() {
+                        c.labels.insert(("v1".to_string(), slot), f[2].to_string());
+                    }
+                }
+                (Some("pc"), 4 | 5) if f[2].parse::<usize>().is_ok() && f.len() == 5 => {
+                    c.pc.insert((f[1].to_string(), f[2].parse().unwrap()), PcAction { kind: f[3].to_string(), arg: f[4].to_string() });
+                }
+                (Some("pc"), 3 | 4) if f[1].parse::<usize>().is_ok() => {
+                    // Old single deck format: pc <slot> <kind> [arg]
+                    c.pc.insert(
+                        ("v1".to_string(), f[1].parse().unwrap()),
+                        PcAction { kind: f[2].to_string(), arg: f.get(3).unwrap_or(&"").to_string() },
+                    );
+                }
+                (Some("pc"), 4) => {
+                    // New format with an empty argument: pc <dev> <slot> <kind>
+                    if let Ok(slot) = f[2].parse() {
+                        c.pc.insert((f[1].to_string(), slot), PcAction { kind: f[3].to_string(), arg: String::new() });
+                    }
+                }
+                (Some("set"), 3..) => {
+                    let v = f[2..].join("\t");
+                    match f[1] {
+                        "obs_host" => c.obs.host = v,
                         "obs_port" => c.obs.port = v.parse().unwrap_or(4455),
-                        "obs_password" => c.obs.password = v.to_string(),
-                        "discord_client_id" => c.discord.client_id = v.to_string(),
-                        "discord_client_secret" => c.discord.client_secret = v.to_string(),
+                        "obs_password" => c.obs.password = v,
+                        "discord_client_id" => c.discord.client_id = v,
+                        "discord_client_secret" => c.discord.client_secret = v,
                         "start_hidden" => c.start_hidden = v == "1",
                         _ => {}
                     }
@@ -102,19 +142,30 @@ impl Config {
                 _ => {}
             }
         }
+        if c.obs.host.is_empty() {
+            c.obs.host = "localhost".into();
+        }
         c
     }
 
     pub fn serialize(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
         let mut out = String::new();
-        for i in 0..KEY_COUNT {
-            if !self.labels[i].is_empty() {
-                out.push_str(&format!("label\t{i}\t{}\n", clean(&self.labels[i])));
-            }
-            if !self.pc[i].kind.is_empty() {
-                out.push_str(&format!("pc\t{i}\t{}\t{}\n", clean(&self.pc[i].kind), clean(&self.pc[i].arg)));
-            }
+        let mut names: Vec<_> = self.names.iter().collect();
+        names.sort();
+        for (id, n) in names {
+            out.push_str(&format!("dev\t{}\t{}\n", clean(id), clean(n)));
+        }
+        let mut labels: Vec<_> = self.labels.iter().collect();
+        labels.sort();
+        for ((dev, slot), t) in labels {
+            out.push_str(&format!("label\t{}\t{slot}\t{}\n", clean(dev), clean(t)));
+        }
+        let mut pcs: Vec<_> = self.pc.iter().collect();
+        pcs.sort_by(|a, b| a.0.cmp(b.0));
+        for ((dev, slot), a) in pcs {
+            // Always five fields so an empty argument cannot be mistaken for the old format.
+            out.push_str(&format!("pc\t{}\t{slot}\t{}\t{}\n", clean(dev), clean(&a.kind), clean(&a.arg)));
         }
         out.push_str(&format!("set\tobs_host\t{}\n", clean(&self.obs.host)));
         out.push_str(&format!("set\tobs_port\t{}\n", self.obs.port));
@@ -151,20 +202,45 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut c = Config::default();
-        c.labels[3] = "Mute mic".into();
-        c.pc[4] = PcAction { kind: "obs.scene".into(), arg: "Gameplay".into() };
-        c.pc[5] = PcAction { kind: "obs.record".into(), arg: String::new() };
+        c.names.insert("B7936151".into(), "Desk Pico".into());
+        c.set_label("B7936151", 3, "Mute mic");
+        c.set_pc("B7936151", 4, PcAction { kind: "obs.scene".into(), arg: "Gameplay".into() });
+        c.set_pc("B7936151", 5, PcAction { kind: "obs.record".into(), arg: String::new() });
         c.obs.port = 4456;
         c.obs.password = "p w".into();
         c.discord.client_id = "123".into();
         c.start_hidden = true;
         let d = Config::parse(&c.serialize());
-        assert_eq!(d.labels[3], "Mute mic");
-        assert_eq!(d.pc[4], c.pc[4]);
-        assert_eq!(d.pc[5].kind, "obs.record");
+        assert_eq!(d.display_name("B7936151", "Deck"), "Desk Pico");
+        assert_eq!(d.display_name("other", "Deck"), "Deck");
+        assert_eq!(d.label("B7936151", 3), "Mute mic");
+        assert_eq!(d.label("B7936151", 4), "");
+        assert_eq!(d.pc_action("B7936151", 4), c.pc_action("B7936151", 4));
+        assert_eq!(d.pc_action("B7936151", 5).kind, "obs.record");
+        assert_eq!(d.pc_action("B7936151", 5).arg, "");
         assert_eq!(d.obs.port, 4456);
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden);
+    }
+
+    #[test]
+    fn old_single_deck_files_still_load() {
+        let old = "label\t3\tMute\npc\t4\tobs.scene\tGameplay\npc\t5\tobs.record\t\nset\tobs_port\t4455\n";
+        let c = Config::parse(old);
+        assert_eq!(c.label("v1", 3), "Mute");
+        assert_eq!(c.pc_action("v1", 4), PcAction { kind: "obs.scene".into(), arg: "Gameplay".into() });
+        assert_eq!(c.pc_action("v1", 5).kind, "obs.record");
+    }
+
+    #[test]
+    fn empty_values_remove_entries() {
+        let mut c = Config::default();
+        c.set_label("a", 1, "x");
+        c.set_label("a", 1, "  ");
+        assert_eq!(c.label("a", 1), "");
+        c.set_pc("a", 1, PcAction { kind: "launch".into(), arg: "x".into() });
+        c.set_pc("a", 1, PcAction::default());
+        assert_eq!(c.pc_action("a", 1).kind, "");
     }
 }

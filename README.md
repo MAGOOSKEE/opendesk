@@ -1,11 +1,13 @@
-# OpenDesk
+<p align="center"><img src="assets/brand/opendesk-wordmark-dark.svg" alt="OpenDesk" width="420"></p>
 
 One open source app for macro decks and mixers on Windows, macOS and Linux. Build the hardware, flash it,
 and set every key from a desktop app. No cloud, no account.
 
 - Keys are real USB keyboard keys, so shortcuts, media keys and typed text work even when OpenDesk is closed.
 - **PC actions** run while OpenDesk sits in the tray: open programs, folders and links, and control **OBS**.
-- The key map lives on the device itself (EEPROM), so you can move the deck between computers.
+- The key map lives on the device itself, so you can move the deck between computers.
+- Several decks at once, each with its own name, pages, labels and PC actions.
+- Pages, rotary encoders and sliders, on a Pro Micro or a Raspberry Pi Pico (see `docs/PROTOCOL-v2.md`).
 
 ## Status
 
@@ -66,14 +68,19 @@ Needs Rust (stable). On Linux install `libxkbcommon-dev libwayland-dev libfontco
 cargo run -p opendesk
 ```
 
-The protocol is in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+The device protocol is in [`docs/PROTOCOL-v2.md`](docs/PROTOCOL-v2.md) (v1, `docs/PROTOCOL.md`, is still supported). Firmware is in `firmware/promicro` and `firmware/pico`.
+
+Logo and icons are in `assets/brand`; `python scripts/gen_icons.py` regenerates the raster icons from the SVG (needs Pillow).
 
 ## Roadmap
 
-- Raspberry Pi Pico firmware with rotary encoders (with buttons) for mixer controls, a buzzer for sound effects,
-  and a plug-in LCD module for common display types.
+- Setup wizard: describe a custom deck (size, matrix or direct wiring, encoders, sliders, LEDs or a screen for
+  pages) and write it to the board from the app, with firmware flashing built in.
+- Key icons (Material icons, custom images, an icon editor like Elgato's) and an integrations tab per service.
+- Media Display role: a screen that shows information about your computer, driven by two encoders and two buttons.
+- Slider and encoder mapping to volume, OBS inputs and Discord.
+- Export and import of the whole configuration; profiles and per-app profile switching.
 - More Discord controls (push to talk, voice channel and volume).
-- Profiles and per-app profile switching, import and export.
 - Installer and signed builds.
 
 ## License

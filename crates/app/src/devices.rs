@@ -1,0 +1,171 @@
+//! Owns every connected deck on one thread: finds them, reconnects after unplugging, applies commands
+//! and turns their input into messages for the window.
+
+use opendesk_device::{Action, Caps, Deck, Descriptor, Error, Event};
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+pub enum Cmd {
+    Write { dev: String, slot: usize, action: Action },
+    Reset(String),
+    SetPage { dev: String, page: usize },
+}
+
+/// Everything the window needs to show a deck that just connected.
+pub struct Found {
+    pub id: String,
+    pub port: String,
+    pub caps: Caps,
+    pub desc: Descriptor,
+    pub slots: Vec<Action>,
+}
+
+pub enum Msg {
+    Connected(Box<Found>),
+    Disconnected(String),
+    Down(String, usize),
+    Up(String, usize),
+    Rotate(String, usize, i32),
+    Slider(String, usize, u16),
+    Page(String, usize),
+    Saved(String, usize),
+    ResetDone(String, Vec<Action>),
+    Failed(String),
+}
+
+fn load(d: &mut Deck) -> Result<Found, Error> {
+    let desc = if d.caps.protocol >= 2 {
+        // An unreadable descriptor still lets the keys be edited, on a guessed 3x5 grid.
+        d.read_descriptor().unwrap_or_else(|_| Descriptor::factory_promicro())
+    } else {
+        Descriptor::factory_promicro()
+    };
+    let slots = d.read_all()?;
+    let _ = d.request_page();
+    Ok(Found { id: d.caps.id.clone(), port: d.port_name.clone(), caps: d.caps.clone(), desc, slots })
+}
+
+pub fn spawn(tx: Sender<Msg>, rx: Receiver<Cmd>) {
+    std::thread::spawn(move || run(tx, rx));
+}
+
+fn run(tx: Sender<Msg>, rx: Receiver<Cmd>) {
+    let mut decks: Vec<Deck> = Vec::new();
+    // Ports that answered nothing sensible; do not poke them again for a while.
+    let mut bad: HashMap<String, Instant> = HashMap::new();
+    let mut last_scan = Instant::now() - Duration::from_secs(10);
+
+    loop {
+        if last_scan.elapsed() >= Duration::from_secs(2) {
+            last_scan = Instant::now();
+            bad.retain(|_, t| t.elapsed() < Duration::from_secs(20));
+            let mut skip: Vec<String> = decks.iter().map(|d| d.port_name.clone()).collect();
+            skip.extend(bad.keys().cloned());
+            for name in opendesk_device::candidate_ports().unwrap_or_default() {
+                if skip.contains(&name) {
+                    continue;
+                }
+                let Ok(mut d) = Deck::open(&name) else {
+                    bad.insert(name, Instant::now());
+                    continue;
+                };
+                if decks.iter().any(|x| x.caps.id == d.caps.id) {
+                    bad.insert(name, Instant::now()); // a second board claiming the same id
+                    continue;
+                }
+                match load(&mut d) {
+                    Ok(found) => {
+                        let _ = tx.send(Msg::Connected(Box::new(found)));
+                        decks.push(d);
+                    }
+                    Err(_) => {
+                        bad.insert(name, Instant::now());
+                    }
+                }
+            }
+        }
+
+        let mut cmds = Vec::new();
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(c) => cmds.push(c),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        for c in cmds {
+            handle(&mut decks, c, &tx);
+        }
+
+        decks.retain_mut(|d| {
+            let id = d.caps.id.clone();
+            match d.poll() {
+                Ok(events) => {
+                    for e in events {
+                        let _ = tx.send(match e {
+                            Event::Down(i) => Msg::Down(id.clone(), i),
+                            Event::Up(i) => Msg::Up(id.clone(), i),
+                            Event::Rotate(e, n) => Msg::Rotate(id.clone(), e, n),
+                            Event::Slider(i, v) => Msg::Slider(id.clone(), i, v),
+                            Event::Page(p) => Msg::Page(id.clone(), p),
+                        });
+                    }
+                    true
+                }
+                Err(_) => {
+                    let _ = tx.send(Msg::Disconnected(id));
+                    false
+                }
+            }
+        });
+
+        if decks.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
+    match cmd {
+        Cmd::Write { dev, slot, action } => {
+            let id = dev.clone();
+            run_on(decks, &id, tx, move |d| d.write_slot(slot, &action).map(|_| Msg::Saved(dev, slot)));
+        }
+        Cmd::Reset(dev) => {
+            let id = dev.clone();
+            run_on(decks, &id, tx, move |d| {
+                d.reset_defaults()?;
+                Ok(Msg::ResetDone(dev, d.read_all()?))
+            });
+        }
+        Cmd::SetPage { dev, page } => {
+            let id = dev.clone();
+            run_on(decks, &id, tx, move |d| d.set_page(page).map(|_| Msg::Page(dev, page)));
+        }
+    }
+}
+
+/// Runs a command on the deck with this id. A protocol error is reported; any other error means the
+/// deck is gone.
+fn run_on(decks: &mut Vec<Deck>, id: &str, tx: &Sender<Msg>, f: impl FnOnce(&mut Deck) -> Result<Msg, Error>) {
+    let Some(pos) = decks.iter().position(|d| d.caps.id == id) else {
+        let _ = tx.send(Msg::Failed("That deck is not connected.".into()));
+        return;
+    };
+    match f(&mut decks[pos]) {
+        // A page switch is confirmed by the device's own `P` event, not by us.
+        Ok(Msg::Page(..)) => {}
+        Ok(m) => {
+            let _ = tx.send(m);
+        }
+        Err(Error::Protocol(e)) => {
+            let _ = tx.send(Msg::Failed(format!("The deck said: {e}")));
+        }
+        Err(_) => {
+            decks.remove(pos);
+            let _ = tx.send(Msg::Disconnected(id.to_string()));
+        }
+    }
+}

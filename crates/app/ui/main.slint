@@ -1,6 +1,8 @@
 // OpenDesk main window. Sidebar on the left, one page on the right: Keys, Integrations, Settings.
 
-import { ComboBox, LineEdit, Switch } from "std-widgets.slint";
+import { ComboBox, LineEdit, ScrollView, Switch } from "std-widgets.slint";
+// Lexend, bundled so the look is the same on every system (SIL Open Font License).
+import "../../../assets/fonts/Lexend-VariableFont_wght.ttf";
 
 export struct KeyInfo {
     title: string,
@@ -11,6 +13,26 @@ export struct KeyInfo {
     selected: bool,
     // Shown in red, for example while Discord is muted.
     warn: bool,
+    // Small text in the corner: the key number, or E1 L / E1 PUSH / E1 R for an encoder.
+    caption: string,
+    // Input index on the current page; what select() receives.
+    input: int,
+}
+
+export struct DeviceInfo {
+    name: string,
+    detail: string,
+    selected: bool,
+}
+
+export struct PageInfo {
+    label: string,
+    active: bool,
+}
+
+export struct SliderInfo {
+    name: string,
+    value: float,
 }
 
 export global Backend {
@@ -20,7 +42,18 @@ export global Backend {
     in property <string> toast;
 
     // Keys page
+    in property <[DeviceInfo]> devices;
+    in property <[PageInfo]> pages;
     in property <[KeyInfo]> keys;
+    in property <[KeyInfo]> extras;
+    in property <[SliderInfo]> sliders;
+    in property <int> rows: 3;
+    in property <int> cols: 5;
+    in property <bool> has-device;
+    in property <bool> multi-page;
+    in property <int> text-limit: 27;
+    in property <[string]> page-targets;
+    in-out property <int> ed-page-index;
     in property <int> selected: -1;
     in property <string> selected-name;
     in-out property <int> ed-type;
@@ -60,6 +93,9 @@ export global Backend {
     in property <string> config-path;
 
     callback select(int);
+    callback select-device(int);
+    callback select-page(int);
+    callback rename-device(int, string);
     callback changed();
     callback save();
     callback revert();
@@ -171,10 +207,10 @@ component NavItem inherits Rectangle {
 
 component Tile inherits Rectangle {
     in property <KeyInfo> info;
-    in property <int> number;
+    in property <length> size: 100px;
     callback clicked;
-    width: 100px;
-    height: 100px;
+    width: root.size;
+    height: root.size;
     border-radius: Theme.r-lg;
     border-width: info.selected ? 2px : 1px;
     border-color: info.selected ? Theme.accent : Theme.rule;
@@ -193,10 +229,10 @@ component Tile inherits Rectangle {
     Text {
         x: parent.width - self.preferred-width - 10px;
         y: 7px;
-        text: root.number;
+        text: info.caption;
         color: info.pressed ? Theme.accent-ink : Theme.dim;
         font-family: "Consolas";
-        font-size: 11px;
+        font-size: root.size < 80px ? 9px : 11px;
     }
     Text {
         x: 8px;
@@ -205,7 +241,7 @@ component Tile inherits Rectangle {
         height: 48px;
         text: info.title;
         color: info.pressed ? Theme.accent-ink : Theme.text;
-        font-size: 13px;
+        font-size: root.size < 80px ? 10px : 13px;
         font-weight: 600;
         wrap: word-wrap;
         overflow: elide;
@@ -255,12 +291,12 @@ component Page inherits Rectangle {
 export component MainWindow inherits Window {
     title: "OpenDesk";
     icon: @image-url("../../../assets/icon-256.png");
-    min-width: 1060px;
+    min-width: 1100px;
     min-height: 620px;
-    preferred-width: 1140px;
-    preferred-height: 660px;
+    preferred-width: 1200px;
+    preferred-height: 700px;
     background: Theme.bg;
-    default-font-family: "Segoe UI";
+    default-font-family: "Lexend";
 
     // ---- Sidebar ----
     Rectangle {
@@ -271,16 +307,16 @@ export component MainWindow inherits Window {
         background: Theme.rail;
 
         Image {
-            x: 20px;
-            y: 22px;
-            width: 30px;
-            height: 30px;
-            source: @image-url("../../../assets/icon-256.png");
+            x: 18px;
+            y: 18px;
+            width: 36px;
+            height: 36px;
+            source: @image-url("../../../assets/brand/opendesk-icon.svg");
         }
         Text {
-            x: 60px;
-            y: 22px;
-            height: 30px;
+            x: 64px;
+            y: 18px;
+            height: 36px;
             text: "OpenDesk";
             color: Theme.text;
             font-size: 17px;
@@ -334,51 +370,114 @@ export component MainWindow inherits Window {
         // ======== Keys ========
         if Backend.page == 0: Page {
             title: "Keys";
-            subtitle: Backend.connected
+            subtitle: Backend.has-device
                 ? "Click a key to edit it. Press a key on the deck to find it here."
-                : "Plug in the deck. The keys keep working without OpenDesk; it is needed to change them and for PC actions.";
+                : "Plug in a deck. The keys keep working without OpenDesk; it is needed to change them and for PC actions.";
             width: parent.width;
             height: parent.height;
 
-            Rectangle {
+            // Left column: device tabs, page tabs, key grid, encoders, sliders. Scrolls when it is tall.
+            ScrollView {
                 x: 0px;
-                y: 84px;
-                width: 5 * 100px + 4 * 10px;
-                height: 3 * 100px + 2 * 10px;
-                for k[i] in Backend.keys: Tile {
-                    x: Math.mod(i, 5) * 110px;
-                    y: Math.floor(i / 5) * 110px;
-                    info: k;
-                    number: i + 1;
-                    clicked => { Backend.select(i); }
-                }
-            }
+                y: 70px;
+                width: 5 * 100px + 4 * 10px + 16px;
+                height: parent.height - 70px;
+                content-width: 5 * 100px + 4 * 10px;
+                content-height: gy + grid-h + ey + enc-rows * (tile + 10px) + sy + slider-h + 50px;
 
-            // Legend
-            HorizontalLayout {
-                x: 0px;
-                y: 84px + 3 * 100px + 2 * 10px + 18px;
-                width: 5 * 100px + 4 * 10px;
-                spacing: 14px;
-                alignment: start;
-                for t[i] in ["Shortcut", "Media", "Text", "PC action"]: HorizontalLayout {
+                property <length> tile: min(100px, (5 * 100px + 4 * 10px - (max(Backend.cols, 1) - 1) * 10px) / max(Backend.cols, 1));
+                property <length> tabs-h: (Backend.devices.length > 1 ? 44px : 0px) + (Backend.multi-page ? 44px : 0px);
+                property <length> gy: tabs-h;
+                property <length> grid-h: Backend.rows * (tile + 10px);
+                property <int> enc-rows: Backend.extras.length > 0 ? Math.ceil(Backend.extras.length / 3) : 0;
+                property <length> ey: Backend.extras.length > 0 ? 14px : 0px;
+                property <length> slider-h: Backend.sliders.length * 36px;
+                property <length> sy: Backend.sliders.length > 0 ? 14px : 0px;
+
+                // Device tabs (only with more than one deck)
+                if Backend.devices.length > 1: HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    height: 34px;
                     spacing: 6px;
-                    Rectangle {
-                        y: 6px;
-                        width: 14px;
-                        height: 4px;
-                        border-radius: 2px;
-                        background: Theme.kind-color(i + 1);
+                    alignment: start;
+                    for d[i] in Backend.devices: Chip {
+                        text: d.name;
+                        active: d.selected;
+                        clicked => { Backend.select-device(i); }
                     }
-                    Text { text: t; color: Theme.dim; font-size: 11px; }
+                }
+
+                // Page tabs
+                if Backend.multi-page: HorizontalLayout {
+                    x: 0px;
+                    y: Backend.devices.length > 1 ? 44px : 0px;
+                    height: 34px;
+                    spacing: 6px;
+                    alignment: start;
+                    for pg[i] in Backend.pages: Chip {
+                        text: pg.label;
+                        active: pg.active;
+                        tone: Theme.kind-color(5);
+                        clicked => { Backend.select-page(i); }
+                    }
+                }
+
+                // Key grid
+                for k[i] in Backend.keys: Tile {
+                    x: Math.mod(i, max(Backend.cols, 1)) * (tile + 10px);
+                    y: gy + Math.floor(i / max(Backend.cols, 1)) * (tile + 10px);
+                    size: tile;
+                    info: k;
+                    clicked => { Backend.select(k.input); }
+                }
+
+                // Encoders: left turn, push, right turn
+                for k[i] in Backend.extras: Tile {
+                    x: Math.mod(i, 3) * (tile + 10px);
+                    y: gy + grid-h + ey + Math.floor(i / 3) * (tile + 10px);
+                    size: tile;
+                    info: k;
+                    clicked => { Backend.select(k.input); }
+                }
+
+                // Sliders (their value is shown live; mapping them to volume comes next)
+                for sl[i] in Backend.sliders: Rectangle {
+                    x: 0px;
+                    y: gy + grid-h + ey + enc-rows * (tile + 10px) + sy + i * 36px;
+                    width: 5 * 100px + 4 * 10px;
+                    height: 30px;
+                    Text {
+                        x: 0px;
+                        width: 80px;
+                        text: sl.name;
+                        color: Theme.dim;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        x: 90px;
+                        y: 10px;
+                        width: parent.width - 90px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: Theme.field;
+                        Rectangle {
+                            x: 0px;
+                            width: parent.width * sl.value;
+                            height: parent.height;
+                            border-radius: 5px;
+                            background: Theme.accent;
+                        }
+                    }
                 }
             }
 
             Card {
-                x: 5 * 100px + 4 * 10px + 24px;
-                y: 84px;
+                x: 5 * 100px + 4 * 10px + 16px + 24px;
+                y: 70px;
                 width: parent.width - self.x;
-                height: parent.height - 84px;
+                height: parent.height - 70px;
 
                 if Backend.selected < 0: Text {
                     text: "Select a key to edit it";
@@ -415,6 +514,7 @@ export component MainWindow inherits Window {
                         Chip { text: "Media"; tone: Theme.kind-color(2); active: Backend.ed-type == 2; clicked => { Backend.ed-type = 2; Backend.changed(); } }
                         Chip { text: "Text"; tone: Theme.kind-color(3); active: Backend.ed-type == 3; clicked => { Backend.ed-type = 3; Backend.changed(); } }
                         Chip { text: "PC"; tone: Theme.kind-color(4); active: Backend.ed-type == 4; clicked => { Backend.ed-type = 4; Backend.changed(); } }
+                        if Backend.multi-page: Chip { text: "Page"; tone: Theme.kind-color(5); active: Backend.ed-type == 5; clicked => { Backend.ed-type = 5; Backend.changed(); } }
                     }
 
                     if Backend.ed-type == 1: VerticalLayout {
@@ -475,7 +575,7 @@ export component MainWindow inherits Window {
 
                     if Backend.ed-type == 3: VerticalLayout {
                         spacing: 10px;
-                        Caption { text: "TYPES THIS TEXT (UP TO 27 CHARACTERS)"; }
+                        Caption { text: "TYPES THIS TEXT (UP TO " + Backend.text-limit + " CHARACTERS)"; }
                         LineEdit {
                             text <=> Backend.ed-text;
                             placeholder-text: "Text to type";
@@ -495,6 +595,16 @@ export component MainWindow inherits Window {
                             text <=> Backend.ed-pc-arg;
                             placeholder-text: Backend.pc-hint;
                             edited(t) => { Backend.changed(); }
+                        }
+                    }
+
+                    if Backend.ed-type == 5: VerticalLayout {
+                        spacing: 10px;
+                        Caption { text: "CHANGES THE PAGE ON THE DECK"; }
+                        ComboBox {
+                            model: Backend.page-targets;
+                            current-index <=> Backend.ed-page-index;
+                            selected(s) => { Backend.changed(); }
                         }
                     }
 
@@ -645,6 +755,40 @@ export component MainWindow inherits Window {
             subtitle: "OpenDesk keeps running in the tray so PC actions work while the window is closed.";
             width: parent.width;
             height: parent.height;
+
+            Card {
+                x: 0px;
+                y: 84px + 220px + 16px;
+                width: min(parent.width, 560px);
+                height: 90px + Backend.devices.length * 44px;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 10px;
+                    alignment: start;
+                    Caption { text: "DECKS"; }
+                    if Backend.devices.length == 0: Text {
+                        text: "No deck connected.";
+                        color: Theme.dim;
+                        font-size: 13px;
+                    }
+                    for d[i] in Backend.devices: HorizontalLayout {
+                        spacing: 10px;
+                        LineEdit {
+                            text: d.name;
+                            placeholder-text: "Name";
+                            accepted(t) => { Backend.rename-device(i, t); }
+                        }
+                        Text {
+                            text: d.detail;
+                            color: Theme.dim;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            width: 170px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
 
             Card {
                 x: 0px;

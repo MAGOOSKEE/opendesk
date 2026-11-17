@@ -231,8 +231,9 @@ impl Deck {
             return Err(Error::Protocol("not an OpenDesk device".into()));
         };
         if self.caps.id.is_empty() {
-            // v1 has no id: the port name is the best stable handle.
-            self.caps.id = format!("v1-{}", self.port_name);
+            // v1 has no id and the port name changes between plugs, so every v1 deck is just "v1".
+            // Flash v2 firmware to tell several decks apart.
+            self.caps.id = "v1".into();
         }
         Ok(())
     }
@@ -373,7 +374,11 @@ impl Deck {
 
     /// Pulls pending bytes and returns events. An `Err` means the port went away.
     pub fn poll(&mut self) -> Result<Vec<Event>, Error> {
-        self.read_some()?;
+        // Only read when bytes are waiting, so an idle deck never costs a read timeout, and an
+        // unplugged one fails here.
+        if self.port.bytes_to_read()? > 0 {
+            self.read_some()?;
+        }
         while self.take_line().is_some() {
             // Stray replies outside a request are ignored.
         }

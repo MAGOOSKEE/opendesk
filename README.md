@@ -9,6 +9,7 @@ and set every key from a desktop app. No cloud, no account.
 - Several decks at once, each with its own name, pages, labels and PC actions.
 - Pages, rotary encoders and sliders, on a Pro Micro or a Raspberry Pi Pico (see `docs/PROTOCOL-v2.md`).
 - Key icons: pick from 248 Material icons or import your own picture, with colors, gradient, border and size. A key that launches an application shows that application's own icon (Windows).
+- Encoders can nudge volumes (system, an OBS input, Discord) or drive an interactive screen (choose page and option, back, select); any key can do the same with a Screen action.
 - Sliders control system volume, an OBS input's volume, or Discord's speaker or microphone volume.
 
 ## Status
@@ -80,7 +81,7 @@ Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: se
   pages) and write it to the board from the app, with firmware flashing built in.
 - Launch keys: application icons on macOS and Linux (Windows already shows the real icon), and icon text overlays.
 - More Media Display pages (now playing, per-app volume).
-- Encoder mapping to volume and other targets (sliders already control system, OBS and Discord volume).
+- Hold-to-repeat and acceleration for encoder volume, and per-app profile switching.
 - Profiles and per-app profile switching.
 - More Discord controls (push to talk, voice channel and volume).
 - Installer and signed builds.

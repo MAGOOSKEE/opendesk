@@ -1,6 +1,7 @@
 //! What a "PC" key can do. Runs on its own thread so a slow program never freezes the window or the deck.
 
 use crate::config::ObsSettings;
+use crate::discord;
 use crate::obs::{self, Obs};
 use std::sync::mpsc::{self, Sender};
 
@@ -19,6 +20,8 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "obs.mute", label: "OBS: mute / unmute an input", hint: "Input name, for example Mic/Aux" },
     Kind { id: "obs.replay", label: "OBS: save replay buffer", hint: "" },
     Kind { id: "obs.vcam", label: "OBS: start / stop virtual camera", hint: "" },
+    Kind { id: "discord.mute", label: "Discord: mute / unmute", hint: "" },
+    Kind { id: "discord.deafen", label: "Discord: deafen / undeafen", hint: "" },
 ];
 
 pub fn kind_index(id: &str) -> usize {
@@ -38,6 +41,7 @@ pub enum Job {
     Run { kind: String, arg: String },
     Settings(ObsSettings),
     TestObs,
+    DiscordConfigure(discord::Settings),
 }
 
 /// What the runner reports back to the window.
@@ -46,9 +50,21 @@ pub enum Report {
     Failed(String),
     /// Result of connecting to OBS: connected or not, and a message.
     Obs(bool, String),
+    Discord(discord::State),
 }
 
-pub fn spawn(notify: impl Fn(Report) + Send + 'static, initial: ObsSettings) -> Sender<Job> {
+pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettings, initial_discord: discord::Settings) -> Sender<Job> {
+    let notify = std::sync::Arc::new(notify);
+    let discord_tx = {
+        let n = notify.clone();
+        discord::spawn(
+            move |e| match e {
+                discord::Event::State(s) => n(Report::Discord(s)),
+                discord::Event::Failed(t) => n(Report::Failed(t)),
+            },
+            initial_discord,
+        )
+    };
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         let mut settings = initial;
@@ -68,6 +84,11 @@ pub fn spawn(notify: impl Fn(Report) + Send + 'static, initial: ObsSettings) -> 
                         }
                         Err(e) => notify(Report::Obs(false, e)),
                     }
+                }
+                Job::DiscordConfigure(s) => drop(discord_tx.send(discord::Job::Configure(s))),
+                Job::Run { kind, .. } if kind.starts_with("discord.") => {
+                    let job = if kind == "discord.mute" { discord::Job::ToggleMute } else { discord::Job::ToggleDeafen };
+                    let _ = discord_tx.send(job);
                 }
                 Job::Run { kind, arg } if kind == "launch" => match launch(&arg) {
                     Ok(()) => notify(Report::Done(format!("Opened {}", arg.trim()))),

@@ -6,6 +6,7 @@
 //!   pc    <i> <kind> <arg>
 //!   set   <name> <value>
 
+use crate::discord;
 use opendesk_device::KEY_COUNT;
 use std::path::PathBuf;
 
@@ -33,6 +34,7 @@ pub struct Config {
     pub labels: Vec<String>,
     pub pc: Vec<PcAction>,
     pub obs: ObsSettings,
+    pub discord: discord::Settings,
     pub start_hidden: bool,
 }
 
@@ -42,6 +44,7 @@ impl Default for Config {
             labels: vec![String::new(); KEY_COUNT],
             pc: vec![PcAction::default(); KEY_COUNT],
             obs: ObsSettings::default(),
+            discord: discord::Settings::default(),
             start_hidden: false,
         }
     }
@@ -90,6 +93,8 @@ impl Config {
                         "obs_host" => c.obs.host = v.to_string(),
                         "obs_port" => c.obs.port = v.parse().unwrap_or(4455),
                         "obs_password" => c.obs.password = v.to_string(),
+                        "discord_client_id" => c.discord.client_id = v.to_string(),
+                        "discord_client_secret" => c.discord.client_secret = v.to_string(),
                         "start_hidden" => c.start_hidden = v == "1",
                         _ => {}
                     }
@@ -115,6 +120,12 @@ impl Config {
         out.push_str(&format!("set\tobs_port\t{}\n", self.obs.port));
         if !self.obs.password.is_empty() {
             out.push_str(&format!("set\tobs_password\t{}\n", clean(&self.obs.password)));
+        }
+        if !self.discord.client_id.is_empty() {
+            out.push_str(&format!("set\tdiscord_client_id\t{}\n", clean(&self.discord.client_id)));
+        }
+        if !self.discord.client_secret.is_empty() {
+            out.push_str(&format!("set\tdiscord_client_secret\t{}\n", clean(&self.discord.client_secret)));
         }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
         out
@@ -145,6 +156,7 @@ mod tests {
         c.pc[5] = PcAction { kind: "obs.record".into(), arg: String::new() };
         c.obs.port = 4456;
         c.obs.password = "p w".into();
+        c.discord.client_id = "123".into();
         c.start_hidden = true;
         let d = Config::parse(&c.serialize());
         assert_eq!(d.labels[3], "Mute mic");
@@ -152,6 +164,7 @@ mod tests {
         assert_eq!(d.pc[5].kind, "obs.record");
         assert_eq!(d.obs.port, 4456);
         assert_eq!(d.obs.password, "p w");
+        assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden);
     }
 }

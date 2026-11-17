@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod discord;
 mod integrations;
 mod keys;
 mod obs;
@@ -88,6 +89,7 @@ struct State {
     connected: bool,
     reset_armed: bool,
     toast_until: Option<Instant>,
+    discord: discord::State,
     cfg: Config,
 }
 
@@ -116,12 +118,20 @@ impl App {
             .map(|i| {
                 let (title, sub, kind) = keys::summary(&self.table, &st.slots[i], &st.cfg.pc[i]);
                 let label = st.cfg.labels[i].trim();
+                // Discord keys show the live state instead of the action name.
+                let (live, warn) = match (&st.slots[i], st.cfg.pc[i].kind.as_str(), st.discord.connected) {
+                    (Action::App, "discord.mute", true) => (Some(if st.discord.mute { "Mic muted" } else { "Mic live" }), st.discord.mute),
+                    (Action::App, "discord.deafen", true) => (Some(if st.discord.deaf { "Deafened" } else { "Hearing" }), st.discord.deaf),
+                    _ => (None, false),
+                };
+                let title = live.map(str::to_string).unwrap_or(title);
                 KeyInfo {
                     title: if label.is_empty() { title } else { label.to_string() }.into(),
                     subtitle: sub.into(),
                     kind,
                     pressed: st.down[i],
                     selected: st.selected == Some(i),
+                    warn,
                 }
             })
             .collect();
@@ -329,6 +339,26 @@ impl App {
         let _ = self.jobs.send(Job::TestObs);
     }
 
+    fn discord_apply(&self) {
+        let (id, secret) = {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            (b.get_discord_client_id().trim().to_string(), b.get_discord_secret().trim().to_string())
+        };
+        if id.is_empty() || secret.is_empty() {
+            self.toast("Enter the Client ID and Client Secret from your Discord application.");
+            return;
+        }
+        let settings = discord::Settings { client_id: id, client_secret: secret };
+        {
+            let mut st = self.st.borrow_mut();
+            st.cfg.discord = settings.clone();
+            st.cfg.save();
+        }
+        self.ui().global::<Backend>().set_discord_status("Connecting...".into());
+        let _ = self.jobs.send(Job::DiscordConfigure(settings));
+    }
+
     fn settings_changed(&self) {
         let (auto, hidden) = {
             let ui = self.ui();
@@ -438,6 +468,16 @@ impl App {
             }
             Msg::Report(Report::Done(t)) => self.toast(&t),
             Msg::Report(Report::Failed(e)) => self.toast(&e),
+            Msg::Report(Report::Discord(d)) => {
+                {
+                    let ui = self.ui();
+                    let b = ui.global::<Backend>();
+                    b.set_discord_connected(d.connected);
+                    b.set_discord_status(d.status.as_str().into());
+                }
+                self.st.borrow_mut().discord = d;
+                self.refresh_tiles();
+            }
             Msg::Report(Report::Obs(ok, t)) => {
                 let ui = self.ui();
                 let b = ui.global::<Backend>();
@@ -480,6 +520,8 @@ fn main() {
         b.set_obs_host(cfg.obs.host.as_str().into());
         b.set_obs_port(cfg.obs.port.to_string().into());
         b.set_obs_password(cfg.obs.password.as_str().into());
+        b.set_discord_client_id(cfg.discord.client_id.as_str().into());
+        b.set_discord_secret(cfg.discord.client_secret.as_str().into());
         b.set_start_hidden(cfg.start_hidden);
         b.set_autostart(auto_launch().and_then(|a| a.is_enabled().ok()).unwrap_or(false));
         b.set_version(env!("CARGO_PKG_VERSION").into());
@@ -490,7 +532,7 @@ fn main() {
     let (msg_tx, msg_rx) = mpsc::channel();
     let worker_tx = msg_tx.clone();
     std::thread::spawn(move || worker(cmd_rx, worker_tx));
-    let jobs = integrations::spawn(move |r| drop(msg_tx.send(Msg::Report(r))), cfg.obs.clone());
+    let jobs = integrations::spawn(move |r| drop(msg_tx.send(Msg::Report(r))), cfg.obs.clone(), cfg.discord.clone());
 
     let tray = tray::Tray::new();
     let hide_on_close = tray.is_some();
@@ -506,6 +548,7 @@ fn main() {
             connected: false,
             reset_armed: false,
             toast_until: None,
+            discord: discord::State::default(),
             cfg,
         }),
         table,
@@ -537,6 +580,8 @@ fn main() {
         b.on_capture(move |t, c, s, al, m| a.capture(&t, c, s, al, m));
         let a = app.clone();
         b.on_obs_apply(move || a.obs_apply());
+        let a = app.clone();
+        b.on_discord_apply(move || a.discord_apply());
         let a = app.clone();
         b.on_settings_changed(move || a.settings_changed());
     }

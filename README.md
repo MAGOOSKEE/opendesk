@@ -40,8 +40,23 @@ OpenDesk under **Integrations**. Give a key the **PC** action and pick what it d
 
 ## Discord
 
-Use Discord's own keybinds today: in Discord open **Settings > Keybinds**, assign Toggle Mute and Toggle
-Deafen to F13 and F14, then give two keys those shortcuts. A direct integration with live mute status is planned.
+Two ways:
+
+**Direct (recommended).** Keys can mute and deafen and show the live state (Mic muted, Mic live, ...), even when
+you change it in Discord itself. Setup, once:
+
+1. Open <https://discord.com/developers/applications> and create an application (free, any name).
+2. Under **OAuth2**, add `http://localhost` as a redirect.
+3. Copy the **Client ID** and **Client Secret** into OpenDesk under **Integrations > Discord** and click
+   **Save and connect**. Discord asks you to approve OpenDesk once.
+4. Give a key the **PC** action **Discord: mute / unmute** or **Discord: deafen / undeafen**.
+
+The Client Secret and the login token are stored in your OpenDesk settings folder on your computer only.
+OpenDesk talks to the Discord app on the same machine (the same local channel Rich Presence uses) and to
+`discord.com` once to exchange the approval for a token. Discord must be running.
+
+**No setup.** In Discord open **Settings > Keybinds**, assign Toggle Mute and Toggle Deafen to F13 and F14, then
+give two keys those shortcuts.
 
 ## Build from source
 
@@ -57,7 +72,7 @@ The protocol is in [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
 
 - Raspberry Pi Pico firmware with rotary encoders (with buttons) for mixer controls, a buzzer for sound effects,
   and a plug-in LCD module for common display types.
-- Direct Discord integration (mute and deafen state on the key).
+- More Discord controls (push to talk, voice channel and volume).
 - Profiles and per-app profile switching, import and export.
 - Installer and signed builds.
 

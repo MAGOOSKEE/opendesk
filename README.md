@@ -70,16 +70,16 @@ cargo run -p opendesk
 
 The device protocol is in [`docs/PROTOCOL-v2.md`](docs/PROTOCOL-v2.md) (v1, `docs/PROTOCOL.md`, is still supported). Firmware is in `firmware/promicro` and `firmware/pico`.
 
-Logo and icons are in `assets/brand`; `python scripts/gen_icons.py` regenerates the raster icons from the SVG (needs Pillow).
+Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: see `assets/icons/README.md`. Logo and app icons are in `assets/brand`; `python scripts/gen_icons.py` regenerates the raster icons from the SVG (needs Pillow).
 
 ## Roadmap
 
 - Setup wizard: describe a custom deck (size, matrix or direct wiring, encoders, sliders, LEDs or a screen for
   pages) and write it to the board from the app, with firmware flashing built in.
-- Key icons (Material icons, custom images, an icon editor like Elgato's) and an integrations tab per service.
-- Media Display role: a screen that shows information about your computer, driven by two encoders and two buttons.
+- Custom image icons and a fuller icon editor (shapes, text, gradients).
+- More Media Display pages (now playing, per-app volume).
 - Slider and encoder mapping to volume, OBS inputs and Discord.
-- Export and import of the whole configuration; profiles and per-app profile switching.
+- Profiles and per-app profile switching.
 - More Discord controls (push to talk, voice channel and volume).
 - Installer and signed builds.
 

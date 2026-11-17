@@ -6,6 +6,7 @@ mod config;
 mod devices;
 mod discord;
 mod display;
+mod icons;
 mod integrations;
 mod keys;
 mod obs;
@@ -137,6 +138,8 @@ struct State {
     wiz_focus: Option<(usize, usize)>,
     metrics: std::sync::Arc<std::sync::Mutex<display::Metrics>>,
     obs_connected: bool,
+    /// Icon being edited for the selected key: `None` means automatic.
+    ed_icon: Option<icons::IconSpec>,
 }
 
 /// A device made in the app. It may or may not have been written to a board.
@@ -158,6 +161,8 @@ struct App {
     cmd: Sender<Cmd>,
     jobs: Sender<Job>,
     tray: Option<tray::Tray>,
+    /// Decoded icon images by name (decoding an SVG on every redraw would be wasteful).
+    icon_cache: RefCell<HashMap<String, slint::Image>>,
 }
 
 impl App {
@@ -189,6 +194,13 @@ impl App {
             _ => (None, false),
         };
         let title = live.map(str::to_string).unwrap_or(title);
+        let (icon, has_icon, fg, bg, has_bg) = match self.effective_icon(st, dev, input).and_then(|s| self.image_for(&s.name).map(|i| (s, i))) {
+            Some((spec, img)) => {
+                let has_bg = icons::valid_hex(&spec.bg);
+                (img, true, icons::color(&spec.fg), if has_bg { icons::color(&spec.bg) } else { icons::color("1B1E24") }, has_bg)
+            }
+            None => (slint::Image::default(), false, icons::color("FFFFFF"), icons::color("1B1E24"), false),
+        };
         KeyInfo {
             title: if label.is_empty() { title } else { label.to_string() }.into(),
             subtitle: sub.into(),
@@ -198,7 +210,131 @@ impl App {
             warn,
             caption: caption.into(),
             input: input as i32,
+            icon,
+            has_icon,
+            icon_fg: fg,
+            icon_bg: bg,
+            icon_has_bg: has_bg,
         }
+    }
+
+    // ---- icons ----
+
+    fn image_for(&self, name: &str) -> Option<slint::Image> {
+        let mut cache = self.icon_cache.borrow_mut();
+        if let Some(i) = cache.get(name) {
+            return Some(i.clone());
+        }
+        let img = icons::load(name)?;
+        cache.insert(name.to_string(), img.clone());
+        Some(img)
+    }
+
+    /// The icon a key shows: the one the user chose, else an automatic one, else none.
+    fn effective_icon(&self, st: &State, dev: &Dev, input: usize) -> Option<icons::IconSpec> {
+        let slot = dev.slot(input);
+        match st.cfg.icon(&dev.id, slot) {
+            Some(s) if s.name == "none" => None,
+            Some(s) => Some(s.clone()),
+            None => icons::default_for(&dev.action(input), &st.cfg.pc_action(&dev.id, slot), &st.discord),
+        }
+    }
+
+    /// Shows the icon being edited (or the automatic one) in the editor.
+    fn refresh_icon_props(&self) {
+        let st = self.st.borrow();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let spec = match (&st.ed_icon, st.dev(), st.sel) {
+            (Some(s), _, _) if s.name == "none" => None,
+            (Some(s), _, _) => Some(s.clone()),
+            (None, Some(d), Some(i)) => icons::default_for(&d.action(i), &st.cfg.pc_action(&d.id, d.slot(i)), &st.discord),
+            _ => None,
+        };
+        let index_of = |hex: &str| icons::PALETTE.iter().position(|p| p.eq_ignore_ascii_case(hex)).map_or(-1, |i| i as i32);
+        match spec.and_then(|s| self.image_for(&s.name).map(|i| (s, i))) {
+            Some((s, img)) => {
+                b.set_ed_has_icon(true);
+                b.set_ed_icon(img);
+                b.set_ed_icon_fg(icons::color(&s.fg));
+                b.set_ed_icon_has_bg(icons::valid_hex(&s.bg));
+                b.set_ed_icon_bg(icons::color(if icons::valid_hex(&s.bg) { &s.bg } else { "1B1E24" }));
+                b.set_ed_icon_fg_index(index_of(&s.fg));
+                b.set_ed_icon_bg_index(index_of(&s.bg));
+            }
+            None => {
+                b.set_ed_has_icon(false);
+                b.set_ed_icon(slint::Image::default());
+                b.set_ed_icon_has_bg(false);
+                b.set_ed_icon_fg_index(-1);
+                b.set_ed_icon_bg_index(-1);
+            }
+        }
+    }
+
+    fn fill_picker(&self, query: &str) {
+        let list: Vec<IconInfo> = icons::search(query)
+            .into_iter()
+            .filter_map(|n| self.image_for(n).map(|image| IconInfo { name: n.into(), image }))
+            .collect();
+        self.ui().global::<Backend>().set_picker_icons(ModelRc::from(Rc::new(VecModel::from(list))));
+    }
+
+    fn icon_open(&self) {
+        self.fill_picker("");
+        self.ui().global::<Backend>().set_picker_open(true);
+    }
+
+    fn icon_close(&self) {
+        self.ui().global::<Backend>().set_picker_open(false);
+    }
+
+    /// The icon to change colours on: the one being edited, else the automatic one.
+    fn icon_base(&self) -> Option<icons::IconSpec> {
+        let st = self.st.borrow();
+        match (&st.ed_icon, st.dev(), st.sel) {
+            (Some(s), _, _) if s.name == "none" => None,
+            (Some(s), _, _) => Some(s.clone()),
+            (None, Some(d), Some(i)) => icons::default_for(&d.action(i), &st.cfg.pc_action(&d.id, d.slot(i)), &st.discord),
+            _ => None,
+        }
+    }
+
+    fn icon_pick(&self, name: &str) {
+        let base = self.icon_base();
+        {
+            let mut st = self.st.borrow_mut();
+            st.ed_icon = Some(icons::IconSpec {
+                name: name.to_string(),
+                fg: base.as_ref().map_or("FFFFFF".to_string(), |b| b.fg.clone()),
+                bg: base.map_or(String::new(), |b| b.bg),
+            });
+        }
+        self.icon_close();
+        self.on_changed();
+        self.refresh_icon_props();
+    }
+
+    fn icon_clear(&self) {
+        self.st.borrow_mut().ed_icon = Some(icons::IconSpec::new("none", ""));
+        self.on_changed();
+        self.refresh_icon_props();
+    }
+
+    fn icon_color(&self, foreground: bool, index: i32) {
+        let Some(mut spec) = self.icon_base() else { return self.toast("Choose an icon first.") };
+        let hex = if index < 0 { String::new() } else { icons::PALETTE.get(index as usize).map_or(String::new(), |h| h.to_string()) };
+        if foreground {
+            if hex.is_empty() {
+                return;
+            }
+            spec.fg = hex;
+        } else {
+            spec.bg = hex;
+        }
+        self.st.borrow_mut().ed_icon = Some(spec);
+        self.on_changed();
+        self.refresh_icon_props();
     }
 
     fn refresh_ui(&self) {
@@ -267,7 +403,7 @@ impl App {
                 extras.push(self.tile(&st, dev, *k, format!("E{n} PUSH")));
             } else {
                 // Keep three tiles per encoder so the rows line up: a quiet placeholder.
-                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, warn: false, caption: format!("E{n}").into(), input: -1 });
+                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, warn: false, caption: format!("E{n}").into(), input: -1, icon: slint::Image::default(), has_icon: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false });
             }
             extras.push(self.tile(&st, dev, dev.caps.keys + 2 * e, format!("E{n} R")));
         }
@@ -355,10 +491,13 @@ impl App {
             }
         }
         b.set_ed_label(st.cfg.label(&dev.id, slot).into());
+        let stored_icon = st.cfg.icon(&dev.id, slot).cloned();
         b.set_dirty(false);
         b.set_message(SharedString::new());
         drop(st);
         drop(ui);
+        self.st.borrow_mut().ed_icon = stored_icon;
+        self.refresh_icon_props();
         self.update_derived();
     }
 
@@ -500,6 +639,8 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             st.cfg.set_label(&dev_id, slot, &label);
+            let spec = st.ed_icon.clone();
+            st.cfg.set_icon(&dev_id, slot, spec);
             if action == Action::App {
                 st.cfg.set_pc(&dev_id, slot, pc);
             }
@@ -725,6 +866,9 @@ impl App {
             }
             for ((id, slot), a) in &b.cfg.pc {
                 st.cfg.pc.insert((retarget(id), *slot), a.clone());
+            }
+            for ((id, slot), i) in &b.cfg.icons {
+                st.cfg.icons.insert((retarget(id), *slot), i.clone());
             }
             st.cfg.obs.host = b.cfg.obs.host.clone();
             st.cfg.obs.port = b.cfg.obs.port;
@@ -1538,6 +1682,55 @@ impl App {
     }
 }
 
+/// A virtual deck for screenshots and for trying the window without hardware.
+fn demo_deck(cfg: &mut Config) -> Found {
+    use opendesk_device::{PAGE_NEXT, MOD_CTRL};
+    let mut desc = Desc::factory_promicro();
+    desc.name = "Demo deck".into();
+    desc.pages = 2;
+    let caps = Caps {
+        protocol: 2,
+        id: "DEMO".into(),
+        name: "Demo deck".into(),
+        fw: "demo".into(),
+        chip: "rp2040".into(),
+        keys: 15,
+        pages: 2,
+        slot_size: 32,
+        slots: 256,
+        role: 1,
+        ..Caps::default()
+    };
+    let mut slots = vec![Action::None; caps.used_slots()];
+    let sample = [
+        Action::Media(0x00CD),
+        Action::Media(0x00B5),
+        Action::Media(0x00B6),
+        Action::Media(0x00E9),
+        Action::Media(0x00EA),
+        Action::Media(0x00E2),
+        Action::App,
+        Action::App,
+        Action::App,
+        Action::App,
+        Action::App,
+        Action::Page(PAGE_NEXT),
+        Action::Text("hello".into()),
+        Action::Key { mods: MOD_CTRL, code: 0x06 },
+    ];
+    for (i, a) in sample.into_iter().enumerate() {
+        slots[i] = a;
+    }
+    for (slot, kind) in [(6, "obs.record"), (7, "obs.stream"), (8, "discord.mute"), (9, "discord.deafen"), (10, "launch")] {
+        cfg.set_pc("DEMO", slot, PcAction { kind: kind.into(), arg: "x".into() });
+    }
+    cfg.set_label("DEMO", 13, "Copy");
+    cfg.set_icon("DEMO", 13, Some(icons::IconSpec { name: "content_copy".into(), fg: "FFFFFF".into(), bg: "3B8CFF".into() }));
+    cfg.set_icon("DEMO", 12, Some(icons::IconSpec { name: "emoji_emotions".into(), fg: "F5A524".into(), bg: String::new() }));
+    cfg.set_label("DEMO", 12, "Greet");
+    Found { id: "DEMO".into(), port: "demo".into(), caps, desc, slots }
+}
+
 fn auto_launch() -> Option<auto_launch::AutoLaunch> {
     let exe = std::env::current_exe().ok()?;
     auto_launch::AutoLaunchBuilder::new()
@@ -1572,6 +1765,7 @@ fn main() {
         b.set_media_names(ModelRc::from(Rc::new(VecModel::from(media))));
         let pc: Vec<SharedString> = integrations::KINDS.iter().map(|k| k.label.into()).collect();
         b.set_pc_kinds(ModelRc::from(Rc::new(VecModel::from(pc))));
+        b.set_palette(ModelRc::from(Rc::new(VecModel::from(icons::PALETTE.iter().map(|h| icons::color(h)).collect::<Vec<_>>()))));
         b.set_obs_host(cfg.obs.host.as_str().into());
         b.set_obs_port(cfg.obs.port.to_string().into());
         b.set_obs_password(cfg.obs.password.as_str().into());
@@ -1597,6 +1791,7 @@ fn main() {
             }
         });
     }
+    let demo_tx = msg_tx.clone();
     let jobs = integrations::spawn(move |r| drop(msg_tx.send(Msg::Report(r))), cfg.obs.clone(), cfg.discord.clone());
 
     let tray = tray::Tray::new();
@@ -1622,11 +1817,13 @@ fn main() {
             wiz_focus: None,
             metrics: display::spawn_metrics(),
             obs_connected: false,
+            ed_icon: None,
         }),
         table,
         cmd: cmd_tx,
         jobs,
         tray,
+        icon_cache: RefCell::new(HashMap::new()),
     });
     {
         // Saved designs come back as drafts.
@@ -1673,6 +1870,20 @@ fn main() {
         b.on_settings_changed(move || a.settings_changed());
         let a = app.clone();
         b.on_export_config(move || a.export_config());
+        let a = app.clone();
+        b.on_icon_open(move || a.icon_open());
+        let a = app.clone();
+        b.on_icon_close(move || a.icon_close());
+        let a = app.clone();
+        b.on_icon_search(move |q| a.fill_picker(&q));
+        let a = app.clone();
+        b.on_icon_pick(move |n| a.icon_pick(&n));
+        let a = app.clone();
+        b.on_icon_clear(move || a.icon_clear());
+        let a = app.clone();
+        b.on_icon_fg(move |i| a.icon_color(true, i));
+        let a = app.clone();
+        b.on_icon_bg(move |i| a.icon_color(false, i));
         let a = app.clone();
         b.on_wiz_select(move |i| a.wiz_select(i));
         let a = app.clone();
@@ -1741,6 +1952,15 @@ fn main() {
 
     // `--page 1` opens straight to a page (0 Keys, 1 Integrations, 2 Settings); handy for screenshots.
     let args: Vec<String> = std::env::args().collect();
+    // `--demo` shows a virtual deck with sample keys (for screenshots; run it with its own APPDATA).
+    if args.iter().any(|a| a == "--demo") {
+        let found = demo_deck(&mut app.st.borrow_mut().cfg);
+        let _ = demo_tx.send(Msg::Device(DevMsg::Connected(Box::new(found))));
+        if args.iter().any(|a| a == "--demo-picker") {
+            app.st.borrow_mut().sel = Some(0);
+            app.icon_open();
+        }
+    }
     if let Some(p) = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
         ui.global::<Backend>().set_page(p);
     }

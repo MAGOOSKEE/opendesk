@@ -4,6 +4,7 @@
 //!     cargo run -p opendesk-device --example configure -- COM8 demo     (3 pages, 2 encoders, 1 slider)
 //!     cargo run -p opendesk-device --example configure -- COM8 page 2   (switch page, print the events)
 //!     cargo run -p opendesk-device --example configure -- COM8 oled     (keys off GP4/GP5, SSD1306 on GP4/GP5, 2 pages)
+//!     cargo run -p opendesk-device --example configure -- COM8 display  (like oled, but the Media Display role)
 //!     cargo run -p opendesk-device --example configure -- COM8 text     (clear the screen and draw sample text and a bar)
 //!     cargo run -p opendesk-device --example configure -- COM8 factory  (erase the stored configuration)
 //!
@@ -54,13 +55,19 @@ fn main() {
             deck.write_descriptor(&d).expect("write descriptor");
             println!("written; the board reboots now");
         }
-        "oled" => {
+        "oled" | "display" => {
             let mut d = deck.read_descriptor().expect("read descriptor");
-            d.name = "OLED test".into();
+            d.name = if what == "display" { "Media Display".into() } else { "OLED test".into() };
             // Free GP4 and GP5 for the I2C screen: move those two keys to unused pins.
             d.keys = Keys::Direct(vec![2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19]);
-            d.pages = 2;
-            d.indicator = Indicator::Screen;
+            if what == "display" {
+                d.role = 2;
+                d.pages = 1;
+                d.indicator = Indicator::None;
+            } else {
+                d.pages = 2;
+                d.indicator = Indicator::Screen;
+            }
             d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
             let chip = deck.caps.chip_kind().unwrap_or(Chip::Pico);
             let problems = d.check(chip, Some(deck.caps.slots));

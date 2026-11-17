@@ -8,20 +8,22 @@ use std::sync::mpsc::{self, Sender};
 pub struct Kind {
     pub id: &'static str,
     pub label: &'static str,
+    /// Short name for key tiles.
+    pub short: &'static str,
     /// Placeholder for the argument box. Empty means the action takes no argument.
     pub hint: &'static str,
 }
 
 pub const KINDS: &[Kind] = &[
-    Kind { id: "launch", label: "Open program, folder or link", hint: "Path or web address" },
-    Kind { id: "obs.scene", label: "OBS: switch scene", hint: "Scene name" },
-    Kind { id: "obs.record", label: "OBS: start / stop recording", hint: "" },
-    Kind { id: "obs.stream", label: "OBS: start / stop streaming", hint: "" },
-    Kind { id: "obs.mute", label: "OBS: mute / unmute an input", hint: "Input name, for example Mic/Aux" },
-    Kind { id: "obs.replay", label: "OBS: save replay buffer", hint: "" },
-    Kind { id: "obs.vcam", label: "OBS: start / stop virtual camera", hint: "" },
-    Kind { id: "discord.mute", label: "Discord: mute / unmute", hint: "" },
-    Kind { id: "discord.deafen", label: "Discord: deafen / undeafen", hint: "" },
+    Kind { id: "launch", label: "Open program, folder or link", short: "Open", hint: "Path or web address" },
+    Kind { id: "obs.scene", label: "OBS: switch scene", short: "Scene", hint: "Scene name" },
+    Kind { id: "obs.record", label: "OBS: start / stop recording", short: "Record", hint: "" },
+    Kind { id: "obs.stream", label: "OBS: start / stop streaming", short: "Stream", hint: "" },
+    Kind { id: "obs.mute", label: "OBS: mute / unmute an input", short: "Mute input", hint: "Input name, for example Mic/Aux" },
+    Kind { id: "obs.replay", label: "OBS: save replay buffer", short: "Replay", hint: "" },
+    Kind { id: "obs.vcam", label: "OBS: start / stop virtual camera", short: "Camera", hint: "" },
+    Kind { id: "discord.mute", label: "Discord: mute / unmute", short: "Mic", hint: "" },
+    Kind { id: "discord.deafen", label: "Discord: deafen / undeafen", short: "Deafen", hint: "" },
 ];
 
 pub fn kind_index(id: &str) -> usize {
@@ -29,11 +31,11 @@ pub fn kind_index(id: &str) -> usize {
 }
 
 pub fn describe(kind: &str, arg: &str) -> String {
-    let label = KINDS.iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not set");
+    let label = KINDS.iter().find(|k| k.id == kind).map(|k| k.short).unwrap_or("Not set");
     if arg.trim().is_empty() {
         label.to_string()
     } else {
-        format!("{label} ({})", arg.trim())
+        format!("{label}: {}", arg.trim())
     }
 }
 

@@ -10,6 +10,7 @@
 //! those load as device `v1`.
 
 use crate::discord;
+use crate::icons::IconSpec;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -43,6 +44,8 @@ pub struct Config {
     pub start_hidden: bool,
     /// Device designs made in the app and not necessarily written to a board: (id, chip, descriptor bytes).
     pub designs: Vec<(String, String, Vec<u8>)>,
+    /// Chosen key icons. A key without an entry gets an automatic one; the name `none` means no icon.
+    pub icons: HashMap<(String, usize), IconSpec>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -81,6 +84,23 @@ impl Config {
         }
     }
 
+    pub fn icon(&self, dev: &str, slot: usize) -> Option<&IconSpec> {
+        self.icons.get(&(dev.to_string(), slot))
+    }
+
+    /// `None` goes back to the automatic icon.
+    pub fn set_icon(&mut self, dev: &str, slot: usize, spec: Option<IconSpec>) {
+        let k = (dev.to_string(), slot);
+        match spec {
+            Some(s) if !s.name.is_empty() => {
+                self.icons.insert(k, s);
+            }
+            _ => {
+                self.icons.remove(&k);
+            }
+        }
+    }
+
     pub fn set_pc(&mut self, dev: &str, slot: usize, a: PcAction) {
         let k = (dev.to_string(), slot);
         if a.kind.is_empty() {
@@ -100,6 +120,14 @@ impl Config {
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match (f.first().copied(), f.len()) {
+                (Some("icon"), 6) => {
+                    if let Ok(slot) = f[2].parse() {
+                        c.icons.insert(
+                            (f[1].to_string(), slot),
+                            IconSpec { name: f[3].to_string(), fg: f[4].to_string(), bg: f[5].to_string() },
+                        );
+                    }
+                }
                 (Some("design"), 4) => {
                     if let Some(bytes) = unhex(f[3]) {
                         c.designs.push((f[1].to_string(), f[2].to_string(), bytes));
@@ -181,6 +209,11 @@ impl Config {
         for ((dev, slot), t) in labels {
             out.push_str(&format!("label\t{}\t{slot}\t{}\n", clean(dev), clean(t)));
         }
+        let mut icons: Vec<_> = self.icons.iter().collect();
+        icons.sort_by(|a, b| a.0.cmp(b.0));
+        for ((dev, slot), i) in icons {
+            out.push_str(&format!("icon\t{}\t{slot}\t{}\t{}\t{}\n", clean(dev), clean(&i.name), clean(&i.fg), clean(&i.bg)));
+        }
         let mut pcs: Vec<_> = self.pc.iter().collect();
         pcs.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, slot), a) in pcs {
@@ -249,6 +282,20 @@ mod tests {
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden);
+    }
+
+    #[test]
+    fn icons_round_trip() {
+        let mut c = Config::default();
+        c.set_icon("D", 3, Some(IconSpec { name: "mic".into(), fg: "FF5A52".into(), bg: String::new() }));
+        c.set_icon("D", 4, Some(IconSpec { name: "none".into(), fg: String::new(), bg: String::new() }));
+        let d = Config::parse(&c.serialize());
+        assert_eq!(d.icon("D", 3), c.icon("D", 3));
+        assert_eq!(d.icon("D", 4).unwrap().name, "none");
+        assert_eq!(d.icon("D", 5), None);
+        let mut e = d.clone();
+        e.set_icon("D", 3, None);
+        assert_eq!(e.icon("D", 3), None);
     }
 
     #[test]

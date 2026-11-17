@@ -52,6 +52,8 @@ jobs:
             libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
       - name: Test
         run: cargo test --workspace
+      - name: Real icon extraction (output shown)
+        run: cargo test -p opendesk real -- --nocapture
       - name: Build
         run: cargo build --release -p opendesk
       - name: Package
@@ -80,6 +82,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace
+      - name: Real icon extraction (output shown)
+        run: cargo test -p opendesk real -- --nocapture
       - name: Build both architectures
         run: |
           cargo build --release -p opendesk --target aarch64-apple-darwin

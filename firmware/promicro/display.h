@@ -123,6 +123,25 @@ static void oledText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint
   twiStop();
 }
 
+// Draws a 1 bit bitmap (row by row, 8 pixels per byte, leftmost pixel in the top bit; `w` a multiple of 8, `h` a
+// multiple of 8) with its top left corner at pixel column x0 and text row `row0`. Streams one page at a time.
+static void oledBitmap(const Cfg &c, const uint8_t *bmp, uint8_t w, uint8_t h, uint8_t x0, uint8_t row0) {
+  uint8_t stride = w >> 3;
+  for (uint8_t p = 0; p < (h >> 3); p++) {
+    oledPos(c, row0 + p, x0);
+    if (!twiStart(c.scrAddr)) return;
+    twiPut(0x40);
+    for (uint8_t x = 0; x < w; x++) {
+      uint8_t col = 0;
+      const uint8_t *src = bmp + (uint16_t)(p << 3) * stride + (x >> 3);
+      uint8_t sh = 7 - (x & 7);
+      for (uint8_t b = 0; b < 8; b++, src += stride) col |= ((pgm_read_byte(src) >> sh) & 1) << b;
+      twiPut(col);
+    }
+    twiStop();
+  }
+}
+
 static void oledBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
   oledPos(c, row, col * 8);
   if (!twiStart(c.scrAddr)) return;
@@ -195,10 +214,7 @@ static void lcdBegin(const Cfg &c) {
   }
 }
 
-static uint8_t lcdRowBase(const Cfg &c, uint8_t row) {
-  static const uint8_t PROGMEM base[] = {0x00, 0x40};
-  return row < 2 ? pgm_read_byte(&base[row]) : (row == 2 ? c.scrCols : 0x40 + c.scrCols);
-}
+static uint8_t lcdRowBase(const Cfg &c, uint8_t row) { return lcdRowAddr(c.scrCols, row); }
 
 // Writes n characters at (row, col); `s` may be NULL with `fill` for a repeated character.
 static void lcdText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
@@ -254,6 +270,11 @@ static void scrBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pc
   if (w > c.scrCols - col) w = c.scrCols - col;
   if (pct > 100) pct = 100;
   if (c.scrKind <= SCR_SH1106) oledBar(c, row, col, w, pct); else lcdBar(c, row, col, w, pct);
+}
+
+// Bitmap on a graphic screen (no-op on character LCDs).
+static void scrBitmap(const Cfg &c, const uint8_t *bmp, uint8_t w, uint8_t h, uint8_t x0, uint8_t row0) {
+  if (scrOk && c.scrKind <= SCR_SH1106) oledBitmap(c, bmp, w, h, x0, row0);
 }
 
 // Brightness: OLED contrast, or the backlight of an I2C LCD (any non zero level turns it on).

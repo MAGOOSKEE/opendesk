@@ -10,7 +10,9 @@
 #include <hardware/sync.h>
 #include "config.h"
 #include "font.h"
+#include "layout.h"
 #include "ws2812.h"
+#include "../common/opendesk_logo.h"
 
 #define HAVE_TFT (HAVE_ST7789 || HAVE_ILI9341 || HAVE_ST7735)
 #if HAVE_ST7789
@@ -25,7 +27,7 @@
 
 // ---- operation queue: core 0 produces, core 1 consumes ----
 
-enum { OP_CLEAR = 1, OP_TEXT, OP_BAR, OP_LEVEL, OP_STRIP };
+enum { OP_CLEAR = 1, OP_TEXT, OP_BAR, OP_LEVEL, OP_STRIP, OP_NOAPP };
 
 struct DispOp {
   uint8_t op, a, b, c, d;
@@ -56,6 +58,9 @@ static bool dqPop(DispOp &o) {
   return true;
 }
 
+// The operation at the head of the queue, without taking it out (core 1 only).
+static uint8_t dqPeekOp() { return dqTail == dqHead ? 0 : dq[dqTail].op; }
+
 static void dqClear() { DispOp o; o.op = OP_CLEAR; dqPush(o); }
 static void dqText(uint8_t row, uint8_t col, const char *s, uint8_t n) {
   DispOp o;
@@ -69,7 +74,8 @@ static void dqBar(uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
   DispOp o; o.op = OP_BAR; o.a = row; o.b = col; o.c = w; o.d = pct; dqPush(o);
 }
 static void dqLevel(uint8_t v) { DispOp o; o.op = OP_LEVEL; o.a = v; dqPush(o); }
-static void dqStrip(uint8_t lit, uint8_t level) { DispOp o; o.op = OP_STRIP; o.a = lit; o.b = level; dqPush(o); }
+static void dqStrip(uint8_t lit, uint8_t level, uint8_t fill) { DispOp o; o.op = OP_STRIP; o.a = lit; o.b = level; o.c = fill; dqPush(o); }
+static void dqNoApp() { DispOp o; o.op = OP_NOAPP; dqPush(o); }
 
 // ---- everything below runs on core 1 only ----
 

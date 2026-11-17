@@ -859,15 +859,29 @@ impl App {
             return self.toast("No deck with an interactive screen is connected.");
         };
         let mut activate = None;
+        let mut sound = None;
         {
             let mut st = self.st.borrow_mut();
             if let Some(d) = st.devs.iter_mut().find(|d| d.id == target) {
+                let before = d.nav;
                 let (act, page_changed) = d.nav.apply(cmd);
                 activate = act;
                 if page_changed {
                     d.redraw = true;
                 }
+                // click for the next page, a falling "back" sound for the previous one, tick between options,
+                // confirm when something runs, back for back; nothing when nothing happened.
+                sound = match cmd {
+                    display::ScreenCmd::Page(x) if page_changed => Some(if x < 0 { 4 } else { 1 }),
+                    display::ScreenCmd::Option(_) if d.nav.option != before.option => Some(2),
+                    display::ScreenCmd::Forward if act.is_some() => Some(3),
+                    display::ScreenCmd::Back if before.option != 0 => Some(4),
+                    _ => None,
+                };
             }
+        }
+        if let Some(id) = sound {
+            let _ = self.cmd.send(Cmd::Sound { dev: target.clone(), id });
         }
         if let Some(a) = activate {
             let _ = self.jobs.send(Job::Run { kind: a.kind().to_string(), arg: String::new() });
@@ -1493,11 +1507,11 @@ impl App {
         } else {
             st.devs[sel].caps.screens.clone()
         };
-        let kinds: Vec<(u8, &str)> = wizard::SCREEN_KINDS.iter().copied().filter(|(k, _)| supported.contains(k)).collect();
+        let choices: Vec<usize> = (0..wizard::SCREEN_CHOICES.len()).filter(|&i| supported.contains(&wizard::SCREEN_CHOICES[i].kind)).collect();
         let mut names: Vec<SharedString> = vec!["No screen".into()];
-        names.extend(kinds.iter().map(|(_, n)| SharedString::from(*n)));
+        names.extend(choices.iter().map(|&i| SharedString::from(wizard::SCREEN_CHOICES[i].label)));
         b.set_wiz_screen_names(ModelRc::from(Rc::new(VecModel::from(names))));
-        b.set_wiz_screen_index(form.screen.and_then(|k| kinds.iter().position(|(x, _)| *x == k)).map_or(0, |i| i as i32 + 1));
+        b.set_wiz_screen_index(wizard::choice_index(&form).and_then(|c| choices.iter().position(|&i| i == c)).map_or(0, |i| i as i32 + 1));
         b.set_wiz_has_screen(form.screen.is_some());
 
         b.set_wiz_role(match form.role {
@@ -1514,6 +1528,8 @@ impl App {
         b.set_wiz_enc_half(form.enc_half);
         b.set_wiz_slider_invert(form.slider_invert);
         b.set_wiz_beep(form.buzzer_beep);
+        b.set_wiz_sounds(form.buzzer_sounds);
+        b.set_wiz_led_fill(form.led_fill);
 
         let to_model = |s: wizard::Section| {
             let v: Vec<FormField> = form
@@ -1718,10 +1734,21 @@ impl App {
             } else {
                 st.devs[sel].caps.screens.clone()
             };
-            wizard::SCREEN_KINDS.iter().map(|(k, _)| *k).filter(|k| supported.contains(k)).collect::<Vec<u8>>()
+            (0..wizard::SCREEN_CHOICES.len()).filter(|&i| supported.contains(&wizard::SCREEN_CHOICES[i].kind)).collect::<Vec<usize>>()
         };
         self.wiz_form(|f, _| match kind {
-            "role" => f.role = [1, 2, 3][v.clamp(0, 2) as usize],
+            "role" => {
+                f.role = [1, 2, 3][v.clamp(0, 2) as usize];
+                if f.role == 2 {
+                    // A media display has no keys: forget any that were typed.
+                    f.matrix = false;
+                    f.key_pins.clear();
+                    f.matrix_rows.clear();
+                    f.matrix_cols.clear();
+                    f.rows.clear();
+                    f.cols.clear();
+                }
+            }
             "matrix" => f.matrix = v == 1,
             "diode" => f.diode = v.clamp(0, 2) as u8,
             "pages" => f.pages = v.clamp(1, 8) as u8,
@@ -1731,7 +1758,12 @@ impl App {
             "enchalf" => f.enc_half = v == 1,
             "sliderinv" => f.slider_invert = v == 1,
             "beep" => f.buzzer_beep = v == 1,
-            "screen" => f.set_screen(if v <= 0 { None } else { kinds_for_screen.get(v as usize - 1).copied() }),
+            "sounds" => f.buzzer_sounds = v == 1,
+            "ledfill" => f.led_fill = v == 1,
+            "screen" => match if v <= 0 { None } else { kinds_for_screen.get(v as usize - 1).copied() } {
+                Some(i) => f.set_screen_choice(&wizard::SCREEN_CHOICES[i]),
+                None => f.set_screen(None),
+            },
             _ => {}
         });
         self.wiz_show();

@@ -218,7 +218,7 @@ mod tests {
     fn roles_cover_every_kind_of_use() {
         let mut d = Descriptor::factory_promicro();
         d.encoders = vec![opendesk_device::descriptor::Encoder { a: 11, b: 12, button: 13, reverse: false, half_steps: false }];
-        d.buzzer = Some(opendesk_device::descriptor::Buzzer { pin: 21, beep_on_page: false });
+        d.buzzer = Some(opendesk_device::descriptor::Buzzer { pin: 21, beep_on_page: false, sounds: false });
         let r = roles(&d, Chip::Pico);
         assert_eq!(r[&2], ROLE_KEY);
         assert_eq!(r[&11], ROLE_ENCODER);

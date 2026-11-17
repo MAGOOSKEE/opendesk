@@ -42,6 +42,10 @@ pub struct Caps {
     pub cols: usize,
     pub rows: usize,
     pub screens: Vec<u8>,
+    /// The firmware plays UI sounds on request (`BS`).
+    pub sounds: bool,
+    /// The firmware shows a boot logo and an "app not found" message on its screen.
+    pub boot: bool,
 }
 
 impl Caps {
@@ -86,6 +90,8 @@ impl Caps {
                 "cols" => c.cols = num(),
                 "rows" => c.rows = num(),
                 "screens" => c.screens = v.split(',').filter_map(|s| s.parse().ok()).collect(),
+                "sounds" => c.sounds = v == "1",
+                "boot" => c.boot = v == "1",
                 _ => {} // unknown token: ignore
             }
         }
@@ -343,6 +349,15 @@ impl Deck {
         self.request(&format!("TN {page} {n}"), "OK", Duration::from_millis(500)).map(|_| ())
     }
 
+    /// Plays a UI sound (see `docs/PROTOCOL-v2.md`): 1 click, 2 tick, 3 confirm, 4 back, 5 error, 6 boot.
+    /// A device without sound support quietly does nothing.
+    pub fn sound(&mut self, id: u8) -> Result<(), Error> {
+        if !self.caps.sounds {
+            return Ok(());
+        }
+        self.request(&format!("BS {id}"), "OK", Duration::from_millis(300)).map(|_| ())
+    }
+
     pub fn brightness(&mut self, level: u8) -> Result<(), Error> {
         self.need_screen()?;
         self.request(&format!("TL {level}"), "OK", Duration::from_millis(500)).map(|_| ())
@@ -518,6 +533,9 @@ mod tests {
         assert_eq!((c.slot_size, c.slots, c.role), (24, 34, 3));
         assert_eq!(c.name, "Desk Left");
         assert_eq!(c.screens, vec![1, 2, 3, 4]);
+        assert!(!c.sounds && !c.boot, "off unless the firmware says so");
+        let c2 = Caps::parse_v2("OK OPENDESK 2 keys=2 slot=24 sounds=1 boot=1").unwrap();
+        assert!(c2.sounds && c2.boot);
         assert_eq!(c.chip_kind(), Some(Chip::ProMicro));
         assert_eq!(c.inputs_per_page(), 19);
         assert_eq!(c.used_slots(), 57);

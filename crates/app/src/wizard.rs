@@ -1,7 +1,7 @@
 //! The setup wizard's model: a form of text fields and choices that converts to and from a device
 //! descriptor, so a custom deck can be described in the app and written to the board.
 
-use opendesk_device::descriptor::{Buzzer, Encoder, Indicator, Keys, Screen, Slider, NONE, ROLE_DECK};
+use opendesk_device::descriptor::{Buzzer, Encoder, Indicator, Keys, Screen, Slider, NONE, ROLE_DECK, ROLE_DISPLAY};
 use opendesk_device::{Chip, Descriptor};
 
 /// Which part of the form a field belongs to (also the order they are shown in).
@@ -44,17 +44,41 @@ pub struct Field {
     pub hint: &'static str,
 }
 
-/// Screen kinds offered by the wizard, in dropdown order after "None".
-pub const SCREEN_KINDS: [(u8, &str); 8] = [
-    (1, "OLED SSD1306 128x64 (I2C)"),
-    (2, "OLED SSD1306 128x32 (I2C)"),
-    (3, "OLED SH1106 128x64 (I2C)"),
-    (4, "LCD HD44780 with I2C backpack"),
-    (5, "LCD HD44780 parallel"),
-    (6, "TFT ST7789 (SPI)"),
-    (7, "TFT ILI9341 (SPI)"),
-    (8, "TFT ST7735 (SPI)"),
+/// A screen the wizard offers by name: a kind plus, for character LCDs, the size it comes in.
+pub struct ScreenChoice {
+    pub label: &'static str,
+    pub kind: u8,
+    pub cols: u8,
+    pub rows: u8,
+}
+
+/// The screens in the dropdown, after "No screen". The WH2004A is a standard HD44780 20x4 character LCD.
+pub const SCREEN_CHOICES: [ScreenChoice; 10] = [
+    ScreenChoice { label: "OLED SSD1306 128x64 (I2C)", kind: 1, cols: 0, rows: 0 },
+    ScreenChoice { label: "OLED SSD1306 128x32 (I2C)", kind: 2, cols: 0, rows: 0 },
+    ScreenChoice { label: "OLED SH1106 128x64 (I2C)", kind: 3, cols: 0, rows: 0 },
+    ScreenChoice { label: "LCD 16x2 with I2C backpack", kind: 4, cols: 16, rows: 2 },
+    ScreenChoice { label: "LCD 20x4 with I2C backpack", kind: 4, cols: 20, rows: 4 },
+    ScreenChoice { label: "LCD 16x2, parallel", kind: 5, cols: 16, rows: 2 },
+    ScreenChoice { label: "LCD 20x4 WH2004A, parallel", kind: 5, cols: 20, rows: 4 },
+    ScreenChoice { label: "TFT ST7789 (SPI)", kind: 6, cols: 0, rows: 0 },
+    ScreenChoice { label: "TFT ILI9341 (SPI)", kind: 7, cols: 0, rows: 0 },
+    ScreenChoice { label: "TFT ST7735 (SPI)", kind: 8, cols: 0, rows: 0 },
 ];
+
+/// Which choice the form's screen is: the same kind and, for a character LCD, the same size.
+pub fn choice_index(f: &Form) -> Option<usize> {
+    let kind = f.screen?;
+    let (cols, rows): (u8, u8) = match kind {
+        4 => (f.scr[1].trim().parse().unwrap_or(0), f.scr[2].trim().parse().unwrap_or(0)),
+        5 => (f.scr[0].trim().parse().unwrap_or(0), f.scr[1].trim().parse().unwrap_or(0)),
+        _ => (0, 0),
+    };
+    SCREEN_CHOICES
+        .iter()
+        .position(|c| c.kind == kind && c.cols == cols && c.rows == rows)
+        .or_else(|| SCREEN_CHOICES.iter().position(|c| c.kind == kind))
+}
 
 #[derive(Clone, Debug)]
 pub struct Form {
@@ -77,12 +101,16 @@ pub struct Form {
     pub indicator: u8,
     pub led_pins: String,
     pub led_low: bool,
+    /// Pages light every LED up to the current one (a progress bar) instead of only the current one.
+    pub led_fill: bool,
     pub strip_pin: String,
     pub strip_count: String,
     pub screen: Option<u8>,
     pub scr: [String; 8],
     pub buzzer_pin: String,
     pub buzzer_beep: bool,
+    /// The buzzer plays the UI sounds the app asks for (menus, confirm, back).
+    pub buzzer_sounds: bool,
 }
 
 // ---- pins ----
@@ -157,12 +185,14 @@ impl Form {
             indicator: 0,
             led_pins: String::new(),
             led_low: false,
+            led_fill: false,
             strip_pin: String::new(),
             strip_count: "8".into(),
             screen: None,
             scr: Default::default(),
             buzzer_pin: d.buzzer.map_or(String::new(), |b| pin_text(chip, b.pin)),
             buzzer_beep: d.buzzer.is_some_and(|b| b.beep_on_page),
+            buzzer_sounds: d.buzzer.is_some_and(|b| b.sounds),
         };
         match &d.keys {
             Keys::Direct(p) => f.key_pins = pins_text(chip, p),
@@ -182,15 +212,17 @@ impl Form {
         }
         match &d.indicator {
             Indicator::None => {}
-            Indicator::Leds { pins, active_low } => {
+            Indicator::Leds { pins, active_low, fill } => {
                 f.indicator = 1;
                 f.led_pins = pins_text(chip, pins);
                 f.led_low = *active_low;
+                f.led_fill = *fill;
             }
-            Indicator::Strip { pin, count } => {
+            Indicator::Strip { pin, count, fill } => {
                 f.indicator = 2;
                 f.strip_pin = pin_text(chip, *pin);
                 f.strip_count = count.to_string();
+                f.led_fill = *fill;
             }
             Indicator::Screen => f.indicator = 3,
         }
@@ -199,6 +231,22 @@ impl Form {
             f.scr = screen_values(chip, s);
         }
         f
+    }
+
+    /// Chooses a named screen: its kind and, for a character LCD, its size.
+    pub fn set_screen_choice(&mut self, c: &ScreenChoice) {
+        self.set_screen(Some(c.kind));
+        match c.kind {
+            4 => {
+                self.scr[1] = c.cols.to_string();
+                self.scr[2] = c.rows.to_string();
+            }
+            5 => {
+                self.scr[0] = c.cols.to_string();
+                self.scr[1] = c.rows.to_string();
+            }
+            _ => {}
+        }
     }
 
     /// Chooses a screen kind and fills in sensible defaults for its parameters.
@@ -227,7 +275,11 @@ impl Form {
         let c = self.chip;
         let keys;
         let grid;
-        if self.matrix {
+        if self.role == ROLE_DISPLAY {
+            // A media display has no keys of its own: its encoders and their buttons are the inputs.
+            keys = Keys::Direct(vec![]);
+            grid = (0, 0);
+        } else if self.matrix {
             let rows = parse_pins(c, &self.matrix_rows)?;
             let cols = parse_pins(c, &self.matrix_cols)?;
             grid = (rows.len() as u8, cols.len() as u8);
@@ -236,6 +288,7 @@ impl Form {
             let pins = parse_pins(c, &self.key_pins)?;
             let n = pins.len();
             let (r, cc) = match (self.rows.trim().is_empty(), self.cols.trim().is_empty()) {
+                (true, true) if n == 0 => (0, 0),
                 (true, true) => (n.div_ceil(5).max(1), n.min(5).max(1)),
                 _ => (num(&self.rows, "Rows")? as usize, num(&self.cols, "Columns")? as usize),
             };
@@ -259,8 +312,12 @@ impl Form {
         }
         let sliders = parse_pins(c, &self.sliders)?.into_iter().map(|pin| Slider { pin, invert: self.slider_invert }).collect();
         let indicator = match self.indicator {
-            1 => Indicator::Leds { pins: parse_pins(c, &self.led_pins)?, active_low: self.led_low },
-            2 => Indicator::Strip { pin: parse_pin(c, &self.strip_pin)?, count: num(&self.strip_count, "The pixel count")?.min(255) as u8 },
+            1 => Indicator::Leds { pins: parse_pins(c, &self.led_pins)?, active_low: self.led_low, fill: self.led_fill },
+            2 => Indicator::Strip {
+                pin: parse_pin(c, &self.strip_pin)?,
+                count: num(&self.strip_count, "The pixel count")?.min(255) as u8,
+                fill: self.led_fill,
+            },
             3 => Indicator::Screen,
             _ => Indicator::None,
         };
@@ -271,7 +328,7 @@ impl Form {
         let buzzer = if self.buzzer_pin.trim().is_empty() {
             None
         } else {
-            Some(Buzzer { pin: parse_pin(c, &self.buzzer_pin)?, beep_on_page: self.buzzer_beep })
+            Some(Buzzer { pin: parse_pin(c, &self.buzzer_pin)?, beep_on_page: self.buzzer_beep, sounds: self.buzzer_sounds })
         };
         Ok(Descriptor {
             name: self.name.trim().to_string(),
@@ -367,6 +424,13 @@ impl Form {
         }
     }
 
+    #[cfg(test)]
+    fn keys_clear_for_tests(&mut self) {
+        self.key_pins = "0, 1, 2".into();
+        self.rows = "1".into();
+        self.cols = "3".into();
+    }
+
     pub fn set(&mut self, id: Id, v: &str) {
         let v = v.to_string();
         match id {
@@ -424,9 +488,9 @@ mod tests {
             ],
             sliders: vec![Slider { pin: a(100), invert: true }],
             pages: 3,
-            indicator: Indicator::Leds { pins: vec![0, 1, 21], active_low: true },
+            indicator: Indicator::Leds { pins: vec![0, 1, 21], active_low: true, fill: true },
             screen: None,
-            buzzer: Some(Buzzer { pin: 11, beep_on_page: true }),
+            buzzer: Some(Buzzer { pin: 11, beep_on_page: true, sounds: true }),
         }
     }
 
@@ -529,6 +593,66 @@ mod tests {
         assert_eq!(f.fields(Section::Screen).len(), 8);
         f.set_screen(None);
         assert!(f.fields(Section::Screen).is_empty());
+    }
+
+    #[test]
+    fn a_media_display_form_has_no_keys() {
+        let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        f.role = ROLE_DISPLAY;
+        f.set(Id::Enc(0), "6, 7, 8");
+        f.set_screen(Some(1));
+        let d = f.to_descriptor().unwrap();
+        assert_eq!((d.grid, d.grid_keys(), d.key_count()), ((0, 0), 0, 1));
+        assert!(d.check(Chip::Pico, None).is_empty(), "{:?}", d.check(Chip::Pico, None));
+        // Without an encoder it cannot be navigated.
+        f.set(Id::Enc(0), "");
+        assert!(f.to_descriptor().unwrap().check(Chip::Pico, None).iter().any(|p| p.error));
+        // A deck with no key pins at all is blank-grid zero, which the checks reject.
+        let mut g = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        g.set(Id::KeyPins, "");
+        g.set(Id::Rows, "");
+        g.set(Id::Cols, "");
+        assert_eq!(g.to_descriptor().unwrap().grid, (0, 0));
+    }
+
+    #[test]
+    fn leds_fill_and_sounds_round_trip_through_the_form() {
+        let mut d = Descriptor::factory_promicro();
+        d.pages = 3;
+        d.indicator = Indicator::Leds { pins: vec![18, 19, 20], active_low: false, fill: true };
+        d.buzzer = Some(Buzzer { pin: 21, beep_on_page: false, sounds: true });
+        let f = Form::from_descriptor(&d, Chip::ProMicro);
+        assert!(f.led_fill && f.buzzer_sounds && !f.buzzer_beep);
+        assert_eq!(f.to_descriptor().unwrap(), d);
+        let mut g = f.clone();
+        g.led_fill = false;
+        assert_eq!(g.to_descriptor().unwrap().indicator, Indicator::Leds { pins: vec![18, 19, 20], active_low: false, fill: false });
+    }
+
+    #[test]
+    fn the_wh2004a_is_a_named_20x4_screen() {
+        let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        let wh = SCREEN_CHOICES.iter().find(|c| c.label.contains("WH2004A")).unwrap();
+        f.set_screen_choice(wh);
+        let d = f.to_descriptor().unwrap();
+        match d.screen {
+            Some(Screen::CharParallel { cols, rows, .. }) => assert_eq!((cols, rows), (20, 4)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(d.screen.as_ref().unwrap().cells(), (20, 4));
+        assert_eq!(choice_index(&f), SCREEN_CHOICES.iter().position(|c| c.label.contains("WH2004A")));
+        // The I2C 20x4 and 16x2 variants are told apart by size.
+        let i2c = SCREEN_CHOICES.iter().find(|c| c.label == "LCD 20x4 with I2C backpack").unwrap();
+        f.set_screen_choice(i2c);
+        assert_eq!(f.to_descriptor().unwrap().screen.unwrap().cells(), (20, 4));
+        assert_eq!(SCREEN_CHOICES[choice_index(&f).unwrap()].label, "LCD 20x4 with I2C backpack");
+        // Every choice builds a valid screen.
+        for c in &SCREEN_CHOICES {
+            let mut g = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+            g.keys_clear_for_tests();
+            g.set_screen_choice(c);
+            assert!(g.to_descriptor().is_ok(), "{}", c.label);
+        }
     }
 
     #[test]

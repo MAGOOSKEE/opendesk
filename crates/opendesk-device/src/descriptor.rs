@@ -33,10 +33,10 @@ pub struct Slider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Indicator {
     None,
-    /// One LED per page.
-    Leds { pins: Vec<u8>, active_low: bool },
-    /// WS2812 strip; pixel `n` lights for page `n`.
-    Strip { pin: u8, count: u8 },
+    /// One LED per page. `fill`: light every LED up to the current page (a progress bar) instead of only its own.
+    Leds { pins: Vec<u8>, active_low: bool, fill: bool },
+    /// WS2812 strip; pixel `n` is page `n`. `fill` as for the LEDs.
+    Strip { pin: u8, count: u8, fill: bool },
     /// The screen shows the page.
     Screen,
 }
@@ -79,7 +79,10 @@ impl Screen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Buzzer {
     pub pin: u8,
+    /// A click when the page changes on the device.
     pub beep_on_page: bool,
+    /// Play the UI sounds the app asks for (menu moves, confirm, back).
+    pub sounds: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,12 +172,18 @@ impl Descriptor {
         let mut pages = vec![self.pages];
         match &self.indicator {
             Indicator::None => pages.push(0),
-            Indicator::Leds { pins, active_low } => {
+            Indicator::Leds { pins, active_low, fill } => {
                 pages.push(1);
                 pages.extend_from_slice(pins);
-                pages.push(*active_low as u8);
+                pages.push((*active_low as u8) | ((*fill as u8) << 1));
             }
-            Indicator::Strip { pin, count } => pages.extend_from_slice(&[2, *pin, *count]),
+            Indicator::Strip { pin, count, fill } => {
+                pages.extend_from_slice(&[2, *pin, *count]);
+                // The flags byte is only written when it says something, so older firmware sees the old layout.
+                if *fill {
+                    pages.push(2);
+                }
+            }
             Indicator::Screen => pages.push(3),
         }
         tlv(8, &pages);
@@ -197,7 +206,7 @@ impl Descriptor {
             tlv(9, &v);
         }
         if let Some(b) = &self.buzzer {
-            tlv(10, &[b.pin, b.beep_on_page as u8]);
+            tlv(10, &[b.pin, (b.beep_on_page as u8) | ((b.sounds as u8) << 1)]);
         }
         if body.len() + 4 > MAX_LEN {
             return Err(format!("The configuration is too large ({} of {MAX_LEN} bytes).", body.len() + 4));
@@ -249,14 +258,17 @@ impl Descriptor {
                 8 if v.len() >= 2 => {
                     d.pages = v[0];
                     d.indicator = match v[1] {
-                        1 if v.len() >= 3 => Indicator::Leds { pins: v[2..v.len() - 1].to_vec(), active_low: v[v.len() - 1] & 1 != 0 },
-                        2 if v.len() >= 4 => Indicator::Strip { pin: v[2], count: v[3] },
+                        1 if v.len() >= 3 => {
+                            let flags = v[v.len() - 1];
+                            Indicator::Leds { pins: v[2..v.len() - 1].to_vec(), active_low: flags & 1 != 0, fill: flags & 2 != 0 }
+                        }
+                        2 if v.len() >= 4 => Indicator::Strip { pin: v[2], count: v[3], fill: v.get(4).is_some_and(|f| f & 2 != 0) },
                         3 => Indicator::Screen,
                         _ => Indicator::None,
                     };
                 }
                 9 if !v.is_empty() => d.screen = Some(parse_screen(v)),
-                10 if v.len() >= 2 => d.buzzer = Some(Buzzer { pin: v[0], beep_on_page: v[1] & 1 != 0 }),
+                10 if v.len() >= 2 => d.buzzer = Some(Buzzer { pin: v[0], beep_on_page: v[1] & 1 != 0, sounds: v[1] & 2 != 0 }),
                 _ => {} // unknown tag: skip, never fail
             }
         }
@@ -284,7 +296,9 @@ impl Descriptor {
         match &self.keys {
             Keys::Direct(p) => {
                 p.iter().for_each(|&x| claim(x, "a key", &mut err));
-                if p.is_empty() {
+                // A media display has no keys of its own: its encoders (and their buttons) are its inputs.
+                let display_only = self.role == ROLE_DISPLAY && !self.encoders.is_empty();
+                if p.is_empty() && !display_only {
                     err("Add at least one key.".into());
                 }
                 if self.grid.0 as usize * self.grid.1 as usize != p.len() {
@@ -326,7 +340,7 @@ impl Descriptor {
                     err(format!("Page LEDs need one pin per page ({} pages, {} pins).", self.pages, pins.len()));
                 }
             }
-            Indicator::Strip { pin, count } => {
+            Indicator::Strip { pin, count, .. } => {
                 claim(*pin, "the LED strip", &mut err);
                 if (*count as usize) < self.pages as usize {
                     err("The LED strip needs at least one pixel per page.".into());
@@ -417,7 +431,14 @@ impl Descriptor {
             Err(e) => out.push(Problem { error: true, text: e }),
         }
 
+        if self.role == ROLE_DISPLAY && self.encoders.is_empty() {
+            out.push(Problem { error: true, text: "A Media Display needs at least one rotary encoder to navigate it.".into() });
+        }
+
         // Warnings come after the errors.
+        if self.role & ROLE_DISPLAY != 0 && self.screen.is_none() {
+            out.push(Problem { error: false, text: "A Media Display needs a screen to show anything.".into() });
+        }
         if let Keys::Matrix { diode: 0, .. } = self.keys {
             out.push(Problem { error: false, text: "A matrix without diodes ghosts when several keys are held.".into() });
         }
@@ -599,9 +620,9 @@ mod tests {
             ],
             sliders: vec![Slider { pin: 18, invert: true }],
             pages: 3,
-            indicator: Indicator::Leds { pins: vec![19, 20, 21], active_low: true },
+            indicator: Indicator::Leds { pins: vec![19, 20, 21], active_low: true, fill: true },
             screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 }),
-            buzzer: Some(Buzzer { pin: 0, beep_on_page: true }),
+            buzzer: Some(Buzzer { pin: 0, beep_on_page: true, sounds: true }),
         }
     }
 
@@ -637,6 +658,80 @@ mod tests {
         b.extend_from_slice(&[200, 3, 1, 2, 3]);
         b[3] += 5;
         assert_eq!(Descriptor::from_bytes(&b).unwrap(), Descriptor::factory_promicro());
+    }
+
+    #[test]
+    fn fill_and_sound_flags_round_trip_and_stay_compatible() {
+        // Fill is bit 1 of the LED flags byte; active low stays bit 0.
+        for (low, fill, flags) in [(false, false, 0u8), (true, false, 1), (false, true, 2), (true, true, 3)] {
+            let mut d = Descriptor::factory_promicro();
+            d.pages = 3;
+            d.indicator = Indicator::Leds { pins: vec![18, 19, 20], active_low: low, fill };
+            let b = d.to_bytes().unwrap();
+            let tag8 = b.windows(2).position(|w| w == [8, 6]).expect("pages tag");
+            assert_eq!(b[tag8 + 2 + 5], flags, "flags byte");
+            assert_eq!(Descriptor::from_bytes(&b).unwrap().indicator, Indicator::Leds { pins: vec![18, 19, 20], active_low: low, fill });
+        }
+        // A strip without fill is written exactly as before (no flags byte); with fill it has one.
+        let mut d = Descriptor::factory_promicro();
+        d.pages = 4;
+        d.indicator = Indicator::Strip { pin: 21, count: 8, fill: false };
+        let plain = d.to_bytes().unwrap();
+        d.indicator = Indicator::Strip { pin: 21, count: 8, fill: true };
+        let filled = d.to_bytes().unwrap();
+        assert_eq!(filled.len(), plain.len() + 1);
+        assert_eq!(Descriptor::from_bytes(&plain).unwrap().indicator, Indicator::Strip { pin: 21, count: 8, fill: false });
+        assert_eq!(Descriptor::from_bytes(&filled).unwrap().indicator, Indicator::Strip { pin: 21, count: 8, fill: true });
+        // Buzzer: bit 0 click, bit 1 UI sounds.
+        for (click, sounds, flags) in [(false, false, 0u8), (true, false, 1), (false, true, 2), (true, true, 3)] {
+            d.buzzer = Some(Buzzer { pin: 20, beep_on_page: click, sounds });
+            let b = d.to_bytes().unwrap();
+            let t = b.windows(2).position(|w| w == [10, 2]).unwrap();
+            assert_eq!(b[t + 3], flags);
+            assert_eq!(Descriptor::from_bytes(&b).unwrap().buzzer, Some(Buzzer { pin: 20, beep_on_page: click, sounds }));
+        }
+    }
+
+    #[test]
+    fn a_media_display_needs_encoders_not_keys() {
+        let display = |encoders: Vec<Encoder>| Descriptor {
+            name: "Panel".into(),
+            role: ROLE_DISPLAY,
+            grid: (0, 0),
+            keys: Keys::Direct(vec![]),
+            encoders,
+            sliders: vec![],
+            pages: 1,
+            indicator: Indicator::None,
+            screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 }),
+            buzzer: None,
+        };
+        let enc = |a, b, btn| Encoder { a, b, button: btn, reverse: false, half_steps: false };
+        // One encoder with a button is enough; two is the comfortable layout.
+        let one = display(vec![enc(6, 7, 8)]);
+        assert!(one.check(Chip::Pico, None).is_empty(), "{:?}", one.check(Chip::Pico, None));
+        assert_eq!((one.grid_keys(), one.key_count(), one.inputs_per_page()), (0, 1, 3));
+        let two = display(vec![enc(6, 7, 8), enc(9, 10, 11)]);
+        assert!(two.check(Chip::Pico, None).is_empty());
+        assert_eq!(two.key_count(), 2);
+        // It survives the wire format.
+        assert_eq!(Descriptor::from_bytes(&two.to_bytes().unwrap()).unwrap(), two);
+        // Without an encoder there is nothing to navigate with.
+        let none = display(vec![]);
+        assert!(none.check(Chip::Pico, None).iter().any(|p| p.error && p.text.contains("encoder")));
+        // The same empty key list is an error for a deck, and fine for "both" only with keys.
+        let mut deck = display(vec![enc(6, 7, 8)]);
+        deck.role = ROLE_DECK;
+        assert!(deck.check(Chip::Pico, None).iter().any(|p| p.error && p.text.contains("at least one key")));
+        let mut both = display(vec![enc(6, 7, 8)]);
+        both.role = ROLE_DECK | ROLE_DISPLAY;
+        assert!(both.check(Chip::Pico, None).iter().any(|p| p.error && p.text.contains("at least one key")));
+        // A display without a screen is only a warning.
+        let mut blind = display(vec![enc(6, 7, 8)]);
+        blind.screen = None;
+        let p = blind.check(Chip::Pico, None);
+        assert!(p.iter().any(|x| !x.error && x.text.contains("screen")));
+        assert!(!p.iter().any(|x| x.error));
     }
 
     #[test]
@@ -682,7 +777,7 @@ mod tests {
     fn capacity_is_checked() {
         let mut d = Descriptor::factory_promicro();
         d.pages = 3;
-        d.indicator = Indicator::Leds { pins: vec![21], active_low: false };
+        d.indicator = Indicator::Leds { pins: vec![21], active_low: false, fill: false };
         let p = d.check(Chip::ProMicro, Some(34));
         assert!(p.iter().any(|x| x.error && x.text.contains("stored actions")));
         assert!(p.iter().any(|x| x.error && x.text.contains("one pin per page")));
@@ -747,13 +842,13 @@ mod tests {
     fn chip_limits() {
         let mut d = Descriptor::factory_promicro();
         d.pages = 4;
-        d.indicator = Indicator::Strip { pin: 21, count: 40 };
+        d.indicator = Indicator::Strip { pin: 21, count: 40, fill: false };
         let p = d.check(Chip::ProMicro, None);
         assert!(p.iter().any(|x| x.text.contains("limited to 16 pixels")));
         assert!(p.iter().any(|x| x.text.contains("stored actions"))); // 60 > 34, no explicit slots given
         // The same thing is fine on a Pico where the strip is not too long and 60 <= 256.
         d.keys = Keys::Direct((0..15).collect());
-        d.indicator = Indicator::Strip { pin: 21, count: 40 };
+        d.indicator = Indicator::Strip { pin: 21, count: 40, fill: false };
         assert!(d.check(Chip::Pico, None).is_empty());
     }
 

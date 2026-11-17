@@ -4,7 +4,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_NAME "pico-2.0.0"
+#define FW_NAME "pico-2.1.0"
 #define CHIP_NAME "rp2040"
 #define SLOT_SIZE 32      // bytes per stored action
 #define SLOT_COUNT 256    // stored actions (8 KB of flash, see pico.ino)
@@ -110,7 +110,9 @@ struct Cfg {
   uint8_t indicator;
   uint8_t ledPin[MAX_PAGES];
   uint8_t ledLow;
+  uint8_t ledFill;         // v2.1: plain LEDs light pages 0..current instead of only the current page
   uint8_t stripPin, stripCount;
+  uint8_t stripFill;       // v2.1: same for the WS2812 strip
   uint8_t scrKind;         // 0 when there is no screen (or one this firmware does not know)
   uint8_t scrAddr;
   uint8_t scrCols, scrRows;
@@ -118,7 +120,7 @@ struct Cfg {
   uint8_t scrSda, scrScl, scrBus;   // I2C screens: pins and the I2C block (0 or 1) they belong to
   uint16_t tftW, tftH;     // TFTs: native panel size
   uint8_t tftCs, tftDc, tftRst, tftBl, tftRot;
-  uint8_t buzPin, buzFlags;
+  uint8_t buzPin, buzFlags;  // flags: bit0 click on page change, bit1 UI sounds (BS)
   char name[21];
 };
 
@@ -268,12 +270,14 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
             if (n < 3 || n - 3 != c.pages) return "leds";
             memcpy(c.ledPin, v + 2, c.pages);
             c.ledLow = v[n - 1] & 1;
+            c.ledFill = (v[n - 1] >> 1) & 1;
             c.indicator = IND_LEDS;
             break;
           case 2:
             if (n < 4) return "strip";
             c.stripPin = v[2];
             c.stripCount = v[3];
+            if (n >= 5) c.stripFill = (v[4] >> 1) & 1;   // optional flags byte (v2.1)
             if (c.stripCount < c.pages || c.stripCount > STRIP_MAX) return "strip";
             c.indicator = IND_STRIP;
             break;
@@ -347,10 +351,17 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
   for (uint8_t e = 0; e < c.nEnc; e++)
     if (c.encBtn[e] != NONE) c.xpin[c.nX++] = c.encBtn[e];
   c.nKeys = c.nGrid + c.nX;
-  if (!haveKeys || c.nKeys < 1 || c.nKeys > MAX_KEYS) return "keys";
+  // A device without grid keys (v2.1, "Media Display without keys") is a media display (role exactly 2) with at least
+  // one encoder; its only keys are the encoder push buttons. Everything else needs at least one grid key.
+  if (c.nGrid == 0) {
+    if (c.role != 2 || c.nEnc < 1) return "keys";
+  } else if (!haveKeys) {
+    return "keys";
+  }
+  if (c.nKeys > MAX_KEYS) return "keys";
   if (!haveGrid) {
-    c.gridRows = c.matrix ? c.nRows : 1;
-    c.gridCols = c.matrix ? c.nCols : c.nGrid;
+    c.gridRows = c.nGrid ? (c.matrix ? c.nRows : 1) : 0;
+    c.gridCols = c.nGrid ? (c.matrix ? c.nCols : c.nGrid) : 0;
   }
   if (c.matrix ? (c.gridRows != c.nRows || c.gridCols != c.nCols) : (c.gridRows * c.gridCols != c.nGrid)) return "grid";
   if ((uint16_t)c.pages * inputsPerPage(c) > SLOT_COUNT) return "slots";

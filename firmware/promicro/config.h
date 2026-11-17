@@ -5,7 +5,7 @@
 #include <avr/eeprom.h>
 #include <avr/pgmspace.h>
 
-#define FW_NAME "promicro-2.0.0"
+#define FW_NAME "promicro-2.1.0"
 #define PROTO_VERSION 2
 #define SLOT_SIZE 24      // bytes per stored action
 #define DESC_MAX 192      // descriptor blob limit
@@ -77,6 +77,7 @@ struct Cfg {
   uint8_t indicator;
   uint8_t ledPin[MAX_PAGES];
   uint8_t ledLow;
+  uint8_t fill;            // v2.1: light every LED / pixel up to the current page instead of only its own
   uint8_t stripPin, stripCount;
   uint8_t scrKind;         // 0 when there is no screen (or one this firmware does not know)
   uint8_t scrAddr;
@@ -87,6 +88,34 @@ struct Cfg {
 };
 
 static inline uint8_t inputsPerPage(const Cfg &c) { return c.nKeys + 2 * c.nEnc; }
+
+// HD44780 DDRAM address of the first cell of `row`. Rows 0 and 1 are 0x00 and 0x40 on every module; on the
+// 4 row modules, rows 2 and 3 continue rows 0 and 1, so they start `cols` further on: 0x14 and 0x54 on a
+// 20x4 (WH2004A), 0x10 and 0x50 on a 16x4.
+static inline uint8_t lcdRowAddr(uint8_t cols, uint8_t row) {
+  switch (row) {
+    case 0: return 0x00;
+    case 1: return 0x40;
+    case 2: return cols;
+    default: return 0x40 + cols;
+  }
+}
+
+// ---- UI sounds (v2.1 `BS <id>`) ----
+// A sound is a few notes: frequency (0 = silence), length in ms, and `quiet` (reduced duty where the buzzer
+// pin has hardware PWM, otherwise cut to 20 ms). The sequencer in promicro.ino plays them without blocking.
+struct Note { uint16_t hz; uint16_t ms; uint8_t quiet; };
+#define SOUND_MAX 6
+static const Note PROGMEM NOTES[] = {
+  {2000, 6, 0},                              // 1 click
+  {1500, 4, 0},                              // 2 tick
+  {2200, 35, 1},                             // 3 confirm
+  {1600, 25, 0}, {1100, 35, 0},              // 4 back
+  {300, 80, 0}, {0, 50, 0}, {300, 80, 0},    // 5 error
+  {1200, 50, 0}, {1800, 50, 0}, {2400, 50, 0},  // 6 boot
+};
+static const uint8_t PROGMEM SOUND_FIRST[SOUND_MAX] = {0, 1, 2, 3, 5, 8};
+static const uint8_t PROGMEM SOUND_LEN[SOUND_MAX] = {1, 1, 1, 2, 3, 3};
 
 // CRC-8, polynomial 0x07, initial 0 (same as descriptor::crc8 in Rust).
 static uint8_t crc8(const uint8_t *d, uint8_t n) {
@@ -204,17 +233,20 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
         if (v[0] < 1 || v[0] > MAX_PAGES) return PSTR("pages");
         c.pages = v[0];
         c.indicator = IND_NONE;
+        c.fill = 0;
         switch (v[1]) {
           case 1:
             if (n < 3 || n - 3 != c.pages) return PSTR("leds");
             memcpy(c.ledPin, v + 2, c.pages);
             c.ledLow = v[n - 1] & 1;
+            c.fill = (v[n - 1] >> 1) & 1;
             c.indicator = IND_LEDS;
             break;
           case 2:
             if (n < 4) return PSTR("strip");
             c.stripPin = v[2];
             c.stripCount = v[3];
+            c.fill = n >= 5 ? (v[4] >> 1) & 1 : 0;  // the flags byte is optional; without it: single mode
             if (c.stripCount < c.pages || c.stripCount > STRIP_MAX) return PSTR("strip");
             c.indicator = IND_STRIP;
             break;
@@ -271,12 +303,19 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
   for (uint8_t e = 0; e < c.nEnc; e++)
     if (c.encBtn[e] != NONE) c.xpin[c.nX++] = c.encBtn[e];
   c.nKeys = c.nGrid + c.nX;
-  if (!haveKeys || c.nKeys < 1 || c.nKeys > MAX_KEYS) return PSTR("keys");
+  // v2.1: no grid keys at all (grid 0,0, no keys tag or an empty one) is allowed for a pure media display:
+  // role exactly 2 and at least one encoder. Anything else needs at least one key.
+  if (c.nGrid == 0 && !(c.role == 2 && c.nEnc >= 1)) return PSTR("keys");
+  if (c.nKeys > MAX_KEYS) return PSTR("keys");
   if (!haveGrid) {
-    c.gridRows = c.matrix ? c.nRows : 1;
+    c.gridRows = c.matrix ? c.nRows : (c.nGrid ? 1 : 0);
     c.gridCols = c.matrix ? c.nCols : c.nGrid;
   }
-  if (c.matrix ? (c.gridRows != c.nRows || c.gridCols != c.nCols) : (c.gridRows * c.gridCols != c.nGrid)) return PSTR("grid");
+  if (c.nGrid == 0) {
+    if (c.gridRows || c.gridCols) return PSTR("grid");
+  } else if (c.matrix ? (c.gridRows != c.nRows || c.gridCols != c.nCols) : (c.gridRows * c.gridCols != c.nGrid)) {
+    return PSTR("grid");
+  }
   if ((uint16_t)c.pages * inputsPerPage(c) > SLOT_COUNT) return PSTR("slots");
   if (c.indicator == IND_SCREEN) {
     if (!haveScreenTag) return PSTR("no screen");

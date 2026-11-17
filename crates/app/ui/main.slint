@@ -180,6 +180,8 @@ export global Backend {
     in property <bool> wiz-enc-half;
     in property <bool> wiz-slider-invert;
     in property <bool> wiz-beep;
+    in property <bool> wiz-sounds;
+    in property <bool> wiz-led-fill;
     in property <[string]> wiz-screen-names;
     in property <int> wiz-screen-index;
     in property <bool> wiz-has-screen;
@@ -1390,21 +1392,30 @@ export component MainWindow inherits Window {
                         Chip { text: "Both"; active: Backend.wiz-role == 2; clicked => { Backend.wiz-choice("role", 2); } }
                     }
 
-                    Caption { text: "KEYS"; }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: start;
-                        Chip { text: "One pin per key"; active: !Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 0); } }
-                        Chip { text: "Matrix"; active: Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 1); } }
+                    if Backend.wiz-role == 1: Text {
+                        text: "A Media Display has no keys of its own. Its inputs are the rotary encoders below: turning one chooses a page or an option, pressing it selects or goes back. Choose Both if you also want keys.";
+                        color: Theme.dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
                     }
-                    if Backend.wiz-matrix: HorizontalLayout {
-                        spacing: 6px;
-                        alignment: start;
-                        Chip { text: "No diodes"; active: Backend.wiz-diode == 0; clicked => { Backend.wiz-choice("diode", 0); } }
-                        Chip { text: "Diodes, column side"; active: Backend.wiz-diode == 1; clicked => { Backend.wiz-choice("diode", 1); } }
-                        Chip { text: "Diodes, row side"; active: Backend.wiz-diode == 2; clicked => { Backend.wiz-choice("diode", 2); } }
+                    if Backend.wiz-role != 1: VerticalLayout {
+                        spacing: 12px;
+                        Caption { text: "KEYS"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Chip { text: "One pin per key"; active: !Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 0); } }
+                            Chip { text: "Matrix"; active: Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 1); } }
+                        }
+                        if Backend.wiz-matrix: HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Chip { text: "No diodes"; active: Backend.wiz-diode == 0; clicked => { Backend.wiz-choice("diode", 0); } }
+                            Chip { text: "Diodes, column side"; active: Backend.wiz-diode == 1; clicked => { Backend.wiz-choice("diode", 1); } }
+                            Chip { text: "Diodes, row side"; active: Backend.wiz-diode == 2; clicked => { Backend.wiz-choice("diode", 2); } }
+                        }
+                        FieldList { fields: Backend.wiz-f1; section: 1; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
                     }
-                    FieldList { fields: Backend.wiz-f1; section: 1; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
 
                     Caption { text: "ROTARY ENCODERS"; }
                     FieldList { fields: Backend.wiz-f2; section: 2; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
@@ -1442,6 +1453,16 @@ export component MainWindow inherits Window {
                         alignment: start;
                         Chip { text: "LEDs light when the pin is low"; active: Backend.wiz-led-low; clicked => { Backend.wiz-choice("ledlow", Backend.wiz-led-low ? 0 : 1); } }
                     }
+                    if Backend.wiz-indicator == 1 || Backend.wiz-indicator == 2: VerticalLayout {
+                        spacing: 6px;
+                        Caption { text: "HOW THE LIGHTS SHOW THE PAGE"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Chip { text: "Only the current page"; active: !Backend.wiz-led-fill; clicked => { Backend.wiz-choice("ledfill", 0); } }
+                            Chip { text: "Fill up like a progress bar"; active: Backend.wiz-led-fill; clicked => { Backend.wiz-choice("ledfill", 1); } }
+                        }
+                    }
 
                     Caption { text: "SCREEN"; }
                     ComboBox {
@@ -1454,8 +1475,10 @@ export component MainWindow inherits Window {
                     Caption { text: "BUZZER"; }
                     FieldList { fields: Backend.wiz-f6; section: 6; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
                     HorizontalLayout {
+                        spacing: 6px;
                         alignment: start;
-                        Chip { text: "Beep when the page changes"; active: Backend.wiz-beep; clicked => { Backend.wiz-choice("beep", Backend.wiz-beep ? 0 : 1); } }
+                        Chip { text: "Click on page change"; active: Backend.wiz-beep; clicked => { Backend.wiz-choice("beep", Backend.wiz-beep ? 0 : 1); } }
+                        Chip { text: "Sounds in menus"; active: Backend.wiz-sounds; clicked => { Backend.wiz-choice("sounds", Backend.wiz-sounds ? 0 : 1); } }
                     }
                 }
             }

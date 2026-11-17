@@ -1,5 +1,5 @@
 // Tiny bit-banged WS2812 driver for a 16 MHz AVR. Sends one frame of `count` pixels (GRB order) in which
-// only pixel `lit` is on. Interrupts are off for the frame, so the strip is limited to STRIP_MAX pixels
+// only the current page's pixel is on, or every pixel up to it (fill mode). Interrupts are off for the frame, so the strip is limited to STRIP_MAX pixels
 // (about 0.5 ms). Cycle budget per bit (st = 2 cycles, pin changes on the second):
 //   bit 1: high 13 cycles (0.81 us), low 9 (0.56 us)     bit 0: high 6 cycles (0.375 us), low 17 (1.06 us)
 #pragma once
@@ -24,7 +24,8 @@ static inline void ws2812Byte(volatile uint8_t *port, uint8_t hi, uint8_t lo, ui
     : "memory");
 }
 
-static void ws2812Show(uint8_t pin, uint8_t count, uint8_t lit, uint8_t level) {
+// Pixel i is on when i == page (single mode) or i <= page (fill mode: a progress bar).
+static void ws2812Show(uint8_t pin, uint8_t count, uint8_t page, bool fill, uint8_t level) {
   uint8_t bit = digitalPinToBitMask(pin);
   volatile uint8_t *port = portOutputRegister(digitalPinToPort(pin));
   uint8_t sreg = SREG;
@@ -36,7 +37,7 @@ static void ws2812Show(uint8_t pin, uint8_t count, uint8_t lit, uint8_t level) {
   uint8_t r = 0;
   uint8_t bl = (uint16_t)0x30 * level / 255;
   for (uint8_t i = 0; i < count; i++) {
-    bool on = (i == lit);
+    bool on = fill ? (i <= page) : (i == page);
     ws2812Byte(port, hi, lo, on ? g : 0);
     ws2812Byte(port, hi, lo, on ? r : 0);
     ws2812Byte(port, hi, lo, on ? bl : 0);

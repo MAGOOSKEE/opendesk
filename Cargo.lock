@@ -3770,6 +3770,7 @@ dependencies = [
  "embed-resource",
  "gtk",
  "opendesk-device",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "sha2",
@@ -5014,6 +5015,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

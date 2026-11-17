@@ -92,8 +92,8 @@ pub fn mac_step_script(delta: f32) -> String {
     format!("set volume output volume ((output volume of (get volume settings)) + ({p}))")
 }
 
-/// Starts the worker.
-pub fn spawn() -> Sender<Cmd> {
+/// Starts the worker. `changed` is told the level after every relative change (not after a slider moves it).
+pub fn spawn(changed: impl Fn(f32) + Send + 'static) -> Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
         let mut out = Output::new();
@@ -102,11 +102,25 @@ pub fn spawn() -> Sender<Cmd> {
             while let Ok(more) = rx.try_recv() {
                 queued.push(more);
             }
-            match coalesce(&queued) {
-                Some(Cmd::Set(l)) => out.set(l),
-                Some(Cmd::Step(d)) => out.step(d),
-                Some(Cmd::Cal(d, c)) => out.step_calibrated(d, c),
-                None => {}
+            let relative = match coalesce(&queued) {
+                Some(Cmd::Set(l)) => {
+                    out.set(l);
+                    false
+                }
+                Some(Cmd::Step(d)) => {
+                    out.step(d);
+                    true
+                }
+                Some(Cmd::Cal(d, c)) => {
+                    out.step_calibrated(d, c);
+                    true
+                }
+                None => false,
+            };
+            if relative {
+                if let Some(l) = out.level() {
+                    changed(l);
+                }
             }
         }
     });
@@ -166,6 +180,13 @@ impl Output {
         }
     }
 
+    fn level(&mut self) -> Option<f32> {
+        if self.vol.is_none() {
+            self.vol = Output::acquire();
+        }
+        unsafe { self.vol.as_ref()?.GetMasterVolumeLevelScalar().ok() }
+    }
+
     fn step_calibrated(&mut self, delta: f32, cal: Calib) {
         for attempt in 0..2 {
             if self.vol.is_none() || attempt == 1 {
@@ -199,10 +220,14 @@ impl Output {
         let _ = std::process::Command::new("osascript").arg("-e").arg(mac_step_script(delta)).status();
     }
 
+    fn level(&mut self) -> Option<f32> {
+        let out = std::process::Command::new("osascript").arg("-e").arg("output volume of (get volume settings)").output().ok()?;
+        Some((String::from_utf8_lossy(&out.stdout).trim().parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
+    }
+
     fn step_calibrated(&mut self, delta: f32, cal: Calib) {
-        let out = std::process::Command::new("osascript").arg("-e").arg("output volume of (get volume settings)").output();
-        let Some(now) = out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f32>().ok()) else { return };
-        self.set(cal.step(now / 100.0, delta));
+        let Some(now) = self.level() else { return };
+        self.set(cal.step(now, delta));
     }
 }
 
@@ -241,7 +266,7 @@ impl Output {
         self.run(linux_step_commands(delta));
     }
 
-    fn level(&self) -> Option<f32> {
+    fn level(&mut self) -> Option<f32> {
         let tries: [(&str, &[&str], fn(&str) -> Option<f32>); 3] = [
             ("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"], parse_wpctl),
             ("pactl", &["get-sink-volume", "@DEFAULT_SINK@"], parse_first_percent),

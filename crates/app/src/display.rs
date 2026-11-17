@@ -258,6 +258,25 @@ pub fn render(nav: &Nav, info: &Info, cols: usize, rows: usize) -> Vec<Row> {
     out
 }
 
+/// What the screen shows for a moment after an encoder changed a value: its name, the percentage and a bar.
+/// A short screen has no room for a bar, so the name and the percentage share the first row.
+pub fn value_rows(label: &str, percent: u8, cols: usize, rows: usize) -> Vec<Row> {
+    let p = percent.min(100);
+    let mut out: Vec<Row> = Vec::new();
+    if rows >= 6 {
+        out.push(Row::Text(fit(label, cols)));
+        out.push(Row::Text(fit(&format!("{p}%"), cols)));
+        out.push(Row::Bar(p));
+    } else {
+        out.push(Row::Text(fit(&two(label, &format!("{p}%"), cols), cols)));
+    }
+    out.truncate(rows);
+    while out.len() < rows {
+        out.push(Row::Text(" ".repeat(cols)));
+    }
+    out
+}
+
 /// The operations that turn what is on screen (`prev`) into `next`. Empty when nothing changed.
 pub fn diff(prev: &[Row], next: &[Row], cols: usize, page_changed: bool) -> Vec<Op> {
     let mut ops = Vec::new();
@@ -391,6 +410,28 @@ mod tests {
         assert_eq!(encoder_screen_cmd("screen.page", 3), Some(ScreenCmd::Page(1)));
         assert_eq!(encoder_screen_cmd("screen.option", -2), Some(ScreenCmd::Option(-1)));
         assert_eq!(encoder_screen_cmd("volume.master", 1), None);
+    }
+
+    #[test]
+    fn a_changed_value_fills_the_screen_whatever_its_size() {
+        // OLED, 16 characters by 8 rows: name, percentage and a bar.
+        let r = value_rows("Volume", 73, 16, 8);
+        assert_eq!(r.len(), 8);
+        assert_eq!(r[0], Row::Text("Volume          ".into()));
+        assert_eq!(r[1], Row::Text("73%             ".into()));
+        assert_eq!(r[2], Row::Bar(73));
+        assert_eq!(r[3], Row::Text(" ".repeat(16)));
+        // A 16x2 character LCD: name and percentage on one row, nothing that needs a bar.
+        let lcd = value_rows("Volume", 5, 16, 2);
+        assert_eq!(lcd, vec![Row::Text("Volume        5%".into()), Row::Text(" ".repeat(16))]);
+        // 20x4.
+        let big = value_rows("OBS Mic/Aux", 100, 20, 4);
+        assert_eq!(big[0], Row::Text("OBS Mic/Aux     100%".into()));
+        assert_eq!(big.len(), 4);
+        // Nonsense stays in range, and a long name is cut to fit.
+        assert_eq!(value_rows("x", 250, 16, 8)[2], Row::Bar(100));
+        let cut = value_rows("A very long input name", 50, 16, 2);
+        assert_eq!(cut[0], Row::Text("A very long  50%".into()));
     }
 
     #[test]

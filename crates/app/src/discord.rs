@@ -46,6 +46,8 @@ pub enum Job {
 }
 
 pub enum Event {
+    /// A volume the user just changed with an encoder: which one (true for speakers) and the new percentage.
+    Level(bool, f32),
     State(State),
     Failed(String),
 }
@@ -464,6 +466,7 @@ fn session(ctx: &mut Ctx, jobs: &Receiver<Job>, notify: &dyn Fn(Event)) -> End {
                         } else {
                             ctx.state.input_volume = v;
                         }
+                        notify(Event::Level(output, v));
                     }
                     Err(e) => notify(Event::Failed(format!("Discord: {e}"))),
                 }

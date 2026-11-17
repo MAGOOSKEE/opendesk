@@ -12,7 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 opendesk-device = { path = "../opendesk-device" }
-slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "image-default-formats"] }
+slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "image-default-formats", "raw-window-handle-06"] }
+raw-window-handle = "0.6"
 tray-icon = { version = "0.21", default-features = false }
 auto-launch = "0.5"
 single-instance = "0.3"

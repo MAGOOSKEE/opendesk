@@ -102,12 +102,13 @@ pub fn set_volume(obs: &mut Obs, input: &str, mul: f32) -> Result<(), String> {
 
 /// Changes an input's volume by `delta` of the slider range (OBS volume is an amplitude, so the same
 /// squared curve as the sliders is used). Reads the current volume first, so it works after OBS changed it.
-pub fn volume_step(obs: &mut Obs, input: &str, delta: f32, calib: crate::calib::Calib) -> Result<(), String> {
+pub fn volume_step(obs: &mut Obs, input: &str, delta: f32, calib: crate::calib::Calib) -> Result<f32, String> {
     let r = obs.request("GetInputVolume", json!({"inputName": input}))?;
     let mul = r["inputVolumeMul"].as_f64().ok_or("OBS sent no volume")? as f32;
     let level = mul.max(0.0).sqrt();
     let new = calib.step(level, delta);
-    set_volume(obs, input, new * new)
+    set_volume(obs, input, new * new)?;
+    Ok(new)
 }
 
 /// Maps a key action to an OBS request.

@@ -213,6 +213,8 @@ pub enum Report {
     /// Result of connecting to OBS: connected or not, and a message.
     Obs(bool, String),
     Discord(discord::State),
+    /// The level a volume ended up at after an encoder moved it: what it is called, and 0.0 to 1.0.
+    Level(String, f32),
     /// Answer to testing Home Assistant: worked or not, and a message for the Integrations page.
     HomeAssistant(bool, String),
     /// Answer to pairing with a Hue bridge: the new user (if it worked) and a message.
@@ -226,6 +228,7 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
         discord::spawn(
             move |e| match e {
                 discord::Event::State(s) => n(Report::Discord(s)),
+                discord::Event::Level(output, p) => n(Report::Level(if output { "Discord speakers" } else { "Discord mic" }.into(), p / 100.0)),
                 discord::Event::Failed(t) => n(Report::Failed(t)),
             },
             initial_discord,
@@ -280,7 +283,14 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                 Job::DiscordVolume { output, level } => drop(discord_tx.send(discord::Job::Volume { output, level })),
                 Job::DiscordVolumeStep { output, delta, calib } => drop(discord_tx.send(discord::Job::VolumeStep { output, delta, calib })),
                 Job::ObsVolumeStep { input, delta, calib } => {
-                    let result = with_obs(&mut client, &settings, |o| obs::volume_step(o, &input, delta, calib));
+                    let level = std::cell::Cell::new(None);
+                    let result = with_obs(&mut client, &settings, |o| {
+                        level.set(Some(obs::volume_step(o, &input, delta, calib)?));
+                        Ok(())
+                    });
+                    if let (Ok(()), Some(l)) = (&result, level.get()) {
+                        notify(Report::Level(format!("OBS {input}"), l));
+                    }
                     if let Err(e) = result {
                         client = None;
                         if last_volume_error.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {

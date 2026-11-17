@@ -65,6 +65,9 @@ pub struct Config {
     pub screen_brightness: Option<u8>,
     /// True when the user turned the deck's clicks and beeps off.
     pub sounds_off: bool,
+    /// Where a value changed with an encoder is shown: 0 on the deck's screen, or on the monitor when no deck has
+    /// one; 1 on both; 2 on the monitor only; 3 nowhere.
+    pub value_feedback: u8,
     /// Device designs made in the app and not necessarily written to a board: (id, chip, descriptor bytes).
     pub designs: Vec<(String, String, Vec<u8>)>,
     /// Chosen key icons. A key without an entry gets an automatic one; the name `none` means no icon.
@@ -285,6 +288,7 @@ impl Config {
                         "hue_user" => c.hue.user = v,
                         "screen_brightness" => c.screen_brightness = v.parse::<u32>().ok().map(|p| p.min(100) as u8),
                         "deck_sounds" => c.sounds_off = v == "0",
+                        "value_feedback" => c.value_feedback = v.parse::<u8>().unwrap_or(0).min(3),
                         "start_hidden" => c.start_hidden = v == "1",
                         _ => {}
                     }
@@ -389,6 +393,9 @@ impl Config {
         if self.sounds_off {
             out.push_str("set\tdeck_sounds\t0\n");
         }
+        if self.value_feedback != 0 {
+            out.push_str(&format!("set\tvalue_feedback\t{}\n", self.value_feedback));
+        }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
         out
     }
@@ -467,6 +474,11 @@ mod tests {
         c.sounds_off = true;
         let e = Config::parse(&c.serialize());
         assert_eq!((e.screen_brightness, e.sounds_off), (Some(40), true));
+        assert_eq!(Config::parse("").value_feedback, 0);
+        let mut f = Config::default();
+        f.value_feedback = 2;
+        assert_eq!(Config::parse(&f.serialize()).value_feedback, 2);
+        assert_eq!(Config::parse("set\tvalue_feedback\t9\n").value_feedback, 3);
         assert_eq!(Config::parse("set\tscreen_brightness\t900\n").screen_brightness, Some(100));
     }
 

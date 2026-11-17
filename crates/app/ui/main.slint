@@ -155,6 +155,7 @@ export global Backend {
     in property <bool> has-screen;
     in-out property <float> opt-brightness: 100;
     in-out property <bool> opt-sounds: true;
+    in-out property <int> opt-feedback;
     callback options-changed();
     in-out property <bool> autostart;
     in-out property <bool> start-hidden;
@@ -654,6 +655,57 @@ component Page inherits Rectangle {
         wrap: word-wrap;
     }
     @children
+}
+
+// A small window that shows a value for a moment, for example the volume after an encoder turned it.
+export component ValueOverlay inherits Window {
+    in property <string> label;
+    in property <float> percent;
+    no-frame: true;
+    always-on-top: true;
+    background: #15171b;
+    width: 320px;
+    height: 76px;
+    Rectangle {
+        border-width: 1px;
+        border-color: #2a2e36;
+        border-radius: 0px;
+        Text {
+            x: 20px;
+            y: 12px;
+            width: parent.width - 100px;
+            text: root.label;
+            color: #eceef1;
+            font-size: 16px;
+            font-weight: 700;
+            overflow: elide;
+        }
+        Text {
+            x: parent.width - 80px;
+            y: 10px;
+            width: 60px;
+            text: Math.round(root.percent) + "%";
+            color: #eceef1;
+            font-size: 20px;
+            font-weight: 700;
+            horizontal-alignment: right;
+        }
+        Rectangle {
+            x: 20px;
+            y: 48px;
+            width: parent.width - 40px;
+            height: 10px;
+            border-radius: 5px;
+            background: #0f1013;
+            Rectangle {
+                x: 0px;
+                width: parent.width * Math.max(0, Math.min(1, root.percent / 100));
+                height: parent.height;
+                border-radius: 5px;
+                background: #3b8cff;
+            }
+        }
+    }
 }
 
 // Range and feel of a slider or an encoder that sets a level.
@@ -1865,6 +1917,24 @@ export component MainWindow inherits Window {
                                     value <=> Backend.opt-brightness;
                                     released(v) => { Backend.options-changed(); }
                                 }
+                            }
+                            Caption { text: "WHEN A KNOB CHANGES A VALUE, SUCH AS THE VOLUME"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Chip { text: "Deck screen"; active: Backend.opt-feedback == 0; clicked => { Backend.opt-feedback = 0; Backend.options-changed(); } }
+                                Chip { text: "Both"; active: Backend.opt-feedback == 1; clicked => { Backend.opt-feedback = 1; Backend.options-changed(); } }
+                                Chip { text: "Monitor"; active: Backend.opt-feedback == 2; clicked => { Backend.opt-feedback = 2; Backend.options-changed(); } }
+                                Chip { text: "Off"; active: Backend.opt-feedback == 3; clicked => { Backend.opt-feedback = 3; Backend.options-changed(); } }
+                            }
+                            Text {
+                                text: Backend.opt-feedback == 0
+                                    ? "Shown on the deck's screen. With no screen connected, it appears on your monitor instead."
+                                    : Backend.opt-feedback == 1 ? "Shown on the deck's screen and on your monitor."
+                                    : Backend.opt-feedback == 2 ? "Shown on your monitor only." : "Not shown.";
+                                color: Theme.dim;
+                                font-size: 11px;
+                                wrap: word-wrap;
                             }
                             Switch {
                                 text: "Deck sounds (clicks and beeps when moving through menus)";

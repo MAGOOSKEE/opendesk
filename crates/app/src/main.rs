@@ -63,6 +63,9 @@ struct Dev {
     nav: display::Nav,
     shown: Vec<display::Row>,
     redraw: bool,
+    /// A value to show on the screen for a moment: what it is, the percentage, and until when.
+    flash: Option<(String, u8, Instant)>,
+    showing_flash: bool,
 }
 
 impl Dev {
@@ -84,6 +87,8 @@ impl Dev {
             nav: display::Nav::default(),
             shown: Vec::new(),
             redraw: true,
+            flash: None,
+            showing_flash: false,
         }
     }
 
@@ -212,6 +217,9 @@ struct App {
     tray: Option<tray::Tray>,
     /// Decoded icon images by name (decoding an SVG on every redraw would be wasteful).
     icon_cache: RefCell<HashMap<String, slint::Image>>,
+    /// The small window that shows a value on the monitor, and the timer that hides it again.
+    overlay: ValueOverlay,
+    overlay_timer: Timer,
 }
 
 impl App {
@@ -1366,6 +1374,52 @@ impl App {
         let _ = self.jobs.send(Job::PairHue);
     }
 
+    /// Shows a value an encoder just changed: on the deck's screen, on the monitor, or both, as the options say.
+    /// With no deck that has a screen, the monitor is used unless the option is Off.
+    fn show_value(&self, label: &str, level: f32) {
+        let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let (mode, has_screen) = {
+            let st = self.st.borrow();
+            (st.cfg.value_feedback, st.devs.iter().any(|d| d.is_display()))
+        };
+        if mode == 3 {
+            return;
+        }
+        let on_deck = has_screen && mode <= 1;
+        let on_monitor = mode == 1 || mode == 2 || !has_screen;
+        if on_deck {
+            {
+                let mut st = self.st.borrow_mut();
+                for d in st.devs.iter_mut().filter(|d| d.is_display()) {
+                    d.flash = Some((label.to_string(), pct, Instant::now() + Duration::from_millis(1400)));
+                }
+            }
+            self.tick_displays();
+        }
+        if on_monitor {
+            self.show_overlay(label, pct);
+        }
+    }
+
+    /// The little value window on the monitor. It stays up for a moment and never takes the keyboard.
+    fn show_overlay(&self, label: &str, pct: u8) {
+        self.overlay.set_label(label.into());
+        self.overlay.set_percent(pct as f32);
+        let first = !self.overlay.window().is_visible();
+        if self.overlay.show().is_err() {
+            return;
+        }
+        if first {
+            overlay_place(self.overlay.window());
+        }
+        let weak = self.overlay.as_weak();
+        self.overlay_timer.start(TimerMode::SingleShot, Duration::from_millis(1400), move || {
+            if let Some(o) = weak.upgrade() {
+                let _ = o.hide();
+            }
+        });
+    }
+
     /// Sends the chosen screen brightness to every connected deck that has a screen.
     fn apply_brightness(&self) {
         let st = self.st.borrow();
@@ -1384,6 +1438,7 @@ impl App {
             let mut st = self.st.borrow_mut();
             st.cfg.screen_brightness = Some(b.get_opt_brightness().round().clamp(0.0, 100.0) as u8);
             st.cfg.sounds_off = !b.get_opt_sounds();
+            st.cfg.value_feedback = b.get_opt_feedback().clamp(0, 3) as u8;
             st.cfg.save();
         }
         self.apply_brightness();
@@ -1586,9 +1641,22 @@ impl App {
             let discord = st.discord.clone();
             let obs = st.obs_connected;
             let clock = chrono::Local::now().format("%H:%M").to_string();
+            let now = Instant::now();
             for d in st.devs.iter_mut().filter(|d| d.is_display()) {
                 let info = display::Info { metrics: &metrics, discord: &discord, obs_connected: obs, clock: clock.clone() };
-                let next = display::render(&d.nav, &info, d.caps.cols, d.caps.rows);
+                // A value that just changed takes over the screen for a moment.
+                let flash = d.flash.clone().filter(|(_, _, until)| *until > now);
+                if flash.is_none() {
+                    d.flash = None;
+                }
+                let next = match &flash {
+                    Some((label, pct, _)) => display::value_rows(label, *pct, d.caps.cols, d.caps.rows),
+                    None => display::render(&d.nav, &info, d.caps.cols, d.caps.rows),
+                };
+                if d.showing_flash != flash.is_some() {
+                    d.showing_flash = flash.is_some();
+                    d.redraw = true;
+                }
                 let ops = display::diff(&d.shown, &next, d.caps.cols, d.redraw);
                 if !ops.is_empty() {
                     sends.push((d.id.clone(), ops));
@@ -2346,6 +2414,7 @@ impl App {
                 self.st.borrow_mut().discord = d;
                 self.refresh_ui();
             }
+            Report::Level(label, level) => self.show_value(&label, level),
             Report::HomeAssistant(ok, t) => {
                 let ui = self.ui();
                 let b = ui.global::<Backend>();
@@ -2378,6 +2447,42 @@ impl App {
             }
         }
     }
+}
+
+/// Puts the value window near the bottom middle of the screen on Windows (above the taskbar), and keeps it from
+/// taking focus or mouse clicks. Elsewhere it goes to the top left corner, where it is out of the way.
+#[cfg(windows)]
+fn overlay_place(w: &slint::Window) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, SystemParametersInfoW, GWL_EXSTYLE, LWA_ALPHA,
+        SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+    let size = w.size();
+    let mut work = RECT::default();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut RECT as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
+    if ok {
+        let x = work.left + (work.right - work.left - size.width as i32) / 2;
+        let y = work.bottom - size.height as i32 - (60.0 * w.scale_factor()) as i32;
+        w.set_position(slint::PhysicalPosition::new(x, y));
+    }
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(h) = w.window_handle().window_handle() {
+        if let RawWindowHandle::Win32(win) = h.as_raw() {
+            let hwnd = HWND(win.hwnd.get() as *mut _);
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let want = (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT).0 as isize;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | want);
+                let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 240, LWA_ALPHA);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn overlay_place(w: &slint::Window) {
+    w.set_position(slint::PhysicalPosition::new(24, 24));
 }
 
 /// A virtual deck for screenshots and for trying the window without hardware.
@@ -2493,6 +2598,7 @@ fn main() {
         b.set_start_hidden(cfg.start_hidden);
         b.set_opt_brightness(cfg.screen_brightness.unwrap_or(100) as f32);
         b.set_opt_sounds(!cfg.sounds_off);
+        b.set_opt_feedback(cfg.value_feedback as i32);
         b.set_autostart(auto_launch().and_then(|a| a.is_enabled().ok()).unwrap_or(false));
         b.set_version(env!("CARGO_PKG_VERSION").into());
         b.set_config_path(config::path().map(|p| p.display().to_string()).unwrap_or_default().into());
@@ -2513,7 +2619,8 @@ fn main() {
         });
     }
     let demo_tx = msg_tx.clone();
-    let jobs = integrations::spawn(move |r| drop(msg_tx.send(Msg::Report(r))), cfg.obs.clone(), cfg.discord.clone(), integrations::SmartSettings { keylight_host: cfg.keylight_host.clone(), ha: cfg.ha.clone(), hue: cfg.hue.clone() });
+    let jobs_tx = msg_tx.clone();
+    let jobs = integrations::spawn(move |r| drop(jobs_tx.send(Msg::Report(r))), cfg.obs.clone(), cfg.discord.clone(), integrations::SmartSettings { keylight_host: cfg.keylight_host.clone(), ha: cfg.ha.clone(), hue: cfg.hue.clone() });
 
     let tray = tray::Tray::new();
     let hide_on_close = tray.is_some();
@@ -2544,10 +2651,15 @@ fn main() {
             sel_encoder: None,
             enc_pending: HashMap::new(),
             slider_pending: HashMap::new(),
-            volume: volume::spawn(),
+            volume: volume::spawn({
+                let tx = msg_tx.clone();
+                move |l| drop(tx.send(Msg::Report(Report::Level("Volume".into(), l))))
+            }),
         }),
         table,
         cmd: cmd_tx,
+        overlay: ValueOverlay::new().expect("overlay"),
+        overlay_timer: Timer::default(),
         jobs,
         tray,
         icon_cache: RefCell::new(HashMap::new()),
@@ -2765,6 +2877,12 @@ fn main() {
             }
             a.select(5);
         });
+    }
+
+    // `--demo-value` shows the value overlay a moment after start (screenshots).
+    if args.iter().any(|a| a == "--demo-value") {
+        let a = app.clone();
+        Timer::single_shot(Duration::from_millis(1500), move || a.show_value("Volume", 0.73));
     }
 
     // `--tab 3` opens that tab of the Integrations page (screenshots).

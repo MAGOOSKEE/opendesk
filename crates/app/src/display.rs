@@ -77,6 +77,40 @@ pub struct Info<'a> {
     pub clock: String,
 }
 
+/// Something that moves around on a screen: from an encoder turn, a key, or an encoder push.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenCmd {
+    /// Next (positive) or previous (negative) page.
+    Page(i32),
+    /// Next or previous option on the page.
+    Option(i32),
+    Back,
+    Forward,
+}
+
+/// The screen command a key or encoder push runs when its action is a "Screen: ..." PC action.
+pub fn screen_cmd_for_kind(kind: &str) -> Option<ScreenCmd> {
+    match kind {
+        "screen.back" => Some(ScreenCmd::Back),
+        "screen.forward" => Some(ScreenCmd::Forward),
+        "screen.page.next" => Some(ScreenCmd::Page(1)),
+        "screen.page.prev" => Some(ScreenCmd::Page(-1)),
+        "screen.option.next" => Some(ScreenCmd::Option(1)),
+        "screen.option.prev" => Some(ScreenCmd::Option(-1)),
+        _ => None,
+    }
+}
+
+/// The screen command an encoder turn runs when the encoder is mapped to "Screen: choose page / option".
+/// `clicks` is the signed number of detents.
+pub fn encoder_screen_cmd(kind: &str, clicks: i32) -> Option<ScreenCmd> {
+    match kind {
+        "screen.page" => Some(ScreenCmd::Page(clicks.signum())),
+        "screen.option" => Some(ScreenCmd::Option(clicks.signum())),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Nav {
     pub page: usize,
@@ -120,6 +154,20 @@ impl Nav {
     /// Back: leave the option selection (first option).
     pub fn back(&mut self) {
         self.option = 0;
+    }
+
+    /// Runs a screen command. Returns what to do when it was "forward" on an option that does something.
+    /// The second value says whether the page changed (the screen must be redrawn from scratch).
+    pub fn apply(&mut self, c: ScreenCmd) -> (Option<Activate>, bool) {
+        let before = self.page;
+        let mut act = None;
+        match c {
+            ScreenCmd::Page(d) => self.turn_page(d),
+            ScreenCmd::Option(d) => self.turn_option(d),
+            ScreenCmd::Back => self.back(),
+            ScreenCmd::Forward => act = self.forward(),
+        }
+        (act, self.page != before)
     }
 }
 
@@ -279,7 +327,7 @@ mod tests {
         assert!(texts(&r)[0].starts_with("SYSTEM"));
         assert!(texts(&r)[1].starts_with("CPU"));
         let nav = Nav { page: 1, option: 1 };
-        let d = discord::State { connected: true, mute: true, deaf: false, status: String::new() };
+        let d = discord::State { connected: true, mute: true, deaf: false, status: String::new(), ..Default::default() };
         let r = render(&nav, &info(&m, &d), 16, 2);
         assert!(texts(&r)[1].contains("Sound"), "{:?}", texts(&r));
     }
@@ -287,7 +335,7 @@ mod tests {
     #[test]
     fn discord_page_marks_the_selected_option() {
         let m = metrics();
-        let d = discord::State { connected: true, mute: true, deaf: false, status: String::new() };
+        let d = discord::State { connected: true, mute: true, deaf: false, status: String::new(), ..Default::default() };
         let r = texts(&render(&Nav { page: 1, option: 0 }, &info(&m, &d), 16, 8));
         assert_eq!(r[1], "> Mic      MUTED");
         assert_eq!(r[2], "  Sound       on");
@@ -314,6 +362,35 @@ mod tests {
         n.back();
         assert_eq!(n.forward(), Some(Activate::ObsRecord));
         assert_eq!(Activate::ObsRecord.kind(), "obs.record");
+    }
+
+    #[test]
+    fn screen_commands_drive_the_navigation() {
+        let mut n = Nav::default();
+        assert_eq!(n.apply(ScreenCmd::Page(1)), (None, true));
+        assert_eq!(n.page, 1);
+        assert_eq!(n.apply(ScreenCmd::Option(1)), (None, false));
+        assert_eq!(n.option, 1);
+        assert_eq!(n.apply(ScreenCmd::Forward), (Some(Activate::DiscordDeafen), false));
+        assert_eq!(n.apply(ScreenCmd::Back), (None, false));
+        assert_eq!(n.option, 0);
+        assert_eq!(n.apply(ScreenCmd::Page(-1)), (None, true));
+        assert_eq!(n.page, 0);
+        // Page 0 has no options: choosing one does nothing.
+        assert_eq!(n.apply(ScreenCmd::Option(1)), (None, false));
+        assert_eq!(n.option, 0);
+    }
+
+    #[test]
+    fn kinds_map_to_commands() {
+        assert_eq!(screen_cmd_for_kind("screen.back"), Some(ScreenCmd::Back));
+        assert_eq!(screen_cmd_for_kind("screen.forward"), Some(ScreenCmd::Forward));
+        assert_eq!(screen_cmd_for_kind("screen.page.prev"), Some(ScreenCmd::Page(-1)));
+        assert_eq!(screen_cmd_for_kind("screen.option.next"), Some(ScreenCmd::Option(1)));
+        assert_eq!(screen_cmd_for_kind("obs.record"), None);
+        assert_eq!(encoder_screen_cmd("screen.page", 3), Some(ScreenCmd::Page(1)));
+        assert_eq!(encoder_screen_cmd("screen.option", -2), Some(ScreenCmd::Option(-1)));
+        assert_eq!(encoder_screen_cmd("volume.master", 1), None);
     }
 
     #[test]

@@ -100,6 +100,16 @@ pub fn set_volume(obs: &mut Obs, input: &str, mul: f32) -> Result<(), String> {
     obs.request("SetInputVolume", json!({"inputName": input, "inputVolumeMul": mul.clamp(0.0, 1.0)})).map(|_| ())
 }
 
+/// Changes an input's volume by `delta` of the slider range (OBS volume is an amplitude, so the same
+/// squared curve as the sliders is used). Reads the current volume first, so it works after OBS changed it.
+pub fn volume_step(obs: &mut Obs, input: &str, delta: f32) -> Result<(), String> {
+    let r = obs.request("GetInputVolume", json!({"inputName": input}))?;
+    let mul = r["inputVolumeMul"].as_f64().ok_or("OBS sent no volume")? as f32;
+    let level = mul.max(0.0).sqrt();
+    let new = (level + delta).clamp(0.0, 1.0);
+    set_volume(obs, input, new * new)
+}
+
 /// Maps a key action to an OBS request.
 pub fn run(obs: &mut Obs, kind: &str, arg: &str) -> Result<String, String> {
     match kind {
@@ -151,6 +161,48 @@ mod tests {
     }
 
     /// A tiny fake OBS: Hello with auth, Identify check, then answers one request.
+    #[test]
+    fn steps_an_input_volume_relative_to_where_it_is() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept_hdr(sock, |_: &Request, mut resp: Response| {
+                resp.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static("obswebsocket.json"));
+                Ok(resp)
+            })
+            .unwrap();
+            ws.send(Message::Text(json!({"op":0,"d":{"obsWebSocketVersion":"5.5.0","rpcVersion":1}}).to_string())).unwrap();
+            let _identify = ws.read().unwrap();
+            ws.send(Message::Text(json!({"op":2,"d":{"negotiatedRpcVersion":1}}).to_string())).unwrap();
+            // GetInputVolume: the input sits at level 0.5 (amplitude 0.25).
+            let get: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(get["d"]["requestType"], "GetInputVolume");
+            assert_eq!(get["d"]["requestData"]["inputName"], "Mic/Aux");
+            ws.send(Message::Text(
+                json!({"op":7,"d":{"requestType":"GetInputVolume","requestId":get["d"]["requestId"],
+                    "requestStatus":{"result":true,"code":100},"responseData":{"inputVolumeMul":0.25,"inputVolumeDb":-12.0}}})
+                .to_string(),
+            ))
+            .unwrap();
+            // SetInputVolume: one step of +0.1 makes level 0.6, amplitude 0.36.
+            let set: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(set["d"]["requestType"], "SetInputVolume");
+            let mul = set["d"]["requestData"]["inputVolumeMul"].as_f64().unwrap();
+            assert!((mul - 0.36).abs() < 0.001, "{mul}");
+            ws.send(Message::Text(
+                json!({"op":7,"d":{"requestType":"SetInputVolume","requestId":set["d"]["requestId"],
+                    "requestStatus":{"result":true,"code":100}}})
+                .to_string(),
+            ))
+            .unwrap();
+        });
+        let s = ObsSettings { host: "127.0.0.1".into(), port, password: String::new() };
+        let mut obs = Obs::connect(&s).unwrap();
+        volume_step(&mut obs, "Mic/Aux", 0.1).unwrap();
+        server.join().unwrap();
+    }
+
     #[test]
     fn talks_to_a_mock_server() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

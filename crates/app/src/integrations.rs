@@ -22,6 +22,12 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "obs.mute", label: "OBS: mute / unmute an input", short: "Mute input", hint: "Input name, for example Mic/Aux" },
     Kind { id: "obs.replay", label: "OBS: save replay buffer", short: "Replay", hint: "" },
     Kind { id: "obs.vcam", label: "OBS: start / stop virtual camera", short: "Camera", hint: "" },
+    Kind { id: "screen.back", label: "Screen: back", short: "Back", hint: "" },
+    Kind { id: "screen.forward", label: "Screen: select / forward", short: "Select", hint: "" },
+    Kind { id: "screen.page.next", label: "Screen: next page", short: "Next page", hint: "" },
+    Kind { id: "screen.page.prev", label: "Screen: previous page", short: "Prev page", hint: "" },
+    Kind { id: "screen.option.next", label: "Screen: next option", short: "Next option", hint: "" },
+    Kind { id: "screen.option.prev", label: "Screen: previous option", short: "Prev option", hint: "" },
     Kind { id: "discord.mute", label: "Discord: mute / unmute", short: "Mic", hint: "" },
     Kind { id: "discord.deafen", label: "Discord: deafen / undeafen", short: "Deafen", hint: "" },
 ];
@@ -41,6 +47,38 @@ pub const SLIDER_KINDS: &[SliderKind] = &[
     SliderKind { id: "discord.output", label: "Discord: speaker volume", hint: "" },
     SliderKind { id: "discord.input", label: "Discord: microphone volume", hint: "" },
 ];
+
+/// What an encoder turn can control. Volumes change relative to where they are; the screen kinds drive the
+/// interactive screen of a deck (Media Display) the same way the keys can.
+pub const ENCODER_KINDS: &[SliderKind] = &[
+    SliderKind { id: "", label: "Not mapped", hint: "" },
+    SliderKind { id: "volume.master", label: "System volume", hint: "" },
+    SliderKind { id: "obs.input", label: "OBS: input volume", hint: "Input name, for example Mic/Aux" },
+    SliderKind { id: "discord.output", label: "Discord: speaker volume", hint: "" },
+    SliderKind { id: "discord.input", label: "Discord: microphone volume", hint: "" },
+    SliderKind { id: "screen.page", label: "Screen: choose page", hint: "" },
+    SliderKind { id: "screen.option", label: "Screen: choose option", hint: "" },
+];
+
+pub fn encoder_index(id: &str) -> usize {
+    ENCODER_KINDS.iter().position(|k| k.id == id).unwrap_or(0)
+}
+
+/// Text under an encoder in the window: what turning it does.
+pub fn encoder_summary(kind: &str, arg: &str, step: u8) -> String {
+    let label = ENCODER_KINDS.iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not mapped");
+    let volume = matches!(kind, "volume.master" | "obs.input" | "discord.output" | "discord.input");
+    let mut s = if arg.trim().is_empty() { label.to_string() } else { format!("{label} ({})", arg.trim()) };
+    if volume {
+        s.push_str(&format!(", {step}% a click"));
+    }
+    s
+}
+
+/// True for a volume the encoder nudges (as opposed to a screen it navigates).
+pub fn is_volume_kind(kind: &str) -> bool {
+    matches!(kind, "volume.master" | "obs.input" | "discord.output" | "discord.input")
+}
 
 pub fn slider_index(id: &str) -> usize {
     SLIDER_KINDS.iter().position(|k| k.id == id).unwrap_or(0)
@@ -85,6 +123,8 @@ pub enum Job {
     TestObs,
     DiscordConfigure(discord::Settings),
     ObsVolume { input: String, mul: f32 },
+    ObsVolumeStep { input: String, delta: f32 },
+    DiscordVolumeStep { output: bool, delta: f32 },
     DiscordVolume { output: bool, level: f32 },
 }
 
@@ -132,6 +172,18 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                 }
                 Job::DiscordConfigure(s) => drop(discord_tx.send(discord::Job::Configure(s))),
                 Job::DiscordVolume { output, level } => drop(discord_tx.send(discord::Job::Volume { output, level })),
+                Job::DiscordVolumeStep { output, delta } => drop(discord_tx.send(discord::Job::VolumeStep { output, delta })),
+                Job::ObsVolumeStep { input, delta } => {
+                    let result = with_obs(&mut client, &settings, |o| obs::volume_step(o, &input, delta));
+                    if let Err(e) = result {
+                        client = None;
+                        if last_volume_error.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
+                            last_volume_error = Some(std::time::Instant::now());
+                            notify(Report::Obs(false, e.clone()));
+                            notify(Report::Failed(e));
+                        }
+                    }
+                }
                 Job::ObsVolume { input, mul } => {
                     // Reconnects once like any OBS action; a failure is reported at most every few seconds.
                     let result = with_obs(&mut client, &settings, |o| obs::set_volume(o, &input, mul));

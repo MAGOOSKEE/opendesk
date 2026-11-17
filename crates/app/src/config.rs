@@ -20,6 +20,20 @@ pub struct PcAction {
     pub arg: String,
 }
 
+/// What turning an encoder does, and how much one click moves a volume (percent of the full range).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncoderMap {
+    pub kind: String,
+    pub arg: String,
+    pub step: u8,
+}
+
+impl Default for EncoderMap {
+    fn default() -> Self {
+        EncoderMap { kind: String::new(), arg: String::new(), step: 2 }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ObsSettings {
     pub host: String,
@@ -48,6 +62,8 @@ pub struct Config {
     pub icons: HashMap<(String, usize), IconSpec>,
     /// What each slider controls: (device id, slider index) to a kind and argument.
     pub sliders: HashMap<(String, usize), PcAction>,
+    /// What turning each encoder does: (device id, encoder index) to a mapping.
+    pub encoders: HashMap<(String, usize), EncoderMap>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -83,6 +99,19 @@ impl Config {
             self.labels.remove(&k);
         } else {
             self.labels.insert(k, text.to_string());
+        }
+    }
+
+    pub fn encoder(&self, dev: &str, index: usize) -> EncoderMap {
+        self.encoders.get(&(dev.to_string(), index)).cloned().unwrap_or_default()
+    }
+
+    pub fn set_encoder(&mut self, dev: &str, index: usize, m: EncoderMap) {
+        let k = (dev.to_string(), index);
+        if m.kind.is_empty() {
+            self.encoders.remove(&k);
+        } else {
+            self.encoders.insert(k, m);
         }
     }
 
@@ -135,6 +164,14 @@ impl Config {
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match (f.first().copied(), f.len()) {
+                (Some("encoder"), 6) => {
+                    if let Ok(i) = f[2].parse() {
+                        c.encoders.insert(
+                            (f[1].to_string(), i),
+                            EncoderMap { kind: f[3].to_string(), arg: f[4].to_string(), step: f[5].parse::<u32>().unwrap_or(2).clamp(1, 25) as u8 },
+                        );
+                    }
+                }
                 (Some("slider"), 5) => {
                     if let Ok(i) = f[2].parse() {
                         c.sliders.insert((f[1].to_string(), i), PcAction { kind: f[3].to_string(), arg: f[4].to_string() });
@@ -246,6 +283,11 @@ impl Config {
                 i.size
             ));
         }
+        let mut encoders: Vec<_> = self.encoders.iter().collect();
+        encoders.sort_by(|a, b| a.0.cmp(b.0));
+        for ((dev, i), m) in encoders {
+            out.push_str(&format!("encoder\t{}\t{i}\t{}\t{}\t{}\n", clean(dev), clean(&m.kind), clean(&m.arg), m.step));
+        }
         let mut sliders: Vec<_> = self.sliders.iter().collect();
         sliders.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, i), a) in sliders {
@@ -319,6 +361,25 @@ mod tests {
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden);
+    }
+
+    #[test]
+    fn encoders_round_trip() {
+        let mut c = Config::default();
+        c.set_encoder("D", 0, EncoderMap { kind: "obs.input".into(), arg: "Mic/Aux".into(), step: 5 });
+        c.set_encoder("D", 1, EncoderMap { kind: "screen.page".into(), arg: String::new(), step: 2 });
+        let d = Config::parse(&c.serialize());
+        assert_eq!(d.encoder("D", 0), c.encoder("D", 0));
+        assert_eq!(d.encoder("D", 1).kind, "screen.page");
+        assert_eq!(d.encoder("D", 2), EncoderMap::default());
+        assert_eq!(d.encoder("D", 2).step, 2);
+        let mut e = d.clone();
+        e.set_encoder("D", 0, EncoderMap::default());
+        assert_eq!(e.encoder("D", 0).kind, "");
+        // A silly step in a hand edited file is kept in range.
+        let f = Config::parse("encoder\tD\t0\tvolume.master\t\t900\nencoder\tD\t1\tvolume.master\t\t0\n");
+        assert_eq!(f.encoder("D", 0).step, 25);
+        assert_eq!(f.encoder("D", 1).step, 1);
     }
 
     #[test]

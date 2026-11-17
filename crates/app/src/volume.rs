@@ -1,8 +1,32 @@
-//! System output volume (the default speakers), driven by a slider.
+//! System output volume (the default speakers), driven by a slider or an encoder.
 //!
-//! A worker thread applies the latest requested level, so a fast slider never queues up work.
+//! A worker thread applies requests, merging whatever queued up while it was busy, so a fast slider or a
+//! spinning encoder never builds a backlog.
 
 use std::sync::mpsc::{self, Sender};
+
+/// What to do to the volume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cmd {
+    /// Go to this level (0.0 to 1.0).
+    Set(f32),
+    /// Change by this much (a fraction of the full range, positive or negative).
+    Step(f32),
+}
+
+/// Merges queued commands, in order, into one equivalent command. The newest `Set` wins; steps add up.
+pub fn coalesce(cmds: &[Cmd]) -> Option<Cmd> {
+    let mut cur: Option<Cmd> = None;
+    for c in cmds {
+        cur = Some(match (cur, *c) {
+            (None, c) => c,
+            (Some(Cmd::Set(l)), Cmd::Step(d)) => Cmd::Set((l + d).clamp(0.0, 1.0)),
+            (Some(Cmd::Step(a)), Cmd::Step(d)) => Cmd::Step(a + d),
+            (_, Cmd::Set(l)) => Cmd::Set(l),
+        });
+    }
+    cur
+}
 
 /// 0.0 to 1.0 to a whole percent.
 #[allow(dead_code)] // used on other platforms and in tests
@@ -21,23 +45,46 @@ pub fn linux_commands(level: f32) -> Vec<(&'static str, Vec<String>)> {
     ]
 }
 
+/// The same for a relative change.
+#[allow(dead_code)] // used on other platforms and in tests
+pub fn linux_step_commands(delta: f32) -> Vec<(&'static str, Vec<String>)> {
+    let p = percent(delta.abs()).max(1);
+    let sign = if delta >= 0.0 { '+' } else { '-' };
+    vec![
+        ("wpctl", vec!["set-volume".into(), "@DEFAULT_AUDIO_SINK@".into(), format!("{p}%{sign}")]),
+        ("pactl", vec!["set-sink-volume".into(), "@DEFAULT_SINK@".into(), format!("{sign}{p}%")]),
+        ("amixer", vec!["-q".into(), "set".into(), "Master".into(), format!("{p}%{sign}")]),
+    ]
+}
+
 /// The AppleScript line that sets the output volume on macOS.
 #[allow(dead_code)] // used on other platforms and in tests
 pub fn mac_script(level: f32) -> String {
     format!("set volume output volume {}", percent(level))
 }
 
-/// Starts the worker. Send levels from 0.0 to 1.0.
-pub fn spawn() -> Sender<f32> {
-    let (tx, rx) = mpsc::channel::<f32>();
+/// The AppleScript line that changes the output volume by a step.
+#[allow(dead_code)] // used on other platforms and in tests
+pub fn mac_step_script(delta: f32) -> String {
+    let p = percent(delta.abs()).max(1) as i32 * if delta >= 0.0 { 1 } else { -1 };
+    format!("set volume output volume ((output volume of (get volume settings)) + ({p}))")
+}
+
+/// Starts the worker.
+pub fn spawn() -> Sender<Cmd> {
+    let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::spawn(move || {
         let mut out = Output::new();
-        while let Ok(mut level) = rx.recv() {
-            // Only the newest request matters.
-            while let Ok(newer) = rx.try_recv() {
-                level = newer;
+        while let Ok(first) = rx.recv() {
+            let mut queued = vec![first];
+            while let Ok(more) = rx.try_recv() {
+                queued.push(more);
             }
-            out.set(level);
+            match coalesce(&queued) {
+                Some(Cmd::Set(l)) => out.set(l),
+                Some(Cmd::Step(d)) => out.step(d),
+                None => {}
+            }
         }
     });
     tx
@@ -80,6 +127,21 @@ impl Output {
             self.vol = None;
         }
     }
+
+    fn step(&mut self, delta: f32) {
+        for attempt in 0..2 {
+            if self.vol.is_none() || attempt == 1 {
+                self.vol = Output::acquire();
+            }
+            let Some(v) = &self.vol else { return };
+            if let Ok(now) = unsafe { v.GetMasterVolumeLevelScalar() } {
+                if unsafe { v.SetMasterVolumeLevelScalar((now + delta).clamp(0.0, 1.0), std::ptr::null()) }.is_ok() {
+                    return;
+                }
+            }
+            self.vol = None;
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -94,11 +156,15 @@ impl Output {
     fn set(&mut self, level: f32) {
         let _ = std::process::Command::new("osascript").arg("-e").arg(mac_script(level)).status();
     }
+
+    fn step(&mut self, delta: f32) {
+        let _ = std::process::Command::new("osascript").arg("-e").arg(mac_step_script(delta)).status();
+    }
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 struct Output {
-    /// Index into `linux_commands` of the first one that worked.
+    /// Index into the command lists of the first one that worked.
     working: Option<usize>,
 }
 
@@ -108,8 +174,7 @@ impl Output {
         Output { working: None }
     }
 
-    fn set(&mut self, level: f32) {
-        let cmds = linux_commands(level);
+    fn run(&mut self, cmds: Vec<(&'static str, Vec<String>)>) {
         let order: Vec<usize> = match self.working {
             Some(i) => vec![i],
             None => (0..cmds.len()).collect(),
@@ -122,6 +187,14 @@ impl Output {
             }
         }
         self.working = None;
+    }
+
+    fn set(&mut self, level: f32) {
+        self.run(linux_commands(level));
+    }
+
+    fn step(&mut self, delta: f32) {
+        self.run(linux_step_commands(delta));
     }
 }
 
@@ -142,6 +215,7 @@ mod tests {
         let before = unsafe { vol.GetMasterVolumeLevelScalar() }.expect("read volume");
         let mut out = Output::new();
         out.set(before);
+        out.step(0.0);
         let after = unsafe { vol.GetMasterVolumeLevelScalar() }.expect("read volume again");
         println!("volume before {before:.3}, after {after:.3}");
         assert!((before - after).abs() < 0.011, "{before} vs {after}");
@@ -164,5 +238,33 @@ mod tests {
         assert_eq!(c[0].1, vec!["set-volume", "@DEFAULT_AUDIO_SINK@", "0.35"]);
         assert_eq!(c[1].1[2], "35%");
         assert_eq!(c[2].1, vec!["-q", "set", "Master", "35%"]);
+    }
+
+    #[test]
+    fn relative_commands_for_every_platform() {
+        let up = linux_step_commands(0.05);
+        assert_eq!(up[0].1, vec!["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]);
+        assert_eq!(up[1].1[2], "+5%");
+        assert_eq!(up[2].1[3], "5%+");
+        let down = linux_step_commands(-0.02);
+        assert_eq!(down[0].1[2], "2%-");
+        assert_eq!(down[1].1[2], "-2%");
+        assert_eq!(mac_step_script(0.05), "set volume output volume ((output volume of (get volume settings)) + (5))");
+        assert_eq!(mac_step_script(-0.1), "set volume output volume ((output volume of (get volume settings)) + (-10))");
+        // A step smaller than one percent still moves.
+        assert_eq!(linux_step_commands(0.001)[1].1[2], "+1%");
+    }
+
+    #[test]
+    fn queued_commands_are_merged_in_order() {
+        use Cmd::*;
+        assert_eq!(coalesce(&[]), None);
+        assert_eq!(coalesce(&[Set(0.2), Set(0.7)]), Some(Set(0.7)));
+        assert_eq!(coalesce(&[Step(0.02), Step(0.02), Step(-0.01)]), Some(Step(0.03)));
+        // A step after a set that has not been applied yet is applied to that level.
+        assert_eq!(coalesce(&[Set(0.5), Step(0.1)]), Some(Set(0.6)));
+        assert_eq!(coalesce(&[Set(0.95), Step(0.1)]), Some(Set(1.0)));
+        // A set after steps replaces them.
+        assert_eq!(coalesce(&[Step(0.3), Set(0.1)]), Some(Set(0.1)));
     }
 }

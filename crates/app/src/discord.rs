@@ -23,12 +23,15 @@ pub struct Settings {
 }
 
 /// What the window shows and what the keys reflect.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub connected: bool,
     pub mute: bool,
     pub deaf: bool,
     pub status: String,
+    /// Speaker and microphone volume in percent, as Discord reports them.
+    pub output_volume: f32,
+    pub input_volume: f32,
 }
 
 pub enum Job {
@@ -38,6 +41,8 @@ pub enum Job {
     ToggleDeafen,
     /// Speaker (`output`) or microphone volume, 0.0 to 1.0 of the normal level.
     Volume { output: bool, level: f32 },
+    /// Change the speaker or microphone volume by a step (a fraction of the range), from where it is now.
+    VolumeStep { output: bool, delta: f32 },
 }
 
 pub enum Event {
@@ -371,6 +376,17 @@ fn apply_voice(ctx: &mut Ctx, v: &Value) {
     if let Some(d) = v["deaf"].as_bool() {
         ctx.state.deaf = d;
     }
+    if let Some(x) = v["output"]["volume"].as_f64() {
+        ctx.state.output_volume = x as f32;
+    }
+    if let Some(x) = v["input"]["volume"].as_f64() {
+        ctx.state.input_volume = x as f32;
+    }
+}
+
+/// The volume (0.0 to 1.0 of the normal level) after a step from `current` percent.
+pub fn stepped_level(current_percent: f32, delta: f32) -> f32 {
+    (current_percent / 100.0 + delta).clamp(0.0, 1.0)
 }
 
 fn session(ctx: &mut Ctx, jobs: &Receiver<Job>, notify: &dyn Fn(Event)) -> End {
@@ -432,6 +448,24 @@ fn session(ctx: &mut Ctx, jobs: &Receiver<Job>, notify: &dyn Fn(Event)) -> End {
                 let args = if output { json!({"output": {"volume": v}}) } else { json!({"input": {"volume": v}}) };
                 if let Err(e) = conn.request("SET_VOICE_SETTINGS", args, Duration::from_secs(5)) {
                     notify(Event::Failed(format!("Discord: {e}")));
+                }
+                continue;
+            }
+            Ok(Job::VolumeStep { output, delta }) => {
+                let cur = if output { ctx.state.output_volume } else { ctx.state.input_volume };
+                let v = (stepped_level(cur, delta) * 100.0).round();
+                let args = if output { json!({"output": {"volume": v}}) } else { json!({"input": {"volume": v}}) };
+                match conn.request("SET_VOICE_SETTINGS", args, Duration::from_secs(5)) {
+                    Ok(reply) => {
+                        apply_voice(ctx, &reply);
+                        // Some Discord versions answer without the new volume: keep our own count right.
+                        if output {
+                            ctx.state.output_volume = v;
+                        } else {
+                            ctx.state.input_volume = v;
+                        }
+                    }
+                    Err(e) => notify(Event::Failed(format!("Discord: {e}"))),
                 }
                 continue;
             }
@@ -498,7 +532,7 @@ fn run(mut ctx: Ctx, jobs: Receiver<Job>, notify: impl Fn(Event)) {
                     break;
                 }
                 // A slider dragged while Discord is closed is not worth a message every tenth of a second.
-                Some(Job::Volume { .. }) => {}
+                Some(Job::Volume { .. }) | Some(Job::VolumeStep { .. }) => {}
                 Some(_) => notify(Event::Failed("Discord is not connected.".into())),
                 None => break,
             }
@@ -622,6 +656,27 @@ mod tests {
         let r = c.handshake("111111111111111111");
         println!("handshake reply after {:?}: {r:?}", t.elapsed());
         assert!(r.is_err(), "a bogus client id should not be accepted");
+    }
+
+    #[test]
+    fn volume_steps_start_from_what_discord_reports() {
+        let mut ctx = Ctx {
+            settings: Settings::default(),
+            authorize: false,
+            token_path: None,
+            connect: Box::new(|| Err(io::Error::new(io::ErrorKind::NotFound, "x"))),
+            exchange: Box::new(|_, _, _| Err("no".into())),
+            state: State::default(),
+        };
+        apply_voice(&mut ctx, &json!({"mute": false, "deaf": false, "output": {"volume": 80.0}, "input": {"volume": 55.0}}));
+        assert_eq!((ctx.state.output_volume, ctx.state.input_volume), (80.0, 55.0));
+        // A reply without volumes leaves them alone.
+        apply_voice(&mut ctx, &json!({"mute": true}));
+        assert_eq!(ctx.state.output_volume, 80.0);
+        assert!(ctx.state.mute);
+        assert!((stepped_level(80.0, 0.05) - 0.85).abs() < 1e-6);
+        assert_eq!(stepped_level(98.0, 0.05), 1.0);
+        assert_eq!(stepped_level(2.0, -0.05), 0.0);
     }
 
     #[test]

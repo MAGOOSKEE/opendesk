@@ -228,6 +228,12 @@ pub fn default_for(action: &Action, pc: &PcAction, discord: &discord::State) -> 
             "obs.mute" => i("mic_off"),
             "obs.replay" => i("save"),
             "obs.vcam" => i("videocam"),
+            "screen.back" => i("arrow_back"),
+            "screen.forward" => i("check"),
+            "screen.page.next" => i("arrow_forward"),
+            "screen.page.prev" => i("arrow_back"),
+            "screen.option.next" => i("arrow_downward"),
+            "screen.option.prev" => i("arrow_upward"),
             "discord.mute" if discord.connected && discord.mute => Some(IconSpec::new("mic_off", "FF5A52")),
             "discord.mute" => i("mic"),
             "discord.deafen" if discord.connected && discord.deaf => Some(IconSpec::new("headset_off", "FF5A52")),
@@ -264,7 +270,7 @@ mod tests {
             Action::Page(opendesk_device::PAGE_PREV),
             Action::Page(opendesk_device::PAGE_GOTO),
         ];
-        let d = discord::State { connected: true, mute: true, deaf: true, status: String::new() };
+        let d = discord::State { connected: true, mute: true, deaf: true, status: String::new(), ..Default::default() };
         for a in &actions {
             let s = default_for(a, &PcAction::default(), &d).unwrap();
             assert!(svg(&s.name).is_some(), "{}", s.name);
@@ -273,7 +279,10 @@ mod tests {
             let s = default_for(&Action::Media(c), &PcAction::default(), &d).unwrap();
             assert!(svg(&s.name).is_some(), "{}", s.name);
         }
-        for k in ["launch", "obs.scene", "obs.record", "obs.stream", "obs.mute", "obs.replay", "obs.vcam", "discord.mute", "discord.deafen"] {
+        for k in [
+            "launch", "obs.scene", "obs.record", "obs.stream", "obs.mute", "obs.replay", "obs.vcam", "discord.mute", "discord.deafen",
+            "screen.back", "screen.forward", "screen.page.next", "screen.page.prev", "screen.option.next", "screen.option.prev",
+        ] {
             for st in [&d, &discord::State::default()] {
                 let s = default_for(&Action::App, &PcAction { kind: k.into(), arg: String::new() }, st).unwrap();
                 assert!(svg(&s.name).is_some(), "{k}: {}", s.name);

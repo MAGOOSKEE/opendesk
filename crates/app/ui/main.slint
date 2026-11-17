@@ -70,6 +70,13 @@ export struct ProblemInfo {
     error: bool,
 }
 
+export struct EncoderInfo {
+    name: string,
+    // What turning it does, for example "System volume, 2% a click"
+    mapping: string,
+    selected: bool,
+}
+
 export struct SliderInfo {
     name: string,
     value: float,
@@ -225,6 +232,22 @@ export global Backend {
     callback icon-clear();
     callback icon-fg(int);
     callback icon-bg(int);
+    // Encoder mapping
+    in property <[EncoderInfo]> encoder-rows;
+    in property <int> selected-encoder: -1;
+    in property <[string]> enc-kinds;
+    in-out property <int> ed-enc-kind;
+    in-out property <string> ed-enc-arg;
+    in-out property <int> ed-enc-step: 2;
+    in property <string> enc-hint;
+    in property <string> enc-note;
+    in property <bool> enc-volume;
+    in property <bool> enc-dirty;
+    in property <string> enc-message;
+    callback select-encoder(int);
+    callback encoder-changed();
+    callback encoder-save();
+
     // Slider mapping
     in property <int> selected-slider: -1;
     in property <[string]> sl-kinds;
@@ -689,7 +712,7 @@ export component MainWindow inherits Window {
                 width: 5 * 100px + 4 * 10px + 16px;
                 height: parent.height - 70px;
                 content-width: 5 * 100px + 4 * 10px;
-                content-height: gy + grid-h + ey + enc-rows * (tile + 10px) + sy + slider-h + 50px;
+                content-height: gy + grid-h + ey + enc-rows * (tile + 10px) + emy + emr + sy + slider-h + 50px;
 
                 property <length> tile: min(100px, (5 * 100px + 4 * 10px - (max(Backend.cols, 1) - 1) * 10px) / max(Backend.cols, 1));
                 property <length> tabs-h: (Backend.devices.length > 1 ? 44px : 0px) + (Backend.multi-page ? 44px : 0px);
@@ -697,6 +720,8 @@ export component MainWindow inherits Window {
                 property <length> grid-h: Backend.rows * (tile + 10px);
                 property <int> enc-rows: Backend.extras.length > 0 ? Math.ceil(Backend.extras.length / 3) : 0;
                 property <length> ey: Backend.extras.length > 0 ? 14px : 0px;
+                property <length> emr: Backend.encoder-rows.length * 36px;
+                property <length> emy: Backend.encoder-rows.length > 0 ? 14px : 0px;
                 property <length> slider-h: Backend.sliders.length * 36px;
                 property <length> sy: Backend.sliders.length > 0 ? 14px : 0px;
 
@@ -747,10 +772,35 @@ export component MainWindow inherits Window {
                     clicked => { Backend.select(k.input); }
                 }
 
+                // Encoder mapping: one row per encoder; click to say what turning it does
+                for er[i] in Backend.encoder-rows: Rectangle {
+                    x: 0px;
+                    y: gy + grid-h + ey + enc-rows * (tile + 10px) + emy + i * 36px;
+                    width: 5 * 100px + 4 * 10px;
+                    height: 30px;
+                    border-radius: Theme.r-md;
+                    background: er.selected ? Theme.field-hi : (earea.has-hover ? Theme.field : transparent);
+                    border-width: er.selected ? 1px : 0px;
+                    border-color: Theme.accent;
+                    earea := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { Backend.select-encoder(i); }
+                    }
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        text: er.name + "  -  " + er.mapping;
+                        color: er.selected ? Theme.text : Theme.dim;
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+
                 // Sliders (their value is shown live; mapping them to volume comes next)
                 for sl[i] in Backend.sliders: Rectangle {
                     x: 0px;
-                    y: gy + grid-h + ey + enc-rows * (tile + 10px) + sy + i * 36px;
+                    y: gy + grid-h + ey + enc-rows * (tile + 10px) + emy + emr + sy + i * 36px;
                     width: 5 * 100px + 4 * 10px;
                     height: 30px;
                     border-radius: Theme.r-md;
@@ -794,8 +844,8 @@ export component MainWindow inherits Window {
                 width: parent.width - self.x;
                 height: parent.height - 70px;
 
-                if Backend.selected < 0 && Backend.selected-slider < 0: Text {
-                    text: "Select a key or a slider to edit it";
+                if Backend.selected < 0 && Backend.selected-slider < 0 && Backend.selected-encoder < 0: Text {
+                    text: "Select a key, an encoder or a slider to edit it";
                     color: Theme.dim;
                     font-size: 14px;
                     horizontal-alignment: center;
@@ -1018,6 +1068,66 @@ export component MainWindow inherits Window {
                         font-size: 12px;
                         wrap: word-wrap;
                     }
+                    }
+                }
+
+                if Backend.selected-encoder >= 0: VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    padding: 20px;
+                    spacing: 10px;
+                    alignment: start;
+                    Text {
+                        text: "Encoder " + (Backend.selected-encoder + 1);
+                        color: Theme.text;
+                        font-size: 18px;
+                        font-weight: 700;
+                    }
+                    Caption { text: "TURNING IT"; }
+                    ComboBox {
+                        model: Backend.enc-kinds;
+                        current-index <=> Backend.ed-enc-kind;
+                        selected(s) => { Backend.encoder-changed(); }
+                    }
+                    if Backend.enc-hint != "": LineEdit {
+                        text <=> Backend.ed-enc-arg;
+                        placeholder-text: Backend.enc-hint;
+                        edited(t) => { Backend.encoder-changed(); }
+                    }
+                    if Backend.enc-volume: VerticalLayout {
+                        spacing: 6px;
+                        Caption { text: "ONE CLICK MOVES THE VOLUME BY"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Chip { text: "1%"; active: Backend.ed-enc-step == 1; clicked => { Backend.ed-enc-step = 1; Backend.encoder-changed(); } }
+                            Chip { text: "2%"; active: Backend.ed-enc-step == 2; clicked => { Backend.ed-enc-step = 2; Backend.encoder-changed(); } }
+                            Chip { text: "5%"; active: Backend.ed-enc-step == 5; clicked => { Backend.ed-enc-step = 5; Backend.encoder-changed(); } }
+                            Chip { text: "10%"; active: Backend.ed-enc-step == 10; clicked => { Backend.ed-enc-step = 10; Backend.encoder-changed(); } }
+                        }
+                    }
+                    Text {
+                        text: Backend.enc-note;
+                        color: Theme.dim;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        padding-top: 6px;
+                        Chip {
+                            text: "Save";
+                            active: Backend.enc-dirty;
+                            enabled: Backend.enc-dirty;
+                            clicked => { Backend.encoder-save(); }
+                        }
+                    }
+                    Text {
+                        text: Backend.enc-message;
+                        color: Theme.dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
                     }
                 }
 

@@ -144,8 +144,11 @@ struct State {
     /// Slider selected for editing, and its latest unsent value (sent at most ten times a second).
     picker_tab: usize,
     sel_slider: Option<usize>,
+    sel_encoder: Option<usize>,
+    /// Detents turned on mapped volume encoders since the last send (sent at most ten times a second).
+    enc_pending: HashMap<(String, usize), i32>,
     slider_pending: HashMap<(String, usize), u16>,
-    volume: Sender<f32>,
+    volume: Sender<volume::Cmd>,
 }
 
 /// A device made in the app. It may or may not have been written to a board.
@@ -534,6 +537,19 @@ impl App {
 
         b.set_selected(st.sel.map_or(-1, |i| i as i32));
         b.set_selected_name(st.sel.map(|i| dev.input_name(i)).unwrap_or_default().into());
+        b.set_selected_slider(st.sel_slider.map_or(-1, |i| i as i32));
+        b.set_selected_encoder(st.sel_encoder.map_or(-1, |i| i as i32));
+        let enc_rows: Vec<EncoderInfo> = (0..dev.desc.encoders.len())
+            .map(|e| {
+                let m = st.cfg.encoder(&dev.id, e);
+                EncoderInfo {
+                    name: format!("Encoder {}", e + 1).into(),
+                    mapping: integrations::encoder_summary(&m.kind, &m.arg, m.step).into(),
+                    selected: st.sel_encoder == Some(e),
+                }
+            })
+            .collect();
+        b.set_encoder_rows(ModelRc::from(Rc::new(VecModel::from(enc_rows))));
         drop(st);
         drop(ui);
         self.refresh_sliders();
@@ -683,9 +699,177 @@ impl App {
             let mut st = self.st.borrow_mut();
             st.sel = Some(input as usize);
             st.sel_slider = None;
+            st.sel_encoder = None;
         }
         self.load_editor();
         self.refresh_ui();
+    }
+
+    // ---- encoders ----
+
+    fn select_encoder(&self, i: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let n = st.dev().map_or(0, |d| d.desc.encoders.len());
+            if i < 0 || i as usize >= n {
+                return;
+            }
+            st.sel_encoder = Some(i as usize);
+            st.sel = None;
+            st.sel_slider = None;
+        }
+        self.load_encoder_editor();
+        self.refresh_ui();
+    }
+
+    fn enc_details(kind: &str) -> (String, String, bool) {
+        let hint = integrations::ENCODER_KINDS.iter().find(|k| k.id == kind).map_or("", |k| k.hint).to_string();
+        let note = match kind {
+            "screen.page" => "Turning chooses the page on the deck's screen (a Media Display). If this deck has no screen, the first deck that has one is used.",
+            "screen.option" => "Turning chooses an option on the current page of the screen. Use a key or the encoder's button with \"Screen: select / forward\" to run it.",
+            "" => "While an encoder is not mapped here, its clockwise and counter-clockwise slots (select the E L and E R tiles) act as before.",
+            _ => "The encoder's own clockwise and counter-clockwise slots still run too: leave them unassigned to avoid doing both.",
+        }
+        .to_string();
+        (hint, note, integrations::is_volume_kind(kind))
+    }
+
+    fn load_encoder_editor(&self) {
+        let st = self.st.borrow();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let (Some(d), Some(i)) = (st.dev(), st.sel_encoder) else {
+            b.set_selected_encoder(-1);
+            return;
+        };
+        let m = st.cfg.encoder(&d.id, i);
+        let (hint, note, vol) = App::enc_details(&m.kind);
+        b.set_selected_encoder(i as i32);
+        b.set_ed_enc_kind(integrations::encoder_index(&m.kind) as i32);
+        b.set_ed_enc_arg(m.arg.as_str().into());
+        b.set_ed_enc_step(m.step as i32);
+        b.set_enc_hint(hint.into());
+        b.set_enc_note(note.into());
+        b.set_enc_volume(vol);
+        b.set_enc_dirty(false);
+        b.set_enc_message(SharedString::new());
+    }
+
+    fn encoder_changed(&self) {
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let kind = integrations::ENCODER_KINDS.get(b.get_ed_enc_kind().max(0) as usize).map_or("", |k| k.id);
+        let (hint, note, vol) = App::enc_details(kind);
+        b.set_enc_hint(hint.into());
+        b.set_enc_note(note.into());
+        b.set_enc_volume(vol);
+        b.set_enc_dirty(true);
+        b.set_enc_message(SharedString::new());
+    }
+
+    fn encoder_save(&self) {
+        let (kind, arg, step) = {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            let k = integrations::ENCODER_KINDS.get(b.get_ed_enc_kind().max(0) as usize);
+            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_enc_arg().to_string(), b.get_ed_enc_step().clamp(1, 25) as u8)
+        };
+        let needs_arg = integrations::ENCODER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
+        if needs_arg && arg.trim().is_empty() {
+            self.ui().global::<Backend>().set_enc_message("This needs a name. Fill in the box above.".into());
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            let (Some(id), Some(i)) = (st.dev().map(|d| d.id.clone()), st.sel_encoder) else { return };
+            st.cfg.set_encoder(&id, i, config::EncoderMap { kind, arg, step });
+            st.cfg.save();
+        }
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        b.set_enc_dirty(false);
+        b.set_enc_message("Saved.".into());
+        drop(ui);
+        self.refresh_ui();
+    }
+
+    /// A turn on an encoder that has a mapping. Returns false when it has none (the slots act as usual).
+    fn encoder_turn(&self, dev_id: &str, e: usize, clicks: i32) -> bool {
+        let map = self.st.borrow().cfg.encoder(dev_id, e);
+        if map.kind.is_empty() {
+            return false;
+        }
+        if display::encoder_screen_cmd(&map.kind, clicks).is_some() {
+            // Screens move one step per click, immediately: it has to feel like a menu.
+            for _ in 0..clicks.unsigned_abs().min(6) {
+                if let Some(cmd) = display::encoder_screen_cmd(&map.kind, clicks) {
+                    self.screen_apply(dev_id, cmd);
+                }
+            }
+        } else if integrations::is_volume_kind(&map.kind) {
+            *self.st.borrow_mut().enc_pending.entry((dev_id.to_string(), e)).or_insert(0) += clicks;
+        }
+        true
+    }
+
+    /// Sends the clicks turned on volume encoders since the last call. Called ten times a second.
+    fn flush_encoders(&self) {
+        let (pending, volume_tx): (Vec<((String, usize), i32)>, Sender<volume::Cmd>) = {
+            let mut st = self.st.borrow_mut();
+            if st.enc_pending.is_empty() {
+                return;
+            }
+            (st.enc_pending.drain().collect(), st.volume.clone())
+        };
+        for ((dev, e), clicks) in pending {
+            let m = self.st.borrow().cfg.encoder(&dev, e);
+            let delta = clicks as f32 * m.step as f32 / 100.0;
+            if delta == 0.0 {
+                continue;
+            }
+            match m.kind.as_str() {
+                "volume.master" => drop(volume_tx.send(volume::Cmd::Step(delta))),
+                "obs.input" if !m.arg.trim().is_empty() => {
+                    let _ = self.jobs.send(Job::ObsVolumeStep { input: m.arg.trim().to_string(), delta });
+                }
+                "discord.output" => drop(self.jobs.send(Job::DiscordVolumeStep { output: true, delta })),
+                "discord.input" => drop(self.jobs.send(Job::DiscordVolumeStep { output: false, delta })),
+                _ => {}
+            }
+        }
+    }
+
+    // ---- screens ----
+
+    /// The deck whose screen a command moves: this deck if it has an interactive screen, else the first that does.
+    fn screen_target(&self, dev_id: &str) -> Option<String> {
+        let st = self.st.borrow();
+        if st.devs.iter().any(|d| d.id == dev_id && d.is_display()) {
+            return Some(dev_id.to_string());
+        }
+        st.devs.iter().find(|d| d.is_display()).map(|d| d.id.clone())
+    }
+
+    /// Moves around on a screen (page, option, back, forward) and runs what "forward" selects.
+    fn screen_apply(&self, from_dev: &str, cmd: display::ScreenCmd) {
+        let Some(target) = self.screen_target(from_dev) else {
+            return self.toast("No deck with an interactive screen is connected.");
+        };
+        let mut activate = None;
+        {
+            let mut st = self.st.borrow_mut();
+            if let Some(d) = st.devs.iter_mut().find(|d| d.id == target) {
+                let (act, page_changed) = d.nav.apply(cmd);
+                activate = act;
+                if page_changed {
+                    d.redraw = true;
+                }
+            }
+        }
+        if let Some(a) = activate {
+            let _ = self.jobs.send(Job::Run { kind: a.kind().to_string(), arg: String::new() });
+        }
+        self.tick_displays();
     }
 
     // ---- sliders ----
@@ -699,6 +883,7 @@ impl App {
             }
             st.sel_slider = Some(i as usize);
             st.sel = None;
+            st.sel_encoder = None;
         }
         self.load_slider_editor();
         self.refresh_ui();
@@ -760,7 +945,7 @@ impl App {
 
     /// Sends the latest slider positions to what they control. Called ten times a second.
     fn flush_sliders(&self) {
-        let (pending, st_volume, mappings): (Vec<((String, usize), u16)>, Sender<f32>, Vec<PcAction>) = {
+        let (pending, st_volume, mappings): (Vec<((String, usize), u16)>, Sender<volume::Cmd>, Vec<PcAction>) = {
             let mut st = self.st.borrow_mut();
             if st.slider_pending.is_empty() {
                 return;
@@ -772,7 +957,7 @@ impl App {
         for (((_, _), v), m) in pending.into_iter().zip(mappings) {
             let level = (v as f32 / 1023.0).clamp(0.0, 1.0);
             match m.kind.as_str() {
-                "volume.master" => drop(st_volume.send(level)),
+                "volume.master" => drop(st_volume.send(volume::Cmd::Set(level))),
                 "obs.input" if !m.arg.trim().is_empty() => {
                     let _ = self.jobs.send(Job::ObsVolume { input: m.arg.trim().to_string(), mul: integrations::obs_mul(level) });
                 }
@@ -1094,6 +1279,9 @@ impl App {
             }
             for ((id, slot), a) in &b.cfg.pc {
                 st.cfg.pc.insert((retarget(id), *slot), a.clone());
+            }
+            for ((id, idx), m) in &b.cfg.encoders {
+                st.cfg.encoders.insert((retarget(id), *idx), m.clone());
             }
             for ((id, idx), a) in &b.cfg.sliders {
                 st.cfg.sliders.insert((retarget(id), *idx), a.clone());
@@ -1697,6 +1885,14 @@ impl App {
                 (pc.kind, pc.arg)
             })
         };
+        if let Some((kind, _)) = &job {
+            if let Some(cmd) = display::screen_cmd_for_kind(kind) {
+                for _ in 0..times.clamp(1, 10) {
+                    self.screen_apply(dev_id, cmd);
+                }
+                return;
+            }
+        }
         if let Some((kind, arg)) = job {
             for _ in 0..times.clamp(1, 10) {
                 let _ = self.jobs.send(Job::Run { kind: kind.clone(), arg: arg.clone() });
@@ -1735,6 +1931,7 @@ impl App {
                 self.refresh_ui();
                 self.load_editor();
                 self.load_slider_editor();
+                self.load_encoder_editor();
                 self.wiz_show();
             }
             DevMsg::Disconnected(id) => {
@@ -1784,6 +1981,10 @@ impl App {
                     let st = self.st.borrow();
                     st.devs.iter().find(|d| d.id == id).map(|d| d.caps.keys + 2 * e + usize::from(n < 0))
                 };
+                // An encoder with a mapping (volume or screen) handles its own turns.
+                if self.encoder_turn(&id, e, n) {
+                    return;
+                }
                 // On a Media Display, an unassigned encoder 0 chooses the page and encoder 1 the option.
                 if let Some(inp) = input {
                     if self.display_input(&id, inp, if n < 0 { -1 } else { 1 } * (e as i32 + 1)) {
@@ -1921,6 +2122,7 @@ fn demo_deck(cfg: &mut Config) -> Found {
     let mut desc = Desc::factory_promicro();
     desc.name = "Demo deck".into();
     desc.pages = 2;
+    desc.encoders = vec![opendesk_device::descriptor::Encoder { a: 11, b: 12, button: NONE, reverse: false, half_steps: false }];
     let caps = Caps {
         protocol: 2,
         id: "DEMO".into(),
@@ -1929,6 +2131,7 @@ fn demo_deck(cfg: &mut Config) -> Found {
         chip: "rp2040".into(),
         keys: 15,
         pages: 2,
+        encoders: 1,
         sliders: 2,
         slot_size: 32,
         slots: 256,
@@ -1961,6 +2164,8 @@ fn demo_deck(cfg: &mut Config) -> Found {
     }
     // Mapped to OBS, which is not connected in a demo: moving it changes nothing real.
     cfg.set_slider("DEMO", 0, PcAction { kind: "obs.input".into(), arg: "Mic/Aux".into() });
+    // Mapped to Discord's speakers, which is not connected in a demo: turning it changes nothing real.
+    cfg.set_encoder("DEMO", 0, config::EncoderMap { kind: "discord.output".into(), arg: String::new(), step: 5 });
     cfg.set_label("DEMO", 13, "Copy");
     cfg.set_icon("DEMO", 13, Some(icons::IconSpec { bg: "3B8CFF".into(), bg2: "A56BFF".into(), border: "FFFFFF".into(), size: 2, ..icons::IconSpec::new("content_copy", "FFFFFF") }));
     cfg.set_icon("DEMO", 12, Some(icons::IconSpec::new("celebration", "F5A524")));
@@ -2003,6 +2208,9 @@ fn main() {
         let pc: Vec<SharedString> = integrations::KINDS.iter().map(|k| k.label.into()).collect();
         b.set_pc_kinds(ModelRc::from(Rc::new(VecModel::from(pc))));
         b.set_palette(ModelRc::from(Rc::new(VecModel::from(icons::PALETTE.iter().map(|h| icons::color(h)).collect::<Vec<_>>()))));
+        b.set_enc_kinds(ModelRc::from(Rc::new(VecModel::from(
+            integrations::ENCODER_KINDS.iter().map(|k| SharedString::from(k.label)).collect::<Vec<_>>(),
+        ))));
         b.set_sl_kinds(ModelRc::from(Rc::new(VecModel::from(
             integrations::SLIDER_KINDS.iter().map(|k| SharedString::from(k.label)).collect::<Vec<_>>(),
         ))));
@@ -2059,6 +2267,8 @@ fn main() {
             ed_icon: None,
             picker_tab: 0,
             sel_slider: None,
+            sel_encoder: None,
+            enc_pending: HashMap::new(),
             slider_pending: HashMap::new(),
             volume: volume::spawn(),
         }),
@@ -2091,6 +2301,12 @@ fn main() {
         b.on_select_device(move |i| a.select_device(i));
         let a = app.clone();
         b.on_select_slider(move |i| a.select_slider(i));
+        let a = app.clone();
+        b.on_select_encoder(move |i| a.select_encoder(i));
+        let a = app.clone();
+        b.on_encoder_changed(move || a.encoder_changed());
+        let a = app.clone();
+        b.on_encoder_save(move || a.encoder_save());
         let a = app.clone();
         b.on_slider_changed(move || a.slider_changed());
         let a = app.clone();
@@ -2185,6 +2401,7 @@ fn main() {
             ticks += 1;
             if ticks % 4 == 0 {
                 a.flush_sliders();
+                a.flush_encoders();
             }
             while let Ok(m) = msg_rx.try_recv() {
                 a.handle(m);
@@ -2224,6 +2441,9 @@ fn main() {
         let _ = demo_tx.send(Msg::Device(DevMsg::Slider("DEMO".into(), 1, 300)));
         if let Some(k) = args.iter().position(|a| a == "--demo-key").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()) {
             app.st.borrow_mut().sel = Some(k);
+        }
+        if args.iter().any(|a| a == "--demo-encoder") {
+            app.st.borrow_mut().sel_encoder = Some(0);
         }
         if args.iter().any(|a| a == "--demo-slider") {
             app.st.borrow_mut().sel_slider = Some(0);

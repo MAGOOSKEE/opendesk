@@ -1,0 +1,619 @@
+//! The device descriptor: pins, layout, encoders, sliders, page indicators, screen and buzzer.
+//! Stored on the board and edited from the app's setup wizard (see docs/PROTOCOL-v2.md).
+
+pub const MAX_LEN: usize = 192;
+pub const NONE: u8 = 0xFF;
+
+pub const ROLE_DECK: u8 = 1;
+pub const ROLE_DISPLAY: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Keys {
+    /// One pin per key, key to GND, internal pull up. Order is the key index.
+    Direct(Vec<u8>),
+    /// Rows driven, columns read. `diode`: 0 none, 1 column anode, 2 row anode.
+    Matrix { diode: u8, rows: Vec<u8>, cols: Vec<u8> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Encoder {
+    pub a: u8,
+    pub b: u8,
+    pub button: u8,
+    pub reverse: bool,
+    pub half_steps: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slider {
+    pub pin: u8,
+    pub invert: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Indicator {
+    None,
+    /// One LED per page.
+    Leds { pins: Vec<u8>, active_low: bool },
+    /// WS2812 strip; pixel `n` lights for page `n`.
+    Strip { pin: u8, count: u8 },
+    /// The screen shows the page.
+    Screen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// Kinds 1 (SSD1306 128x64), 2 (SSD1306 128x32), 3 (SH1106 128x64), all I2C.
+    Oled { kind: u8, addr: u8, sda: u8, scl: u8 },
+    /// Kind 4: HD44780 with a PCF8574 backpack.
+    CharI2c { addr: u8, cols: u8, rows: u8, sda: u8, scl: u8 },
+    /// Kind 5: HD44780 4 bit parallel.
+    CharParallel { cols: u8, rows: u8, rs: u8, en: u8, data: [u8; 4] },
+    /// Kinds 6 (ST7789), 7 (ILI9341), 8 (ST7735): SPI TFT.
+    Tft { kind: u8, width: u16, height: u16, cs: u8, dc: u8, rst: u8, backlight: u8, rotation: u8 },
+    /// A kind this version does not know. Kept so a round trip loses nothing.
+    Other { kind: u8, data: Vec<u8> },
+}
+
+impl Screen {
+    pub fn kind(&self) -> u8 {
+        match self {
+            Screen::Oled { kind, .. } | Screen::Tft { kind, .. } | Screen::Other { kind, .. } => *kind,
+            Screen::CharI2c { .. } => 4,
+            Screen::CharParallel { .. } => 5,
+        }
+    }
+
+    /// Text cells (columns, rows) this screen offers to the host.
+    pub fn cells(&self) -> (u8, u8) {
+        match self {
+            Screen::Oled { kind: 2, .. } => (16, 4),
+            Screen::Oled { .. } => (16, 8),
+            Screen::CharI2c { cols, rows, .. } | Screen::CharParallel { cols, rows, .. } => (*cols, *rows),
+            Screen::Tft { width, height, .. } => ((*width / 8).min(255) as u8, (*height / 8).min(255) as u8),
+            Screen::Other { .. } => (0, 0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Buzzer {
+    pub pin: u8,
+    pub beep_on_page: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    pub name: String,
+    pub role: u8,
+    /// Rows and columns of the key grid, for drawing and for matrix scanning.
+    pub grid: (u8, u8),
+    pub keys: Keys,
+    pub encoders: Vec<Encoder>,
+    pub sliders: Vec<Slider>,
+    pub pages: u8,
+    pub indicator: Indicator,
+    pub screen: Option<Screen>,
+    pub buzzer: Option<Buzzer>,
+}
+
+impl Descriptor {
+    /// The built in factory configuration: the 15 key direct wired Pro Micro deck.
+    pub fn factory_promicro() -> Descriptor {
+        Descriptor {
+            name: "OpenDesk".into(),
+            role: ROLE_DECK,
+            grid: (3, 5),
+            keys: Keys::Direct(vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 14, 18, 19, 20]),
+            encoders: vec![],
+            sliders: vec![],
+            pages: 1,
+            indicator: Indicator::None,
+            screen: None,
+            buzzer: None,
+        }
+    }
+
+    /// Keys in the grid.
+    pub fn grid_keys(&self) -> usize {
+        match &self.keys {
+            Keys::Direct(p) => p.len(),
+            Keys::Matrix { rows, cols, .. } => rows.len() * cols.len(),
+        }
+    }
+
+    /// Keys as the device counts them: grid keys plus encoder push buttons.
+    pub fn key_count(&self) -> usize {
+        self.grid_keys() + self.encoders.iter().filter(|e| e.button != NONE).count()
+    }
+
+    /// Inputs per page: keys plus two slots (clockwise, counter clockwise) per encoder.
+    pub fn inputs_per_page(&self) -> usize {
+        self.key_count() + 2 * self.encoders.len()
+    }
+
+    pub fn slots_needed(&self) -> usize {
+        self.pages as usize * self.inputs_per_page()
+    }
+
+    // ---- wire format ----
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        let mut tlv = |tag: u8, v: &[u8]| {
+            body.push(tag);
+            body.push(v.len() as u8);
+            body.extend_from_slice(v);
+        };
+        if self.name.is_empty() || self.name.len() > 20 || !self.name.bytes().all(|c| (0x20..0x7F).contains(&c)) {
+            return Err("The name must be 1 to 20 plain characters.".into());
+        }
+        tlv(1, self.name.as_bytes());
+        tlv(2, &[self.role]);
+        tlv(3, &[self.grid.0, self.grid.1]);
+        match &self.keys {
+            Keys::Direct(p) => tlv(4, p),
+            Keys::Matrix { diode, rows, cols } => {
+                let mut v = vec![*diode, rows.len() as u8, cols.len() as u8];
+                v.extend_from_slice(rows);
+                v.extend_from_slice(cols);
+                tlv(5, &v);
+            }
+        }
+        for e in &self.encoders {
+            tlv(6, &[e.a, e.b, e.button, (e.reverse as u8) | ((e.half_steps as u8) << 1)]);
+        }
+        for s in &self.sliders {
+            tlv(7, &[s.pin, s.invert as u8]);
+        }
+        let mut pages = vec![self.pages];
+        match &self.indicator {
+            Indicator::None => pages.push(0),
+            Indicator::Leds { pins, active_low } => {
+                pages.push(1);
+                pages.extend_from_slice(pins);
+                pages.push(*active_low as u8);
+            }
+            Indicator::Strip { pin, count } => pages.extend_from_slice(&[2, *pin, *count]),
+            Indicator::Screen => pages.push(3),
+        }
+        tlv(8, &pages);
+        if let Some(s) = &self.screen {
+            let mut v = vec![s.kind()];
+            match s {
+                Screen::Oled { addr, sda, scl, .. } => v.extend_from_slice(&[*addr, *sda, *scl]),
+                Screen::CharI2c { addr, cols, rows, sda, scl } => v.extend_from_slice(&[*addr, *cols, *rows, *sda, *scl]),
+                Screen::CharParallel { cols, rows, rs, en, data } => {
+                    v.extend_from_slice(&[*cols, *rows, *rs, *en]);
+                    v.extend_from_slice(data);
+                }
+                Screen::Tft { width, height, cs, dc, rst, backlight, rotation, .. } => {
+                    v.extend_from_slice(&width.to_le_bytes());
+                    v.extend_from_slice(&height.to_le_bytes());
+                    v.extend_from_slice(&[*cs, *dc, *rst, *backlight, *rotation]);
+                }
+                Screen::Other { data, .. } => v.extend_from_slice(data),
+            }
+            tlv(9, &v);
+        }
+        if let Some(b) = &self.buzzer {
+            tlv(10, &[b.pin, b.beep_on_page as u8]);
+        }
+        if body.len() + 4 > MAX_LEN {
+            return Err(format!("The configuration is too large ({} of {MAX_LEN} bytes).", body.len() + 4));
+        }
+        let mut out = vec![b'O', b'D', 1, body.len() as u8];
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Descriptor, String> {
+        if b.len() < 4 || &b[0..2] != b"OD" {
+            return Err("Not an OpenDesk descriptor.".into());
+        }
+        if b[2] != 1 {
+            return Err(format!("Unknown descriptor version {}.", b[2]));
+        }
+        let len = b[3] as usize;
+        let body = b.get(4..4 + len).ok_or("The descriptor is cut short.")?;
+
+        let mut d = Descriptor {
+            name: String::new(),
+            role: ROLE_DECK,
+            grid: (0, 0),
+            keys: Keys::Direct(vec![]),
+            encoders: vec![],
+            sliders: vec![],
+            pages: 1,
+            indicator: Indicator::None,
+            screen: None,
+            buzzer: None,
+        };
+        let mut i = 0;
+        while i + 2 <= body.len() {
+            let (tag, n) = (body[i], body[i + 1] as usize);
+            let v = body.get(i + 2..i + 2 + n).ok_or("A descriptor entry is cut short.")?;
+            i += 2 + n;
+            match tag {
+                1 => d.name = String::from_utf8_lossy(v).into_owned(),
+                2 if !v.is_empty() => d.role = v[0],
+                3 if v.len() >= 2 => d.grid = (v[0], v[1]),
+                4 => d.keys = Keys::Direct(v.to_vec()),
+                5 if v.len() >= 3 => {
+                    let (nr, nc) = (v[1] as usize, v[2] as usize);
+                    let pins = v.get(3..3 + nr + nc).ok_or("The matrix pin list is cut short.")?;
+                    d.keys = Keys::Matrix { diode: v[0], rows: pins[..nr].to_vec(), cols: pins[nr..].to_vec() };
+                }
+                6 if v.len() >= 4 => d.encoders.push(Encoder { a: v[0], b: v[1], button: v[2], reverse: v[3] & 1 != 0, half_steps: v[3] & 2 != 0 }),
+                7 if v.len() >= 2 => d.sliders.push(Slider { pin: v[0], invert: v[1] & 1 != 0 }),
+                8 if v.len() >= 2 => {
+                    d.pages = v[0];
+                    d.indicator = match v[1] {
+                        1 if v.len() >= 3 => Indicator::Leds { pins: v[2..v.len() - 1].to_vec(), active_low: v[v.len() - 1] & 1 != 0 },
+                        2 if v.len() >= 4 => Indicator::Strip { pin: v[2], count: v[3] },
+                        3 => Indicator::Screen,
+                        _ => Indicator::None,
+                    };
+                }
+                9 if !v.is_empty() => d.screen = Some(parse_screen(v)),
+                10 if v.len() >= 2 => d.buzzer = Some(Buzzer { pin: v[0], beep_on_page: v[1] & 1 != 0 }),
+                _ => {} // unknown tag: skip, never fail
+            }
+        }
+        Ok(d)
+    }
+
+    /// Everything wrong or doubtful about this configuration for a chip, errors first.
+    pub fn check(&self, chip: Chip, slots_available: Option<usize>) -> Vec<Problem> {
+        let mut out = Vec::new();
+        let mut err = |m: String| out.push(Problem { error: true, text: m });
+        let mut used: Vec<(u8, &'static str)> = Vec::new();
+        let mut claim = |pin: u8, what: &'static str, err: &mut dyn FnMut(String)| {
+            if pin == NONE {
+                return;
+            }
+            if !chip.pins().contains(&pin) {
+                err(format!("Pin {} ({what}) does not exist on a {}.", chip.pin_name(pin), chip.name()));
+            } else if let Some((_, other)) = used.iter().find(|(p, _)| *p == pin) {
+                err(format!("Pin {} is used twice: {other} and {what}.", chip.pin_name(pin)));
+            } else {
+                used.push((pin, what));
+            }
+        };
+
+        match &self.keys {
+            Keys::Direct(p) => {
+                p.iter().for_each(|&x| claim(x, "a key", &mut err));
+                if p.is_empty() {
+                    err("Add at least one key.".into());
+                }
+                if self.grid.0 as usize * self.grid.1 as usize != p.len() {
+                    err(format!("The grid {}x{} does not match {} keys.", self.grid.0, self.grid.1, p.len()));
+                }
+            }
+            Keys::Matrix { rows, cols, .. } => {
+                rows.iter().for_each(|&x| claim(x, "a matrix row", &mut err));
+                cols.iter().for_each(|&x| claim(x, "a matrix column", &mut err));
+                if rows.is_empty() || cols.is_empty() {
+                    err("A matrix needs at least one row and one column.".into());
+                }
+                if self.grid != (rows.len() as u8, cols.len() as u8) {
+                    err("The grid size must equal the matrix size.".into());
+                }
+            }
+        }
+        for e in &self.encoders {
+            claim(e.a, "an encoder", &mut err);
+            claim(e.b, "an encoder", &mut err);
+            claim(e.button, "an encoder button", &mut err);
+            if e.a == NONE || e.b == NONE {
+                err("An encoder needs both pins A and B.".into());
+            }
+        }
+        for s in &self.sliders {
+            claim(s.pin, "a slider", &mut err);
+            if s.pin != NONE && !chip.analog_pins().contains(&s.pin) {
+                err(format!("Pin {} cannot read a slider; use one of {}.", chip.pin_name(s.pin), chip.analog_names()));
+            }
+        }
+        if !(1..=8).contains(&self.pages) {
+            err("Pages must be between 1 and 8.".into());
+        }
+        match &self.indicator {
+            Indicator::Leds { pins, .. } => {
+                pins.iter().for_each(|&x| claim(x, "a page LED", &mut err));
+                if pins.len() != self.pages as usize {
+                    err(format!("Page LEDs need one pin per page ({} pages, {} pins).", self.pages, pins.len()));
+                }
+            }
+            Indicator::Strip { pin, count } => {
+                claim(*pin, "the LED strip", &mut err);
+                if (*count as usize) < self.pages as usize {
+                    err("The LED strip needs at least one pixel per page.".into());
+                }
+            }
+            Indicator::Screen if self.screen.is_none() => err("Page indicator is the screen, but no screen is configured.".into()),
+            _ => {}
+        }
+        match &self.screen {
+            Some(Screen::Oled { sda, scl, .. }) | Some(Screen::CharI2c { sda, scl, .. }) => {
+                if let Some((fsda, fscl)) = chip.fixed_i2c() {
+                    claim(fsda, "the screen's SDA", &mut err);
+                    claim(fscl, "the screen's SCL", &mut err);
+                } else {
+                    claim(*sda, "the screen's SDA", &mut err);
+                    claim(*scl, "the screen's SCL", &mut err);
+                }
+            }
+            Some(Screen::CharParallel { rs, en, data, .. }) => {
+                claim(*rs, "the LCD RS", &mut err);
+                claim(*en, "the LCD EN", &mut err);
+                data.iter().for_each(|&x| claim(x, "an LCD data line", &mut err));
+            }
+            Some(Screen::Tft { cs, dc, rst, backlight, .. }) => {
+                claim(*cs, "the TFT CS", &mut err);
+                claim(*dc, "the TFT DC", &mut err);
+                claim(*rst, "the TFT reset", &mut err);
+                claim(*backlight, "the TFT backlight", &mut err);
+            }
+            _ => {}
+        }
+        if let Some(b) = &self.buzzer {
+            claim(b.pin, "the buzzer", &mut err);
+        }
+        if let Some(avail) = slots_available {
+            if self.slots_needed() > avail {
+                err(format!(
+                    "{} pages of {} inputs need {} stored actions but this board holds {}. Use fewer pages.",
+                    self.pages,
+                    self.inputs_per_page(),
+                    self.slots_needed(),
+                    avail
+                ));
+            }
+        }
+        match self.to_bytes() {
+            Ok(_) => {}
+            Err(e) => out.push(Problem { error: true, text: e }),
+        }
+
+        // Warnings come after the errors.
+        if let Keys::Matrix { diode: 0, .. } = self.keys {
+            out.push(Problem { error: false, text: "A matrix without diodes ghosts when several keys are held.".into() });
+        }
+        if self.pages > 1 && matches!(self.indicator, Indicator::None) {
+            out.push(Problem { error: false, text: "With several pages and no indicator you cannot see which page is active.".into() });
+        }
+        out.sort_by_key(|p| !p.error);
+        out
+    }
+}
+
+fn parse_screen(v: &[u8]) -> Screen {
+    let kind = v[0];
+    let p = &v[1..];
+    let get = |i: usize| p.get(i).copied().unwrap_or(NONE);
+    match kind {
+        1..=3 if p.len() >= 3 => Screen::Oled { kind, addr: p[0], sda: p[1], scl: p[2] },
+        4 if p.len() >= 5 => Screen::CharI2c { addr: p[0], cols: p[1], rows: p[2], sda: p[3], scl: p[4] },
+        5 if p.len() >= 8 => Screen::CharParallel { cols: p[0], rows: p[1], rs: p[2], en: p[3], data: [p[4], p[5], p[6], p[7]] },
+        6..=8 if p.len() >= 9 => Screen::Tft {
+            kind,
+            width: u16::from_le_bytes([p[0], p[1]]),
+            height: u16::from_le_bytes([p[2], p[3]]),
+            cs: get(4),
+            dc: get(5),
+            rst: get(6),
+            backlight: get(7),
+            rotation: get(8),
+        },
+        _ => Screen::Other { kind, data: p.to_vec() },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub error: bool,
+    pub text: String,
+}
+
+/// CRC-8 (polynomial 0x07, initial 0) over the whole blob, as `CC` expects.
+pub fn crc8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &b in data {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chip {
+    ProMicro,
+    Pico,
+}
+
+impl Chip {
+    /// From the hello `chip=` token.
+    pub fn from_name(s: &str) -> Option<Chip> {
+        match s {
+            "atmega32u4" => Some(Chip::ProMicro),
+            "rp2040" | "rp2350" => Some(Chip::Pico),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Chip::ProMicro => "Pro Micro",
+            Chip::Pico => "Pico",
+        }
+    }
+
+    /// Pin numbers a descriptor may use on this board.
+    pub fn pins(&self) -> Vec<u8> {
+        match self {
+            Chip::ProMicro => vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 18, 19, 20, 21],
+            Chip::Pico => (0..=22).chain(26..=28).collect(),
+        }
+    }
+
+    pub fn analog_pins(&self) -> Vec<u8> {
+        match self {
+            Chip::ProMicro => vec![18, 19, 20, 21],
+            Chip::Pico => vec![26, 27, 28],
+        }
+    }
+
+    /// The I2C pins when they are fixed in hardware.
+    pub fn fixed_i2c(&self) -> Option<(u8, u8)> {
+        match self {
+            Chip::ProMicro => Some((2, 3)),
+            Chip::Pico => None,
+        }
+    }
+
+    /// The label printed on the board.
+    pub fn pin_name(&self, pin: u8) -> String {
+        match (self, pin) {
+            (_, NONE) => "none".into(),
+            (Chip::ProMicro, 18..=21) => format!("A{}", pin - 18),
+            (Chip::ProMicro, _) => pin.to_string(),
+            (Chip::Pico, _) => format!("GP{pin}"),
+        }
+    }
+
+    fn analog_names(&self) -> String {
+        self.analog_pins().iter().map(|&p| self.pin_name(p)).collect::<Vec<_>>().join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rich() -> Descriptor {
+        Descriptor {
+            name: "Desk".into(),
+            role: ROLE_DECK | ROLE_DISPLAY,
+            grid: (2, 3),
+            keys: Keys::Matrix { diode: 1, rows: vec![4, 5], cols: vec![6, 7, 8] },
+            encoders: vec![
+                Encoder { a: 9, b: 10, button: 14, reverse: false, half_steps: false },
+                Encoder { a: 15, b: 16, button: NONE, reverse: true, half_steps: true },
+            ],
+            sliders: vec![Slider { pin: 18, invert: true }],
+            pages: 3,
+            indicator: Indicator::Leds { pins: vec![19, 20, 21], active_low: true },
+            screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 }),
+            buzzer: Some(Buzzer { pin: 0, beep_on_page: true }),
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let d = rich();
+        let bytes = d.to_bytes().unwrap();
+        assert_eq!(Descriptor::from_bytes(&bytes).unwrap(), d);
+        let f = Descriptor::factory_promicro();
+        assert_eq!(Descriptor::from_bytes(&f.to_bytes().unwrap()).unwrap(), f);
+    }
+
+    #[test]
+    fn every_screen_kind_round_trips() {
+        let screens = [
+            Screen::Oled { kind: 2, addr: 0x3D, sda: 4, scl: 5 },
+            Screen::Oled { kind: 3, addr: 0x3C, sda: 4, scl: 5 },
+            Screen::CharI2c { addr: 0x27, cols: 20, rows: 4, sda: 4, scl: 5 },
+            Screen::CharParallel { cols: 16, rows: 2, rs: 6, en: 7, data: [8, 9, 10, 11] },
+            Screen::Tft { kind: 6, width: 240, height: 320, cs: 17, dc: 16, rst: 20, backlight: 21, rotation: 1 },
+            Screen::Other { kind: 99, data: vec![1, 2, 3] },
+        ];
+        for s in screens {
+            let mut d = Descriptor::factory_promicro();
+            d.screen = Some(s.clone());
+            assert_eq!(Descriptor::from_bytes(&d.to_bytes().unwrap()).unwrap().screen, Some(s));
+        }
+    }
+
+    #[test]
+    fn unknown_tags_are_skipped() {
+        let mut b = Descriptor::factory_promicro().to_bytes().unwrap();
+        b.extend_from_slice(&[200, 3, 1, 2, 3]);
+        b[3] += 5;
+        assert_eq!(Descriptor::from_bytes(&b).unwrap(), Descriptor::factory_promicro());
+    }
+
+    #[test]
+    fn counts() {
+        let d = rich();
+        assert_eq!(d.grid_keys(), 6);
+        assert_eq!(d.key_count(), 7); // one encoder has a button
+        assert_eq!(d.inputs_per_page(), 11);
+        assert_eq!(d.slots_needed(), 33);
+    }
+
+    #[test]
+    fn crc_matches_the_standard_check_value() {
+        assert_eq!(crc8(b"123456789"), 0xF4);
+    }
+
+    #[test]
+    fn factory_is_valid_on_the_pro_micro() {
+        assert!(Descriptor::factory_promicro().check(Chip::ProMicro, Some(34)).is_empty());
+    }
+
+    #[test]
+    fn finds_duplicate_and_illegal_pins() {
+        let mut d = Descriptor::factory_promicro();
+        d.keys = Keys::Direct(vec![2, 2, 99]);
+        d.grid = (1, 3);
+        let p = d.check(Chip::ProMicro, None);
+        assert!(p.iter().any(|x| x.error && x.text.contains("used twice")));
+        assert!(p.iter().any(|x| x.error && x.text.contains("does not exist")));
+    }
+
+    #[test]
+    fn capacity_is_checked() {
+        let mut d = Descriptor::factory_promicro();
+        d.pages = 3;
+        d.indicator = Indicator::Leds { pins: vec![21], active_low: false };
+        let p = d.check(Chip::ProMicro, Some(34));
+        assert!(p.iter().any(|x| x.error && x.text.contains("stored actions")));
+        assert!(p.iter().any(|x| x.error && x.text.contains("one pin per page")));
+    }
+
+    #[test]
+    fn sliders_need_analog_pins_and_i2c_pins_are_reserved() {
+        let mut d = Descriptor::factory_promicro();
+        d.sliders = vec![Slider { pin: 9, invert: false }];
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 });
+        let p = d.check(Chip::ProMicro, None);
+        assert!(p.iter().any(|x| x.text.contains("cannot read a slider")));
+        // The factory deck uses pins 2 and 3 for keys, so the fixed I2C pins collide.
+        assert!(p.iter().any(|x| x.text.contains("used twice")));
+    }
+
+    #[test]
+    fn warnings_follow_errors() {
+        let mut d = Descriptor::factory_promicro();
+        d.keys = Keys::Matrix { diode: 0, rows: vec![4, 5], cols: vec![6, 7, 8] };
+        d.grid = (2, 3);
+        d.pages = 2;
+        let p = d.check(Chip::ProMicro, None);
+        assert_eq!(p.len(), 2);
+        assert!(p.iter().all(|x| !x.error));
+    }
+
+    #[test]
+    fn pico_pins() {
+        let mut d = Descriptor::factory_promicro();
+        d.keys = Keys::Direct(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert!(d.check(Chip::Pico, None).is_empty());
+        d.keys = Keys::Direct(vec![23]);
+        d.grid = (1, 1);
+        assert!(d.check(Chip::Pico, None).iter().any(|x| x.error));
+    }
+}

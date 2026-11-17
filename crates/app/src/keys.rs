@@ -138,6 +138,14 @@ pub fn summary(table: &[(String, u8)], a: &Action, pc: &PcAction) -> (String, &'
             let title = if pc.kind.is_empty() { "Not set".to_string() } else { integrations::describe(&pc.kind, &pc.arg) };
             (title, "PC ACTION", 4)
         }
+        Action::Page(c) => {
+            let t = match *c {
+                opendesk_device::PAGE_NEXT => "Next page".to_string(),
+                opendesk_device::PAGE_PREV => "Previous page".to_string(),
+                n => format!("Go to page {}", n.saturating_sub(opendesk_device::PAGE_GOTO) + 1),
+            };
+            (t, "PAGE", 5)
+        }
     }
 }
 

@@ -68,10 +68,13 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>) {
         };
         let result = result.and_then(|_| d.poll()).map(|events| {
             for e in events {
-                let _ = tx.send(match e {
+                let msg = match e {
                     Event::Down(i) => Msg::Down(i),
                     Event::Up(i) => Msg::Up(i),
-                });
+                    // Encoders, sliders and pages arrive with the multi page update.
+                    Event::Rotate(..) | Event::Slider(..) | Event::Page(_) => continue,
+                };
+                let _ = tx.send(msg);
             }
         });
         if result.is_err() {
@@ -179,6 +182,7 @@ impl App {
                 b.set_ed_text(t.as_str().into());
             }
             Action::App => b.set_ed_type(4),
+            Action::Page(_) => b.set_ed_type(0),
         }
         b.set_ed_label(st.cfg.labels[i].as_str().into());
         b.set_dirty(false);

@@ -264,6 +264,9 @@ export global Backend {
     in-out property <int> ed-enc-kind;
     in-out property <string> ed-enc-arg;
     in-out property <int> ed-enc-step: 2;
+    in-out property <float> ed-enc-low: 0;
+    in-out property <float> ed-enc-high: 100;
+    in-out property <bool> ed-enc-log;
     in property <string> enc-hint;
     in property <string> enc-note;
     in property <bool> enc-volume;
@@ -278,6 +281,9 @@ export global Backend {
     in property <[string]> sl-kinds;
     in-out property <int> ed-sl-kind;
     in-out property <string> ed-sl-arg;
+    in-out property <float> ed-sl-low: 0;
+    in-out property <float> ed-sl-high: 100;
+    in-out property <bool> ed-sl-log;
     in property <string> sl-hint;
     in property <bool> sl-dirty;
     in property <string> sl-message;
@@ -648,6 +654,53 @@ component Page inherits Rectangle {
         wrap: word-wrap;
     }
     @children
+}
+
+// Range and feel of a slider or an encoder that sets a level.
+component CalibEditor inherits VerticalLayout {
+    in-out property <float> low: 0;
+    in-out property <float> high: 100;
+    in-out property <bool> log;
+    callback edited();
+    spacing: 6px;
+    Caption { text: "RANGE IT COVERS"; }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: "Lowest"; color: Theme.dim; font-size: 12px; width: 52px; vertical-alignment: center; }
+        Slider {
+            minimum: 0;
+            maximum: 100;
+            value <=> root.low;
+            changed(v) => { root.edited(); }
+        }
+        Text { text: Math.round(root.low) + "%"; color: Theme.text; font-size: 12px; width: 36px; horizontal-alignment: right; vertical-alignment: center; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: "Highest"; color: Theme.dim; font-size: 12px; width: 52px; vertical-alignment: center; }
+        Slider {
+            minimum: 0;
+            maximum: 100;
+            value <=> root.high;
+            changed(v) => { root.edited(); }
+        }
+        Text { text: Math.round(root.high) + "%"; color: Theme.text; font-size: 12px; width: 36px; horizontal-alignment: right; vertical-alignment: center; }
+    }
+    Caption { text: "FEEL"; }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Chip { text: "Linear"; active: !root.log; clicked => { root.log = false; root.edited(); } }
+        Chip { text: "Logarithmic"; active: root.log; clicked => { root.log = true; root.edited(); } }
+    }
+    Text {
+        text: root.log
+            ? "Like a volume knob: fine control at the quiet end, bigger jumps near the top."
+            : "Even steps all the way along.";
+        color: Theme.dim;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
 }
 
 export component MainWindow inherits Window {
@@ -1160,6 +1213,12 @@ export component MainWindow inherits Window {
                             Chip { text: "10%"; active: Backend.ed-enc-step == 10; clicked => { Backend.ed-enc-step = 10; Backend.encoder-changed(); } }
                         }
                     }
+                    if Backend.enc-volume: CalibEditor {
+                        low <=> Backend.ed-enc-low;
+                        high <=> Backend.ed-enc-high;
+                        log <=> Backend.ed-enc-log;
+                        edited => { Backend.encoder-changed(); }
+                    }
                     Text {
                         text: Backend.enc-note;
                         color: Theme.dim;
@@ -1220,6 +1279,12 @@ export component MainWindow inherits Window {
                         text <=> Backend.ed-sl-arg;
                         placeholder-text: Backend.sl-hint;
                         edited(t) => { Backend.slider-changed(); }
+                    }
+                    if Backend.ed-sl-kind > 0: CalibEditor {
+                        low <=> Backend.ed-sl-low;
+                        high <=> Backend.ed-sl-high;
+                        log <=> Backend.ed-sl-log;
+                        edited => { Backend.slider-changed(); }
                     }
                     HorizontalLayout {
                         alignment: start;

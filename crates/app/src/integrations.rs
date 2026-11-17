@@ -188,8 +188,8 @@ pub enum Job {
     TestObs,
     DiscordConfigure(discord::Settings),
     ObsVolume { input: String, mul: f32 },
-    ObsVolumeStep { input: String, delta: f32 },
-    DiscordVolumeStep { output: bool, delta: f32 },
+    ObsVolumeStep { input: String, delta: f32, calib: crate::calib::Calib },
+    DiscordVolumeStep { output: bool, delta: f32, calib: crate::calib::Calib },
     DiscordVolume { output: bool, level: f32 },
     /// New addresses and tokens for the lights and the home.
     Smart(SmartSettings),
@@ -278,9 +278,9 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                 }
                 Job::DiscordConfigure(s) => drop(discord_tx.send(discord::Job::Configure(s))),
                 Job::DiscordVolume { output, level } => drop(discord_tx.send(discord::Job::Volume { output, level })),
-                Job::DiscordVolumeStep { output, delta } => drop(discord_tx.send(discord::Job::VolumeStep { output, delta })),
-                Job::ObsVolumeStep { input, delta } => {
-                    let result = with_obs(&mut client, &settings, |o| obs::volume_step(o, &input, delta));
+                Job::DiscordVolumeStep { output, delta, calib } => drop(discord_tx.send(discord::Job::VolumeStep { output, delta, calib })),
+                Job::ObsVolumeStep { input, delta, calib } => {
+                    let result = with_obs(&mut client, &settings, |o| obs::volume_step(o, &input, delta, calib));
                     if let Err(e) = result {
                         client = None;
                         if last_volume_error.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {

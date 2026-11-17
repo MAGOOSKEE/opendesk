@@ -3,6 +3,7 @@
 //! A worker thread applies requests, merging whatever queued up while it was busy, so a fast slider or a
 //! spinning encoder never builds a backlog.
 
+use crate::calib::Calib;
 use std::sync::mpsc::{self, Sender};
 
 /// What to do to the volume.
@@ -12,6 +13,9 @@ pub enum Cmd {
     Set(f32),
     /// Change by this much (a fraction of the full range, positive or negative).
     Step(f32),
+    /// Change by this much of a calibrated range: the current level is read first, so a minimum, maximum
+    /// and logarithmic taper apply.
+    Cal(f32, Calib),
 }
 
 /// Merges queued commands, in order, into one equivalent command. The newest `Set` wins; steps add up.
@@ -19,10 +23,13 @@ pub fn coalesce(cmds: &[Cmd]) -> Option<Cmd> {
     let mut cur: Option<Cmd> = None;
     for c in cmds {
         cur = Some(match (cur, *c) {
-            (None, c) => c,
-            (Some(Cmd::Set(l)), Cmd::Step(d)) => Cmd::Set((l + d).clamp(0.0, 1.0)),
-            (Some(Cmd::Step(a)), Cmd::Step(d)) => Cmd::Step(a + d),
             (_, Cmd::Set(l)) => Cmd::Set(l),
+            (Some(Cmd::Set(l)), Cmd::Step(d)) => Cmd::Set((l + d).clamp(0.0, 1.0)),
+            (Some(Cmd::Set(l)), Cmd::Cal(d, c)) => Cmd::Set(c.step(l, d)),
+            (Some(Cmd::Step(a)), Cmd::Step(d)) => Cmd::Step(a + d),
+            (Some(Cmd::Step(a)), Cmd::Cal(d, c)) | (Some(Cmd::Cal(a, c)), Cmd::Step(d)) => Cmd::Cal(a + d, c),
+            (Some(Cmd::Cal(a, _)), Cmd::Cal(d, c)) => Cmd::Cal(a + d, c),
+            (None, c) => c,
         });
     }
     cur
@@ -57,6 +64,21 @@ pub fn linux_step_commands(delta: f32) -> Vec<(&'static str, Vec<String>)> {
     ]
 }
 
+/// Reads a level from what `wpctl get-volume` prints: `Volume: 0.35` or `Volume: 0.35 [MUTED]`.
+#[allow(dead_code)] // used on Linux and in tests
+pub fn parse_wpctl(text: &str) -> Option<f32> {
+    let v: f32 = text.split_whitespace().nth(1)?.parse().ok()?;
+    Some(v.clamp(0.0, 1.0))
+}
+
+/// Reads a level from the first percentage in what `pactl get-sink-volume` or `amixer get` prints.
+#[allow(dead_code)] // used on Linux and in tests
+pub fn parse_first_percent(text: &str) -> Option<f32> {
+    let end = text.find('%')?;
+    let digits: String = text[..end].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+    Some((digits.parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
+}
+
 /// The AppleScript line that sets the output volume on macOS.
 #[allow(dead_code)] // used on other platforms and in tests
 pub fn mac_script(level: f32) -> String {
@@ -83,6 +105,7 @@ pub fn spawn() -> Sender<Cmd> {
             match coalesce(&queued) {
                 Some(Cmd::Set(l)) => out.set(l),
                 Some(Cmd::Step(d)) => out.step(d),
+                Some(Cmd::Cal(d, c)) => out.step_calibrated(d, c),
                 None => {}
             }
         }
@@ -142,6 +165,21 @@ impl Output {
             self.vol = None;
         }
     }
+
+    fn step_calibrated(&mut self, delta: f32, cal: Calib) {
+        for attempt in 0..2 {
+            if self.vol.is_none() || attempt == 1 {
+                self.vol = Output::acquire();
+            }
+            let Some(v) = &self.vol else { return };
+            if let Ok(now) = unsafe { v.GetMasterVolumeLevelScalar() } {
+                if unsafe { v.SetMasterVolumeLevelScalar(cal.step(now, delta), std::ptr::null()) }.is_ok() {
+                    return;
+                }
+            }
+            self.vol = None;
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -159,6 +197,12 @@ impl Output {
 
     fn step(&mut self, delta: f32) {
         let _ = std::process::Command::new("osascript").arg("-e").arg(mac_step_script(delta)).status();
+    }
+
+    fn step_calibrated(&mut self, delta: f32, cal: Calib) {
+        let out = std::process::Command::new("osascript").arg("-e").arg("output volume of (get volume settings)").output();
+        let Some(now) = out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f32>().ok()) else { return };
+        self.set(cal.step(now / 100.0, delta));
     }
 }
 
@@ -195,6 +239,24 @@ impl Output {
 
     fn step(&mut self, delta: f32) {
         self.run(linux_step_commands(delta));
+    }
+
+    fn level(&self) -> Option<f32> {
+        let tries: [(&str, &[&str], fn(&str) -> Option<f32>); 3] = [
+            ("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"], parse_wpctl),
+            ("pactl", &["get-sink-volume", "@DEFAULT_SINK@"], parse_first_percent),
+            ("amixer", &["get", "Master"], parse_first_percent),
+        ];
+        tries.iter().find_map(|(prog, args, parse)| {
+            let o = std::process::Command::new(prog).args(*args).output().ok().filter(|o| o.status.success())?;
+            parse(&String::from_utf8_lossy(&o.stdout))
+        })
+    }
+
+    fn step_calibrated(&mut self, delta: f32, cal: Calib) {
+        if let Some(now) = self.level() {
+            self.set(cal.step(now, delta));
+        }
     }
 }
 
@@ -256,6 +318,16 @@ mod tests {
     }
 
     #[test]
+    fn linux_volume_readings_are_parsed() {
+        assert_eq!(parse_wpctl("Volume: 0.35\n"), Some(0.35));
+        assert_eq!(parse_wpctl("Volume: 0.50 [MUTED]\n"), Some(0.5));
+        assert_eq!(parse_wpctl("nonsense"), None);
+        assert_eq!(parse_first_percent("Volume: front-left: 22937 /  35% / -27.00 dB,   front-right: 22937 /  35% / -27.00 dB"), Some(0.35));
+        assert_eq!(parse_first_percent("  Front Left: Playback 38 [58%] [on]"), Some(0.58));
+        assert_eq!(parse_first_percent("no percent here"), None);
+    }
+
+    #[test]
     fn queued_commands_are_merged_in_order() {
         use Cmd::*;
         assert_eq!(coalesce(&[]), None);
@@ -266,5 +338,11 @@ mod tests {
         assert_eq!(coalesce(&[Set(0.95), Step(0.1)]), Some(Set(1.0)));
         // A set after steps replaces them.
         assert_eq!(coalesce(&[Step(0.3), Set(0.1)]), Some(Set(0.1)));
+        // Calibrated steps add up and keep their calibration; after a set they are applied to that level.
+        let c = Calib::new(0, 50, false);
+        assert_eq!(coalesce(&[Cal(0.02, c), Cal(0.02, c)]), Some(Cal(0.04, c)));
+        assert_eq!(coalesce(&[Step(0.01), Cal(0.02, c)]), Some(Cal(0.03, c)));
+        assert_eq!(coalesce(&[Set(0.48), Cal(0.05, c)]), Some(Set(0.5)));
+        assert_eq!(coalesce(&[Cal(0.3, c), Set(0.1)]), Some(Set(0.1)));
     }
 }

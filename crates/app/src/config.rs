@@ -9,6 +9,7 @@
 //! Older files used `label <slot> <text>` and `pc <slot> <kind> <arg>` for the single v1 deck;
 //! those load as device `v1`.
 
+use crate::calib::Calib;
 use crate::discord;
 use crate::icons::IconSpec;
 use std::collections::HashMap;
@@ -72,6 +73,9 @@ pub struct Config {
     pub sliders: HashMap<(String, usize), PcAction>,
     /// What turning each encoder does: (device id, encoder index) to a mapping.
     pub encoders: HashMap<(String, usize), EncoderMap>,
+    /// Range and taper of sliders and encoders that control a level. Missing means the full range, linear.
+    pub slider_cal: HashMap<(String, usize), Calib>,
+    pub encoder_cal: HashMap<(String, usize), Calib>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -120,6 +124,32 @@ impl Config {
             self.encoders.remove(&k);
         } else {
             self.encoders.insert(k, m);
+        }
+    }
+
+    pub fn slider_calib(&self, dev: &str, index: usize) -> Calib {
+        self.slider_cal.get(&(dev.to_string(), index)).copied().unwrap_or_default()
+    }
+
+    pub fn set_slider_calib(&mut self, dev: &str, index: usize, c: Calib) {
+        let k = (dev.to_string(), index);
+        if c.is_default() {
+            self.slider_cal.remove(&k);
+        } else {
+            self.slider_cal.insert(k, c);
+        }
+    }
+
+    pub fn encoder_calib(&self, dev: &str, index: usize) -> Calib {
+        self.encoder_cal.get(&(dev.to_string(), index)).copied().unwrap_or_default()
+    }
+
+    pub fn set_encoder_calib(&mut self, dev: &str, index: usize, c: Calib) {
+        let k = (dev.to_string(), index);
+        if c.is_default() {
+            self.encoder_cal.remove(&k);
+        } else {
+            self.encoder_cal.insert(k, c);
         }
     }
 
@@ -178,6 +208,16 @@ impl Config {
                             (f[1].to_string(), i),
                             EncoderMap { kind: f[3].to_string(), arg: f[4].to_string(), step: f[5].parse::<u32>().unwrap_or(2).clamp(1, 25) as u8 },
                         );
+                    }
+                }
+                (Some("calib"), 7) => {
+                    if let (Ok(i), Ok(min), Ok(max)) = (f[3].parse::<usize>(), f[4].parse::<u8>(), f[5].parse::<u8>()) {
+                        let cal = Calib::new(min, max, f[6] == "1");
+                        match f[1] {
+                            "slider" => drop(c.slider_cal.insert((f[2].to_string(), i), cal)),
+                            "encoder" => drop(c.encoder_cal.insert((f[2].to_string(), i), cal)),
+                            _ => {}
+                        }
                     }
                 }
                 (Some("slider"), 5) => {
@@ -308,6 +348,13 @@ impl Config {
         for ((dev, i), a) in sliders {
             out.push_str(&format!("slider\t{}\t{i}\t{}\t{}\n", clean(dev), clean(&a.kind), clean(&a.arg)));
         }
+        for (what, map) in [("slider", &self.slider_cal), ("encoder", &self.encoder_cal)] {
+            let mut cals: Vec<_> = map.iter().collect();
+            cals.sort_by(|a, b| a.0.cmp(b.0));
+            for ((dev, i), c) in cals {
+                out.push_str(&format!("calib\t{what}\t{}\t{i}\t{}\t{}\t{}\n", clean(dev), c.min, c.max, if c.log { 1 } else { 0 }));
+            }
+        }
         let mut pcs: Vec<_> = self.pc.iter().collect();
         pcs.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, slot), a) in pcs {
@@ -421,6 +468,24 @@ mod tests {
         let e = Config::parse(&c.serialize());
         assert_eq!((e.screen_brightness, e.sounds_off), (Some(40), true));
         assert_eq!(Config::parse("set\tscreen_brightness\t900\n").screen_brightness, Some(100));
+    }
+
+    #[test]
+    fn calibration_round_trips_and_defaults_are_not_stored() {
+        let mut c = Config::default();
+        c.set_slider_calib("D", 1, Calib::new(10, 90, true));
+        c.set_encoder_calib("D", 0, Calib::new(0, 60, false));
+        c.set_encoder_calib("D", 1, Calib::default());
+        let text = c.serialize();
+        assert_eq!(text.matches("calib\t").count(), 2, "{text}");
+        let d = Config::parse(&text);
+        assert_eq!(d.slider_calib("D", 1), Calib { min: 10, max: 90, log: true });
+        assert_eq!(d.encoder_calib("D", 0), Calib { min: 0, max: 60, log: false });
+        assert_eq!(d.slider_calib("D", 0), Calib::default());
+        assert_eq!(Config::parse(&c.serialize_for_export()).slider_calib("D", 1).max, 90);
+        let mut e = d.clone();
+        e.set_slider_calib("D", 1, Calib::default());
+        assert!(!e.serialize().contains("calib\tslider"));
     }
 
     #[test]

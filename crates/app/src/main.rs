@@ -3,6 +3,7 @@
 mod appicon;
 mod backup;
 mod board;
+mod calib;
 mod config;
 mod devices;
 mod discord;
@@ -810,6 +811,10 @@ impl App {
         b.set_ed_enc_kind(integrations::encoder_index(&m.kind) as i32);
         b.set_ed_enc_arg(m.arg.as_str().into());
         b.set_ed_enc_step(m.step as i32);
+        let cal = st.cfg.encoder_calib(&d.id, i);
+        b.set_ed_enc_low(cal.min as f32);
+        b.set_ed_enc_high(cal.max as f32);
+        b.set_ed_enc_log(cal.log);
         b.set_enc_hint(hint.into());
         b.set_enc_note(note.into());
         b.set_enc_volume(vol);
@@ -830,11 +835,12 @@ impl App {
     }
 
     fn encoder_save(&self) {
-        let (kind, arg, step) = {
+        let (kind, arg, step, cal) = {
             let ui = self.ui();
             let b = ui.global::<Backend>();
             let k = integrations::ENCODER_KINDS.get(b.get_ed_enc_kind().max(0) as usize);
-            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_enc_arg().to_string(), b.get_ed_enc_step().clamp(1, 25) as u8)
+            let cal = calib::Calib::new(b.get_ed_enc_low().round() as u8, b.get_ed_enc_high().round() as u8, b.get_ed_enc_log());
+            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_enc_arg().to_string(), b.get_ed_enc_step().clamp(1, 25) as u8, cal)
         };
         let needs_arg = integrations::ENCODER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
         if needs_arg && arg.trim().is_empty() {
@@ -844,7 +850,10 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             let (Some(id), Some(i)) = (st.dev().map(|d| d.id.clone()), st.sel_encoder) else { return };
+            // Calibration only means something for a volume; for anything else it is dropped.
+            let cal = if integrations::is_volume_kind(&kind) { cal } else { calib::Calib::default() };
             st.cfg.set_encoder(&id, i, config::EncoderMap { kind, arg, step });
+            st.cfg.set_encoder_calib(&id, i, cal);
             st.cfg.save();
         }
         let ui = self.ui();
@@ -884,18 +893,22 @@ impl App {
             (st.enc_pending.drain().collect(), st.volume.clone())
         };
         for ((dev, e), clicks) in pending {
-            let m = self.st.borrow().cfg.encoder(&dev, e);
+            let (m, calib) = {
+                let st = self.st.borrow();
+                (st.cfg.encoder(&dev, e), st.cfg.encoder_calib(&dev, e))
+            };
             let delta = clicks as f32 * m.step as f32 / 100.0;
             if delta == 0.0 {
                 continue;
             }
             match m.kind.as_str() {
-                "volume.master" => drop(volume_tx.send(volume::Cmd::Step(delta))),
+                "volume.master" if calib.is_default() => drop(volume_tx.send(volume::Cmd::Step(delta))),
+                "volume.master" => drop(volume_tx.send(volume::Cmd::Cal(delta, calib))),
                 "obs.input" if !m.arg.trim().is_empty() => {
-                    let _ = self.jobs.send(Job::ObsVolumeStep { input: m.arg.trim().to_string(), delta });
+                    let _ = self.jobs.send(Job::ObsVolumeStep { input: m.arg.trim().to_string(), delta, calib });
                 }
-                "discord.output" => drop(self.jobs.send(Job::DiscordVolumeStep { output: true, delta })),
-                "discord.input" => drop(self.jobs.send(Job::DiscordVolumeStep { output: false, delta })),
+                "discord.output" => drop(self.jobs.send(Job::DiscordVolumeStep { output: true, delta, calib })),
+                "discord.input" => drop(self.jobs.send(Job::DiscordVolumeStep { output: false, delta, calib })),
                 _ => {}
             }
         }
@@ -978,6 +991,10 @@ impl App {
         b.set_selected_slider(i as i32);
         b.set_ed_sl_kind(integrations::slider_index(&m.kind) as i32);
         b.set_ed_sl_arg(m.arg.as_str().into());
+        let cal = st.cfg.slider_calib(&d.id, i);
+        b.set_ed_sl_low(cal.min as f32);
+        b.set_ed_sl_high(cal.max as f32);
+        b.set_ed_sl_log(cal.log);
         b.set_sl_dirty(false);
         b.set_sl_message(SharedString::new());
         let hint = integrations::SLIDER_KINDS.get(integrations::slider_index(&m.kind)).map_or("", |k| k.hint);
@@ -994,11 +1011,12 @@ impl App {
     }
 
     fn slider_save(&self) {
-        let (kind, arg) = {
+        let (kind, arg, cal) = {
             let ui = self.ui();
             let b = ui.global::<Backend>();
             let k = integrations::SLIDER_KINDS.get(b.get_ed_sl_kind().max(0) as usize);
-            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_sl_arg().to_string())
+            let cal = calib::Calib::new(b.get_ed_sl_low().round() as u8, b.get_ed_sl_high().round() as u8, b.get_ed_sl_log());
+            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_sl_arg().to_string(), cal)
         };
         let needs_arg = integrations::SLIDER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
         if needs_arg && arg.trim().is_empty() {
@@ -1008,7 +1026,8 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             let (Some(id), Some(i)) = (st.dev().map(|d| d.id.clone()), st.sel_slider) else { return };
-            st.cfg.set_slider(&id, i, PcAction { kind, arg });
+            st.cfg.set_slider(&id, i, PcAction { kind: kind.clone(), arg });
+            st.cfg.set_slider_calib(&id, i, if kind.is_empty() { calib::Calib::default() } else { cal });
             st.cfg.save();
         }
         let ui = self.ui();
@@ -1021,17 +1040,17 @@ impl App {
 
     /// Sends the latest slider positions to what they control. Called ten times a second.
     fn flush_sliders(&self) {
-        let (pending, st_volume, mappings): (Vec<((String, usize), u16)>, Sender<volume::Cmd>, Vec<PcAction>) = {
+        let (pending, st_volume, mappings): (Vec<((String, usize), u16)>, Sender<volume::Cmd>, Vec<(PcAction, calib::Calib)>) = {
             let mut st = self.st.borrow_mut();
             if st.slider_pending.is_empty() {
                 return;
             }
             let pending: Vec<_> = st.slider_pending.drain().collect();
-            let mappings = pending.iter().map(|((d, i), _)| st.cfg.slider(d, *i)).collect();
+            let mappings = pending.iter().map(|((d, i), _)| (st.cfg.slider(d, *i), st.cfg.slider_calib(d, *i))).collect();
             (pending, st.volume.clone(), mappings)
         };
-        for (((_, _), v), m) in pending.into_iter().zip(mappings) {
-            let level = (v as f32 / 1023.0).clamp(0.0, 1.0);
+        for (((_, _), v), (m, calib)) in pending.into_iter().zip(mappings) {
+            let level = calib.level((v as f32 / 1023.0).clamp(0.0, 1.0));
             match m.kind.as_str() {
                 "volume.master" => drop(st_volume.send(volume::Cmd::Set(level))),
                 "obs.input" if !m.arg.trim().is_empty() => {

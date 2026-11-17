@@ -42,7 +42,7 @@ pub enum Job {
     /// Speaker (`output`) or microphone volume, 0.0 to 1.0 of the normal level.
     Volume { output: bool, level: f32 },
     /// Change the speaker or microphone volume by a step (a fraction of the range), from where it is now.
-    VolumeStep { output: bool, delta: f32 },
+    VolumeStep { output: bool, delta: f32, calib: crate::calib::Calib },
 }
 
 pub enum Event {
@@ -385,8 +385,8 @@ fn apply_voice(ctx: &mut Ctx, v: &Value) {
 }
 
 /// The volume (0.0 to 1.0 of the normal level) after a step from `current` percent.
-pub fn stepped_level(current_percent: f32, delta: f32) -> f32 {
-    (current_percent / 100.0 + delta).clamp(0.0, 1.0)
+pub fn stepped_level(current_percent: f32, delta: f32, calib: crate::calib::Calib) -> f32 {
+    calib.step(current_percent / 100.0, delta)
 }
 
 fn session(ctx: &mut Ctx, jobs: &Receiver<Job>, notify: &dyn Fn(Event)) -> End {
@@ -451,9 +451,9 @@ fn session(ctx: &mut Ctx, jobs: &Receiver<Job>, notify: &dyn Fn(Event)) -> End {
                 }
                 continue;
             }
-            Ok(Job::VolumeStep { output, delta }) => {
+            Ok(Job::VolumeStep { output, delta, calib }) => {
                 let cur = if output { ctx.state.output_volume } else { ctx.state.input_volume };
-                let v = (stepped_level(cur, delta) * 100.0).round();
+                let v = (stepped_level(cur, delta, calib) * 100.0).round();
                 let args = if output { json!({"output": {"volume": v}}) } else { json!({"input": {"volume": v}}) };
                 match conn.request("SET_VOICE_SETTINGS", args, Duration::from_secs(5)) {
                     Ok(reply) => {
@@ -674,9 +674,13 @@ mod tests {
         apply_voice(&mut ctx, &json!({"mute": true}));
         assert_eq!(ctx.state.output_volume, 80.0);
         assert!(ctx.state.mute);
-        assert!((stepped_level(80.0, 0.05) - 0.85).abs() < 1e-6);
-        assert_eq!(stepped_level(98.0, 0.05), 1.0);
-        assert_eq!(stepped_level(2.0, -0.05), 0.0);
+        let plain = crate::calib::Calib::default();
+        assert!((stepped_level(80.0, 0.05, plain) - 0.85).abs() < 1e-6);
+        assert_eq!(stepped_level(98.0, 0.05, plain), 1.0);
+        assert_eq!(stepped_level(2.0, -0.05, plain), 0.0);
+        // A maximum stops it short of the top.
+        let capped = crate::calib::Calib::new(0, 60, false);
+        assert!((stepped_level(58.0, 0.05, capped) - 0.6).abs() < 1e-6);
     }
 
     #[test]

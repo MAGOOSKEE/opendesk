@@ -101,14 +101,14 @@ on a Pico they are GPIO numbers; slider pins are the board's analog pins). `0xFF
 |---|---|---|
 | 1 | name | ASCII, 1..20 bytes |
 | 2 | role | 1 byte bit mask (1 deck, 2 media display) |
-| 3 | grid | `rows`, `cols` (for drawing and for matrix scanning) |
+| 3 | grid | `rows`, `cols` (for drawing and for matrix scanning). `0, 0` means no grid keys (v2.1, see *Media Display without keys*). |
 | 4 | keys direct | one pin per key, key index order; each key goes from the pin to GND with the internal pull up. Requires `rows*cols == count`. |
 | 5 | keys matrix | `diode`, `nrows`, `ncols`, then `nrows` row pins, then `ncols` column pins. `diode`: 0 none (the keys ghost; allowed but warned in the app), 1 diode anode on the column (current flows column to row), 2 anode on the row. Key index = `row * ncols + col`. Scanning: diodes 0 and 1 drive rows low one at a time and read the columns with pull ups; diode 2 drives columns and reads rows with pull ups (AVR and RP2040 inputs have pull ups, so "reverse" never means driving high). 5 ms debounce. |
 | 6 | encoder | repeated, one per encoder: `pinA`, `pinB`, `pinButton` (0xFF none), `flags` (bit0 reverse direction, bit1 two counts per detent instead of four) |
 | 7 | slider | repeated: `pin`, `flags` (bit0 invert) |
-| 8 | pages | `count` (1..8), `indicator`, then data. `indicator`: 0 none, 1 plain LEDs (data: one pin per page, `flags` byte last: bit0 active low), 2 WS2812 strip (data: `pin`, `count`; pixel `n` lights for page `n`), 3 screen (shows the page number and name) |
+| 8 | pages | `count` (1..8), `indicator`, then data. `indicator`: 0 none, 1 plain LEDs (data: one pin per page, `flags` byte last: bit0 active low, bit1 fill), 2 WS2812 strip (data: `pin`, `count`, optional `flags`: bit1 fill; pixel `n` is page `n`), 3 screen (shows the page number and name). *Fill* (v2.1): with bit1 clear exactly the current page's LED or pixel is lit; with bit1 set every LED or pixel up to and including the current page is lit, like a progress bar (page 3 of 5 lights three). Firmware that predates the flag ignores it and lights one. |
 | 9 | screen | `kind`, then params (below) |
-| 10 | buzzer | `pin`, `flags` (bit0 beep on page change) |
+| 10 | buzzer | `pin`, `flags` (bit0 click on page change, bit1 play UI sounds sent with `BS`; v2.1) |
 
 ### Chip limits
 
@@ -171,3 +171,76 @@ encoder 1 selects an *item* on that page, and the two buttons are *back* and *fo
 - Firmware never rejects an unknown descriptor tag; it ignores it.
 - The app never sends a command the hello did not advertise (for example no `TW` when `rows=0`).
 - A change that breaks these rules needs protocol 3.
+
+## v2.1 additions
+
+Everything here is backward compatible: a v2.0 app or firmware ignores what it does not know, and the hello
+line says what a firmware can do (`sounds=1`, `boot=1`).
+
+### Sounds (`BS`)
+
+`BS <id>` plays a named UI sound on the buzzer and replies `OK` (or `ERR` when there is no buzzer, or UI sounds
+are off in the buzzer flags). The host sends these for things it handles itself (moving around a screen); the
+firmware plays `click` by itself when the page changes on the device and the buzzer flag asks for it. Hello
+says `sounds=1` when a buzzer is configured and the firmware knows `BS`.
+
+| id | name | sound | used for |
+|---|---|---|---|
+| 1 | click | 2000 Hz, 6 ms | page change |
+| 2 | tick | 1500 Hz, 4 ms | moving between options |
+| 3 | confirm | one quiet note, 2200 Hz, 35 ms | select / confirm pressed |
+| 4 | back | two falling notes: 1600 Hz 25 ms, then 1100 Hz 35 ms | going back a page or level |
+| 5 | error | two low buzzes: 300 Hz 80 ms, silence 50 ms, 300 Hz 80 ms | something refused |
+| 6 | boot | three rising notes: 1200, 1800, 2400 Hz, 50 ms each | power up |
+
+*Quiet* means as quiet as the hardware allows: a reduced duty cycle (about 10 percent) where the chip has
+PWM on the buzzer pin, otherwise the same note shortened to 20 ms. `BS 0` stops a sound in progress.
+`BZ <hz> <ms>` keeps working for custom tones.
+
+### Boot logo and "app not found"
+
+Every device with a screen shows the OpenDesk logo for about 2 seconds after power up:
+
+- Graphic screens (OLED, TFT): the bitmap in `firmware/common/opendesk_logo.h` (64x64, or 32x32 on a 32 pixel
+  high screen), centred, with the word `OpenDesk` under it when there is room.
+- Character LCDs: the word `OpenDesk` centred on the first row, the firmware version on the second.
+
+Then, if no host is present, the screen shows a message instead of the normal content:
+
+| 20x4 | 16x2 | graphic |
+|---|---|---|
+| `OpenDesk` / `App not found` / `Start OpenDesk on` / `your computer` | `OpenDesk` / `App not found` | same text lines, centred, with a small warning sign |
+
+A **host is present** while the serial port is open with DTR high (the same condition that allows events).
+The message disappears the moment a host appears, and normal content (or the page indicator) takes over.
+
+- Role 1 (deck): the message appears only at power up, until a host has been seen once.
+- Role 2 (media display): the message also appears whenever the host goes away for more than 3 seconds, because
+  the screen would otherwise freeze on old information, and disappears when the host returns.
+- A device without a screen does nothing here. The `boot` sound plays with the logo when sounds are on.
+
+### Media Display without keys
+
+A device may have no grid keys at all when its role is exactly 2 (media display, not 3) and it has at least one
+encoder. The descriptor then has grid `0, 0` and no keys tag (or an empty one); the only keys are the encoder
+push buttons, which are numbered as before (so `keys` in the hello counts just those). Firmware accepts this
+configuration in `CC`, and the app's wizard offers it.
+
+Recommended input mapping for such a device, implemented by the app and changeable per input:
+
+| Inputs | Turn | Push |
+|---|---|---|
+| two encoders | encoder 0 chooses the page, encoder 1 chooses the option | encoder 0: back, encoder 1: select |
+| one encoder | chooses the option | select; hold and turn chooses the page; hold for a second goes back |
+
+### Screens
+
+A 20x4 character LCD (for example the Winstar WH2004A, a standard HD44780) is a first class screen: the firmware
+must use the 20x4 row addresses (`0x00`, `0x40`, `0x14`, `0x54`) for kinds 4 and 5 with `cols=20`, `rows=4`.
+The app reports and draws it as a 20 by 4 text grid like any other.
+
+### Writing a whole profile
+
+Nothing new on the wire: the app writes a whole profile by sending `W` for every slot that changed, then reads
+nothing back. A firmware must stay responsive while that burst is written (the Pico flushes flash 300 ms after
+the last write; the Pro Micro writes EEPROM immediately and answers `OK` in the meantime).

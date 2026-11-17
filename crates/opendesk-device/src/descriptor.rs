@@ -754,6 +754,15 @@ mod tests {
     }
 
     #[test]
+    fn the_pro_micro_factory_descriptor_is_what_the_firmware_tests_expect() {
+        // The Pro Micro firmware's tests (firmware/promicro/tests/descriptor.py) hold these same bytes.
+        let bytes = Descriptor::factory_promicro().to_bytes().unwrap();
+        let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(hex, "4F44012601084F70656E4465736B02010103020305040F02030405060708090A100E0F12131408020100");
+        assert_eq!(crc8(&bytes), 112);
+    }
+
+    #[test]
     fn crc_matches_the_standard_check_value() {
         assert_eq!(crc8(b"123456789"), 0xF4);
     }

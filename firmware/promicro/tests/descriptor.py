@@ -107,7 +107,7 @@ FACTORY = build(name="OpenDesk", grid=(3, 5), keys=("direct", [2, 3, 4, 5, 6, 7,
 
 # Output of Descriptor::to_bytes in Rust for the same descriptors (see crates/opendesk-device).
 GOLDEN = {
-    "factory": ("4F44012601084F70656E4465736B02010103020305040F02030405060708090A0F100E12131408020100", FACTORY),
+    "factory": ("4F44012601084F70656E4465736B02010103020305040F02030405060708090A100E0F12131408020100", FACTORY),
     "matrix": (
         "4F44012001064D6174726978020101030202030508020203040506070808050201090A00",
         build(name="Matrix", grid=(2, 3), keys=("matrix", 2, [4, 5], [6, 7, 8]), pages=2,

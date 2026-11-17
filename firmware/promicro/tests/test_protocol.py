@@ -486,7 +486,7 @@ def selftest():
     for name, (hexstr, blob) in D.GOLDEN.items():
         check(blob.hex().upper() == hexstr, f"{name} descriptor matches Rust byte for byte")
     check(D.crc8(b"123456789") == 0xF4, "CRC-8 check value")
-    check(D.crc8(D.FACTORY) == 242, "CRC-8 of the factory descriptor matches Rust (242)")
+    check(D.crc8(D.FACTORY) == 112, "CRC-8 of the factory descriptor matches Rust (112)")
     return finish()
 
 

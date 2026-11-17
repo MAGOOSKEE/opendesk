@@ -487,6 +487,7 @@ impl App {
         b.set_devices(ModelRc::from(Rc::new(VecModel::from(infos))));
         b.set_connected(!st.devs.is_empty());
         b.set_has_device(!st.devs.is_empty());
+        b.set_has_screen(st.devs.iter().any(|d| d.desc.screen.is_some()));
         b.set_status(
             match st.devs.len() {
                 0 => "Looking for a deck...".to_string(),
@@ -917,7 +918,7 @@ impl App {
                 };
             }
         }
-        if let Some(id) = sound {
+        if let Some(id) = sound.filter(|_| !self.st.borrow().cfg.sounds_off) {
             let _ = self.cmd.send(Cmd::Sound { dev: target.clone(), id });
         }
         if let Some(a) = activate {
@@ -1257,6 +1258,29 @@ impl App {
     fn hue_pair(&self) {
         self.ui().global::<Backend>().set_hue_status("Pairing...".into());
         let _ = self.jobs.send(Job::PairHue);
+    }
+
+    /// Sends the chosen screen brightness to every connected deck that has a screen.
+    fn apply_brightness(&self) {
+        let st = self.st.borrow();
+        let Some(pct) = st.cfg.screen_brightness else { return };
+        let level = (pct.min(100) as u32 * 255 / 100) as u8;
+        for d in st.devs.iter().filter(|d| d.desc.screen.is_some() && d.caps.protocol >= 2) {
+            let _ = self.cmd.send(Cmd::Brightness { dev: d.id.clone(), level });
+        }
+    }
+
+    /// The Options page: screen brightness and deck sounds.
+    fn options_changed(&self) {
+        {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            let mut st = self.st.borrow_mut();
+            st.cfg.screen_brightness = Some(b.get_opt_brightness().round().clamp(0.0, 100.0) as u8);
+            st.cfg.sounds_off = !b.get_opt_sounds();
+            st.cfg.save();
+        }
+        self.apply_brightness();
     }
 
     fn settings_changed(&self) {
@@ -2037,6 +2061,7 @@ impl App {
                 if let Some(t) = &self.tray {
                     t.set_tooltip("OpenDesk: deck connected");
                 }
+                self.apply_brightness();
                 self.refresh_ui();
                 self.load_editor();
                 self.load_slider_editor();
@@ -2359,6 +2384,8 @@ fn main() {
         b.set_discord_client_id(cfg.discord.client_id.as_str().into());
         b.set_discord_secret(cfg.discord.client_secret.as_str().into());
         b.set_start_hidden(cfg.start_hidden);
+        b.set_opt_brightness(cfg.screen_brightness.unwrap_or(100) as f32);
+        b.set_opt_sounds(!cfg.sounds_off);
         b.set_autostart(auto_launch().and_then(|a| a.is_enabled().ok()).unwrap_or(false));
         b.set_version(env!("CARGO_PKG_VERSION").into());
         b.set_config_path(config::path().map(|p| p.display().to_string()).unwrap_or_default().into());
@@ -2476,6 +2503,8 @@ fn main() {
         b.on_category_picked({ let a = app.clone(); move || a.on_category_picked() });
         let a = app.clone();
         b.on_settings_changed(move || a.settings_changed());
+        let a = app.clone();
+        b.on_options_changed(move || a.options_changed());
         let a = app.clone();
         b.on_export_config(move || a.export_config());
         let a = app.clone();

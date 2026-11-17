@@ -15,6 +15,8 @@ pub enum Cmd {
     ScreenTest(String),
     /// Play a UI sound on a deck's buzzer (see `docs/PROTOCOL-v2.md`).
     Sound { dev: String, id: u8 },
+    /// Screen brightness or backlight, 0 to 255.
+    Brightness { dev: String, level: u8 },
     /// Draw on a screen for the Media Display role.
     Display { dev: String, ops: Vec<crate::display::Op> },
 }
@@ -164,6 +166,7 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             run_on(decks, &id, tx, move |d| d.factory_reset_descriptor().map(|_| Msg::Rebooting(dev)));
         }
         Cmd::Sound { dev, id } => run_quiet(decks, &dev, tx, move |d| d.sound(id)),
+        Cmd::Brightness { dev, level } => run_quiet(decks, &dev, tx, move |d| d.brightness(level)),
         Cmd::Display { dev, ops } => {
             run_quiet(decks, &dev, tx, move |d| {
                 for op in &ops {

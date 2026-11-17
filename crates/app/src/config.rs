@@ -60,6 +60,10 @@ pub struct Config {
     pub ha: crate::homeassistant::Settings,
     pub hue: crate::hue::Settings,
     pub start_hidden: bool,
+    /// Brightness of deck screens in percent. None means full.
+    pub screen_brightness: Option<u8>,
+    /// True when the user turned the deck's clicks and beeps off.
+    pub sounds_off: bool,
     /// Device designs made in the app and not necessarily written to a board: (id, chip, descriptor bytes).
     pub designs: Vec<(String, String, Vec<u8>)>,
     /// Chosen key icons. A key without an entry gets an automatic one; the name `none` means no icon.
@@ -239,6 +243,8 @@ impl Config {
                         "ha_token" => c.ha.token = v,
                         "hue_ip" => c.hue.ip = v,
                         "hue_user" => c.hue.user = v,
+                        "screen_brightness" => c.screen_brightness = v.parse::<u32>().ok().map(|p| p.min(100) as u8),
+                        "deck_sounds" => c.sounds_off = v == "0",
                         "start_hidden" => c.start_hidden = v == "1",
                         _ => {}
                     }
@@ -330,6 +336,12 @@ impl Config {
                 out.push_str(&format!("set\t{k}\t{}\n", clean(v)));
             }
         }
+        if let Some(b) = self.screen_brightness {
+            out.push_str(&format!("set\tscreen_brightness\t{b}\n"));
+        }
+        if self.sounds_off {
+            out.push_str("set\tdeck_sounds\t0\n");
+        }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
         out
     }
@@ -397,6 +409,18 @@ mod tests {
         let e = Config::parse(&c.serialize_for_export());
         assert_eq!((e.keylight_host.as_str(), e.ha.url.as_str(), e.hue.ip.as_str()), ("192.168.1.50", "homeassistant.local:8123", "192.168.1.2"));
         assert!(e.ha.token.is_empty() && e.hue.user.is_empty(), "secrets are not exported");
+    }
+
+    #[test]
+    fn options_round_trip_and_default_to_loud_and_bright() {
+        let d = Config::parse("");
+        assert_eq!((d.screen_brightness, d.sounds_off), (None, false));
+        let mut c = Config::default();
+        c.screen_brightness = Some(40);
+        c.sounds_off = true;
+        let e = Config::parse(&c.serialize());
+        assert_eq!((e.screen_brightness, e.sounds_off), (Some(40), true));
+        assert_eq!(Config::parse("set\tscreen_brightness\t900\n").screen_brightness, Some(100));
     }
 
     #[test]

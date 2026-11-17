@@ -1,6 +1,6 @@
 // OpenDesk main window. Sidebar on the left, one page on the right: Keys, Integrations, Settings.
 
-import { ComboBox, LineEdit, ScrollView, Switch } from "std-widgets.slint";
+import { ComboBox, LineEdit, ScrollView, Slider, Switch } from "std-widgets.slint";
 // Lexend, bundled so the look is the same on every system (SIL Open Font License).
 import "../../../assets/fonts/Lexend-VariableFont_wght.ttf";
 
@@ -148,7 +148,11 @@ export global Backend {
     in property <bool> hue-paired;
     in property <string> hue-status: "Not paired";
 
-    // Settings page
+    // Options page
+    in property <bool> has-screen;
+    in-out property <float> opt-brightness: 100;
+    in-out property <bool> opt-sounds: true;
+    callback options-changed();
     in-out property <bool> autostart;
     in-out property <bool> start-hidden;
     in property <string> version;
@@ -676,7 +680,7 @@ export component MainWindow inherits Window {
             NavItem { text: "Keys"; active: Backend.page == 0; clicked => { Backend.page = 0; } }
             NavItem { text: "Integrations"; active: Backend.page == 1; clicked => { Backend.page = 1; } }
             NavItem { text: "Devices"; active: Backend.page == 2; clicked => { Backend.page = 2; } }
-            NavItem { text: "Settings"; active: Backend.page == 3; clicked => { Backend.page = 3; } }
+            NavItem { text: "Options"; active: Backend.page == 3; clicked => { Backend.page = 3; } }
         }
 
         // Device status
@@ -1711,55 +1715,143 @@ export component MainWindow inherits Window {
             }
         }
 
-        // ======== Settings ========
+        // ======== Options ========
         if Backend.page == 3: Page {
-            title: "Settings";
-            subtitle: "OpenDesk keeps running in the tray so PC actions work while the window is closed.";
+            title: "Options";
+            subtitle: "Quick settings for OpenDesk and your decks. It keeps running in the tray so actions work while the window is closed.";
             width: parent.width;
             height: parent.height;
 
-            Card {
+            ScrollView {
                 x: 0px;
                 y: 84px;
-                width: min(parent.width, 560px);
-                height: 330px;
-                VerticalLayout {
-                    padding: 20px;
+                width: min(parent.width, 600px);
+                height: parent.height - 84px;
+                content-height: ocol.preferred-height + 20px;
+                ocol := VerticalLayout {
                     spacing: 14px;
                     alignment: start;
-                    Switch {
-                        text: "Start with the computer";
-                        checked <=> Backend.autostart;
-                        toggled => { Backend.settings-changed(); }
+
+                    Card {
+                        height: dcol.preferred-height;
+                        dcol := VerticalLayout {
+                            padding: 20px;
+                            spacing: 12px;
+                            alignment: start;
+                            Caption { text: "DECKS"; }
+                            if !Backend.has-screen: Text {
+                                text: "Screen brightness appears here when a deck with a screen is connected.";
+                                color: Theme.dim;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if Backend.has-screen: VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    Text { text: "Screen brightness"; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+                                    Rectangle { }
+                                    Text { text: Math.round(Backend.opt-brightness) + "%"; color: Theme.dim; font-size: 13px; vertical-alignment: center; }
+                                }
+                                Slider {
+                                    minimum: 0;
+                                    maximum: 100;
+                                    value <=> Backend.opt-brightness;
+                                    released(v) => { Backend.options-changed(); }
+                                }
+                            }
+                            Switch {
+                                text: "Deck sounds (clicks and beeps when moving through menus)";
+                                checked <=> Backend.opt-sounds;
+                                toggled => { Backend.options-changed(); }
+                            }
+                        }
                     }
-                    Switch {
-                        text: "Start hidden in the tray";
-                        checked <=> Backend.start-hidden;
-                        toggled => { Backend.settings-changed(); }
+
+                    Card {
+                        height: scol.preferred-height;
+                        scol := VerticalLayout {
+                            padding: 20px;
+                            spacing: 14px;
+                            alignment: start;
+                            Caption { text: "STARTUP"; }
+                            Switch {
+                                text: "Start with the computer";
+                                checked <=> Backend.autostart;
+                                toggled => { Backend.settings-changed(); }
+                            }
+                            Switch {
+                                text: "Start hidden in the tray";
+                                checked <=> Backend.start-hidden;
+                                toggled => { Backend.settings-changed(); }
+                            }
+                        }
                     }
-                    Rectangle { height: 1px; background: Theme.rule; }
-                    Caption { text: "BACKUP"; }
-                    Text {
-                        text: "Save every deck's keys, names, labels and PC actions to one file. Passwords and secrets are left out, so the file is safe to keep.";
-                        color: Theme.dim;
-                        font-size: 12px;
-                        wrap: word-wrap;
+
+                    Card {
+                        height: bcol.preferred-height;
+                        bcol := VerticalLayout {
+                            padding: 20px;
+                            spacing: 10px;
+                            alignment: start;
+                            Caption { text: "BACKUP"; }
+                            Text {
+                                text: "Save every deck's keys, names, labels and actions to one file. Passwords and secrets are left out, so the file is safe to keep.";
+                                color: Theme.dim;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Chip { text: "Export..."; clicked => { Backend.export-config(); } }
+                                Chip { text: "Import..."; clicked => { Backend.import-config(); } }
+                            }
+                        }
                     }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        Chip { text: "Export..."; clicked => { Backend.export-config(); } }
-                        Chip { text: "Import..."; clicked => { Backend.import-config(); } }
+
+                    Card {
+                        height: acol.preferred-height;
+                        acol := VerticalLayout {
+                            padding: 20px;
+                            spacing: 8px;
+                            alignment: start;
+                            Caption { text: "ABOUT"; }
+                            Text { text: "OpenDesk " + Backend.version; color: Theme.text; font-size: 15px; font-weight: 700; }
+                            Text {
+                                text: "An open-source way to build and run macro decks and mixers on Windows, macOS and Linux. Free for noncommercial use under the PolyForm Noncommercial License 1.0.0.";
+                                color: Theme.dim;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: Backend.config-path;
+                                color: Theme.dim;
+                                font-family: "Consolas";
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
-                    Rectangle { height: 1px; background: Theme.rule; }
-                    Caption { text: "ABOUT"; }
-                    Text { text: "OpenDesk " + Backend.version; color: Theme.text; font-size: 13px; }
-                    Text {
-                        text: Backend.config-path;
-                        color: Theme.dim;
-                        font-family: "Consolas";
-                        font-size: 11px;
-                        wrap: word-wrap;
+
+                    Card {
+                        height: ccol.preferred-height;
+                        ccol := VerticalLayout {
+                            padding: 20px;
+                            spacing: 8px;
+                            alignment: start;
+                            Caption { text: "CREDITS"; }
+                            Text { text: "Icons: Material Symbols by Google, Apache License 2.0."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                            Text { text: "Typeface: Lexend by Bonnie Shaw, Thomas Jockin, Santiago Orozco and Hector Gomez, SIL Open Font License 1.1."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                            Text { text: "Interface: Slint (slint.dev). Written in Rust."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                            Text { text: "Libraries: serialport, tungstenite, ureq, sysinfo, tray-icon, auto-launch, rfd and others, each under its own license."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                            Text { text: "Firmware: Arduino core for AVR, arduino-pico, Adafruit TinyUSB and HID-Project."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                            Text {
+                                text: "OBS Studio, Discord, Elgato, Philips Hue and Home Assistant are trademarks of their owners. OpenDesk is an independent project and is not affiliated with or endorsed by any of them.";
+                                color: Theme.dim;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                 }
             }

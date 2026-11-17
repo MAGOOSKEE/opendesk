@@ -341,8 +341,17 @@ impl Descriptor {
                     claim(fsda, "the screen's SDA", &mut err);
                     claim(fscl, "the screen's SCL", &mut err);
                 } else {
-                    claim(*sda, "the screen's SDA", &mut err);
-                    claim(*scl, "the screen's SCL", &mut err);
+                    // Left unset, the Pico uses its default pair.
+                    let (sda, scl) = if *sda == NONE && *scl == NONE { chip.default_i2c() } else { (*sda, *scl) };
+                    if !chip.i2c_pair_ok(sda, scl) {
+                        err(format!(
+                            "{} and {} are not a hardware I2C pair (SCL must be the pin after SDA, for example GP4 and GP5).",
+                            chip.pin_name(sda),
+                            chip.pin_name(scl)
+                        ));
+                    }
+                    claim(sda, "the screen's SDA", &mut err);
+                    claim(scl, "the screen's SCL", &mut err);
                 }
             }
             Some(Screen::CharParallel { rs, en, data, .. }) => {
@@ -350,7 +359,18 @@ impl Descriptor {
                 claim(*en, "the LCD EN", &mut err);
                 data.iter().for_each(|&x| claim(x, "an LCD data line", &mut err));
             }
-            Some(Screen::Tft { cs, dc, rst, backlight, .. }) => {
+            Some(Screen::Tft { cs, dc, rst, backlight, width, height, .. }) => {
+                let spi = chip.spi_pins();
+                if spi.is_empty() {
+                    err(format!("A {} cannot drive an SPI screen.", chip.name()));
+                }
+                spi.iter().for_each(|&x| claim(x, "the screen's SPI clock or data", &mut err));
+                if *cs == NONE || *dc == NONE {
+                    err("A TFT screen needs the CS and DC pins.".into());
+                }
+                if !(64..=480).contains(width) || !(64..=480).contains(height) {
+                    err("The TFT size must be between 64 and 480 pixels.".into());
+                }
                 claim(*cs, "the TFT CS", &mut err);
                 claim(*dc, "the TFT DC", &mut err);
                 claim(*rst, "the TFT reset", &mut err);
@@ -361,6 +381,26 @@ impl Descriptor {
         if let Some(b) = &self.buzzer {
             claim(b.pin, "the buzzer", &mut err);
         }
+        if self.grid_keys() > 64 {
+            err("A device has at most 64 keys.".into());
+        }
+        if let Keys::Matrix { rows, cols, .. } = &self.keys {
+            if rows.len() + cols.len() > chip.max_matrix_lines() {
+                err(format!("A matrix can use at most {} row and column pins on a {}.", chip.max_matrix_lines(), chip.name()));
+            }
+        }
+        if self.encoders.len() > 4 {
+            err("A device has at most 4 encoders.".into());
+        }
+        if self.sliders.len() > chip.analog_pins().len().min(4) {
+            err(format!("A {} has only {} slider pins.", chip.name(), chip.analog_pins().len()));
+        }
+        if let Indicator::Strip { count, .. } = &self.indicator {
+            if *count as usize > chip.max_strip() {
+                err(format!("The LED strip is limited to {} pixels on a {}.", chip.max_strip(), chip.name()));
+            }
+        }
+        let slots_available = slots_available.or(Some(chip.slot_capacity()));
         if let Some(avail) = slots_available {
             if self.slots_needed() > avail {
                 err(format!(
@@ -477,6 +517,54 @@ impl Chip {
         match self {
             Chip::ProMicro => Some((2, 3)),
             Chip::Pico => None,
+        }
+    }
+
+    /// Actions the firmware can store in total.
+    pub fn slot_capacity(&self) -> usize {
+        match self {
+            Chip::ProMicro => 34,
+            Chip::Pico => 256,
+        }
+    }
+
+    /// Most pixels a WS2812 page strip can have.
+    pub fn max_strip(&self) -> usize {
+        match self {
+            Chip::ProMicro => 16,
+            Chip::Pico => 64,
+        }
+    }
+
+    /// Most row plus column pins of a key matrix.
+    pub fn max_matrix_lines(&self) -> usize {
+        match self {
+            Chip::ProMicro => 18,
+            Chip::Pico => 26,
+        }
+    }
+
+    /// Fixed SPI clock and data pins used by a TFT screen (none: not supported).
+    pub fn spi_pins(&self) -> Vec<u8> {
+        match self {
+            Chip::ProMicro => vec![],
+            Chip::Pico => vec![18, 19],
+        }
+    }
+
+    /// SDA and SCL when a configurable I2C chip is left unset.
+    pub fn default_i2c(&self) -> (u8, u8) {
+        match self {
+            Chip::ProMicro => (2, 3),
+            Chip::Pico => (4, 5),
+        }
+    }
+
+    /// Whether two pins form a hardware I2C pair (SCL is the pin after SDA).
+    pub fn i2c_pair_ok(&self, sda: u8, scl: u8) -> bool {
+        match self {
+            Chip::ProMicro => (sda, scl) == (2, 3),
+            Chip::Pico => matches!(sda, 0 | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 26) && scl == sda + 1,
         }
     }
 
@@ -620,6 +708,53 @@ mod tests {
         let p = d.check(Chip::ProMicro, None);
         assert_eq!(p.len(), 2);
         assert!(p.iter().all(|x| !x.error));
+    }
+
+    #[test]
+    fn pico_i2c_must_be_a_hardware_pair() {
+        let mut d = Descriptor::factory_promicro();
+        d.keys = Keys::Direct(vec![6, 7]);
+        d.grid = (1, 2);
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
+        assert!(d.check(Chip::Pico, None).is_empty());
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 6 });
+        assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("hardware I2C pair")));
+        // Unset pins mean GP4/GP5, so a key on GP4 collides.
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: NONE, scl: NONE });
+        d.keys = Keys::Direct(vec![4]);
+        d.grid = (1, 1);
+        assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("used twice")));
+    }
+
+    #[test]
+    fn tft_claims_the_spi_pins_and_needs_cs_dc() {
+        let mut d = Descriptor::factory_promicro();
+        d.keys = Keys::Direct(vec![18]);
+        d.grid = (1, 1);
+        d.screen = Some(Screen::Tft { kind: 6, width: 240, height: 240, cs: 17, dc: 16, rst: 20, backlight: NONE, rotation: 0 });
+        assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("used twice")));
+        d.keys = Keys::Direct(vec![0]);
+        assert!(d.check(Chip::Pico, None).is_empty());
+        d.screen = Some(Screen::Tft { kind: 6, width: 10, height: 240, cs: NONE, dc: 16, rst: NONE, backlight: NONE, rotation: 0 });
+        let p = d.check(Chip::Pico, None);
+        assert!(p.iter().any(|x| x.text.contains("CS and DC")));
+        assert!(p.iter().any(|x| x.text.contains("between 64 and 480")));
+        // A Pro Micro has no SPI screen support.
+        assert!(d.check(Chip::ProMicro, None).iter().any(|x| x.text.contains("cannot drive an SPI")));
+    }
+
+    #[test]
+    fn chip_limits() {
+        let mut d = Descriptor::factory_promicro();
+        d.pages = 4;
+        d.indicator = Indicator::Strip { pin: 21, count: 40 };
+        let p = d.check(Chip::ProMicro, None);
+        assert!(p.iter().any(|x| x.text.contains("limited to 16 pixels")));
+        assert!(p.iter().any(|x| x.text.contains("stored actions"))); // 60 > 34, no explicit slots given
+        // The same thing is fine on a Pico where the strip is not too long and 60 <= 256.
+        d.keys = Keys::Direct((0..15).collect());
+        d.indicator = Indicator::Strip { pin: 21, count: 40 };
+        assert!(d.check(Chip::Pico, None).is_empty());
     }
 
     #[test]

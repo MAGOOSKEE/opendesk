@@ -1,0 +1,107 @@
+"""Descriptor encoding for the firmware tests. Byte compatible with crates/opendesk-device/src/descriptor.rs
+(`GOLDEN` below is the output of the Rust `Descriptor::to_bytes`, checked by `python test_protocol.py --selftest`)."""
+
+NONE = 0xFF
+MAX_LEN = 192
+
+
+def crc8(data: bytes) -> int:
+    """CRC-8, polynomial 0x07, initial value 0 (descriptor::crc8 in Rust)."""
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def tlv(tag: int, value: bytes) -> bytes:
+    return bytes([tag, len(value)]) + bytes(value)
+
+
+def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=(), sliders=(),
+          pages=1, indicator=("none",), screen=None, buzzer=None, extra=b"") -> bytes:
+    """keys: ("direct", [pins]) or ("matrix", diode, [row pins], [col pins]);
+    encoders: (a, b, button, flags); sliders: (pin, flags);
+    indicator: ("none",) / ("leds", [pins], active_low) / ("strip", pin, count) / ("screen",);
+    screen: (kind, *params) raw bytes after the tag; buzzer: (pin, flags)."""
+    body = tlv(1, name.encode()) + tlv(2, bytes([role])) + tlv(3, bytes(grid))
+    if keys[0] == "direct":
+        body += tlv(4, bytes(keys[1]))
+    else:
+        _, diode, rows, cols = keys
+        body += tlv(5, bytes([diode, len(rows), len(cols)] + list(rows) + list(cols)))
+    for e in encoders:
+        body += tlv(6, bytes(e))
+    for s in sliders:
+        body += tlv(7, bytes(s))
+    if indicator[0] == "none":
+        p = bytes([pages, 0])
+    elif indicator[0] == "leds":
+        p = bytes([pages, 1] + list(indicator[1]) + [1 if indicator[2] else 0])
+    elif indicator[0] == "strip":
+        p = bytes([pages, 2, indicator[1], indicator[2]])
+    else:
+        p = bytes([pages, 3])
+    body += tlv(8, p)
+    if screen is not None:
+        body += tlv(9, bytes(screen))
+    if buzzer is not None:
+        body += tlv(10, bytes(buzzer))
+    body += extra
+    return b"OD" + bytes([1, len(body)]) + body
+
+
+def parse(blob: bytes) -> dict:
+    """Minimal decoder: counts the things the hello line reports."""
+    assert blob[:2] == b"OD" and blob[2] == 1, "not a descriptor"
+    body = blob[4:4 + blob[3]]
+    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None, "buzzer": None}
+    i = 0
+    while i + 2 <= len(body):
+        tag, n = body[i], body[i + 1]
+        v = body[i + 2:i + 2 + n]
+        i += 2 + n
+        if tag == 1:
+            out["name"] = v.decode()
+        elif tag == 2:
+            out["role"] = v[0]
+        elif tag == 4:
+            out["grid_keys"] = len(v)
+        elif tag == 5:
+            out["grid_keys"] = v[1] * v[2]
+        elif tag == 6:
+            out["encoders"].append(tuple(v))
+        elif tag == 7:
+            out["sliders"] += 1
+        elif tag == 8:
+            out["pages"] = v[0]
+        elif tag == 9:
+            out["screen"] = tuple(v)
+        elif tag == 10:
+            out["buzzer"] = tuple(v)
+    out["keys"] = out["grid_keys"] + sum(1 for e in out["encoders"] if e[2] != NONE)
+    return out
+
+
+FACTORY = build(name="OpenDesk", grid=(3, 5), keys=("direct", [2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 14, 18, 19, 20]))
+
+# Output of Descriptor::to_bytes in Rust for the same descriptors (see crates/opendesk-device).
+GOLDEN = {
+    "factory": ("4F44012601084F70656E4465736B02010103020305040F02030405060708090A0F100E12131408020100", FACTORY),
+    "matrix": (
+        "4F44012001064D6174726978020101030202030508020203040506070808050201090A00",
+        build(name="Matrix", grid=(2, 3), keys=("matrix", 2, [4, 5], [6, 7, 8]), pages=2,
+              indicator=("leds", [9, 10], False)),
+    ),
+    "oled": (
+        "4F4401320109576865656C2050616402010103020102040204050604060708000702120007021301080203030904023C02030A020901",
+        build(name="Wheel Pad", grid=(1, 2), keys=("direct", [4, 5]), encoders=[(6, 7, 8, 0)],
+              sliders=[(18, 0), (19, 1)], pages=3, indicator=("screen",), screen=(2, 0x3C, 2, 3), buzzer=(9, 1)),
+    ),
+    "lcdpar_strip": (
+        "4F4401260108 4C6364204465636B020101030201020402040508040202060409090510020708090A0E0F".replace(" ", ""),
+        build(name="Lcd Deck", grid=(1, 2), keys=("direct", [4, 5]), pages=2, indicator=("strip", 6, 4),
+              screen=(5, 16, 2, 7, 8, 9, 10, 14, 15)),
+    ),
+}

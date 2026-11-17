@@ -1,0 +1,152 @@
+# Notes on `docs/PROTOCOL-v2.md` from the Pico firmware
+
+Deviations, interpretations and open questions found while implementing the spec for the RP2040 (Arduino-Pico 6.3.2,
+Adafruit TinyUSB). Nothing in the spec file was changed. The Pro Micro notes (`firmware/promicro/SPEC-NOTES.md`)
+apply here too where they are not repeated; items 1-3 deserve a decision.
+
+## Needs a decision
+
+**1. The core's EEPROM emulation cannot hold 256 actions of 32 bytes.** `EEPROM.begin()` is capped at 4096 bytes (one
+flash sector); 208 bytes of header and descriptor plus 256 x 32 = 8192 bytes of actions do not fit (4096 would hold
+121 actions). The task asked for at least 256, so: the header and the 192 byte descriptor area use the core's
+EEPROM emulation as asked, and the **actions live in two more flash sectors (8 KB) directly below the EEPROM
+sector**, handled by the firmware itself (RAM image, `flash_range_erase`/`flash_range_program`, same interrupt and
+second core handling as the core's own `commit()`). `slots` is the constant 256 (like the Pro Micro's constant 34), the
+descriptor area is reserved at the full 192 bytes, so a descriptor change never moves the actions. Consequence for
+the sketch: the last 12 KB of flash (below the core's 4 KB EEPROM sector) belong to the firmware's data. That is
+free space on a 2 MB Pico with a 112 KB sketch. If somebody builds with a filesystem size selected in the Arduino
+menu, the action area moves to the start of that filesystem region instead (so it never overlaps a LittleFS image,
+but also never overlaps the sketch) and the stored actions are lost once when the option is changed.
+
+**2. `W <i> <hex>` is acknowledged before it is in flash.** The spec says "Stored immediately". Erasing and
+programming a flash sector takes about 60 ms with interrupts off and the other core parked, and the app writes slots
+back to back, so each `W` updates the RAM image, answers `OK` and marks the sector dirty. The sector is written
+300 ms after the last change (`ACT_FLUSH_IDLE_MS`), before any reboot (`CC`, `CZ`), and `Z` writes before it answers.
+Unplugging the board within 300 ms of the last `W` loses that write. While a sector is written (about 60 ms, at most
+twice in a row), scanning, USB and serial are paused, and encoder steps in that window are lost; it only happens when
+the host has just finished configuring. If this is not acceptable for the app, the alternative is a flash write per
+`W` (`#define ACT_FLUSH_IDLE_MS 0` flushes at the next loop pass, still after the reply) at the cost of that pause
+for every single action.
+
+**3. Rust `Deck::read_descriptor` fails for descriptors of 32, 64, 96, 128 or 160 bytes** (same as Pro Micro note 1):
+the empty last chunk `C 96 ` is trimmed to `C 96` and no longer matches the prefix. Fix: stop at `4 + blob[3]` bytes.
+This firmware sends `C <off> ` (spec literal) for a read at or past the end.
+
+## What the app side (`descriptor.rs`) could mirror for `Chip::Pico`
+
+The firmware answers `ERR <why>` to `CC` in these cases that `Descriptor::check` does not catch today:
+
+| Reason | Rule |
+|---|---|
+| `i2c pins` | a screen's `sda`/`scl` must be a hardware I2C pair on legal pins: SCL = SDA + 1 and SDA one of GP0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 26 (GP22/GP23 does not work: GP23 is not usable). Both left at 0xFF mean GP4/GP5 |
+| `dup pin` | TFT screens also use **GP18 (SCK) and GP19 (MOSI)** (fixed SPI0 pins; the descriptor has no SPI pin params), so those two count as claimed |
+| `tft pin` | a TFT needs `cs` and `dc` (rst and backlight may be 0xFF) |
+| `tft size` | TFT width and height between 64 and 480 |
+| `strip` | at most 64 pixels (the Pro Micro: 16) |
+| `keys` | matrix with `rows + cols > 26` or more than 64 keys |
+| `slots` | `pages * (keys + 2*encoders) > 256` (`slots_available` should be `Some(256)` for a Pico) |
+| `slider pin` | sliders only on GP26-28 (so at most 3 sliders; the 4th is `dup pin`) |
+
+`Chip::Pico::pins()` (0-22, 26-28) is identical to what the firmware accepts.
+
+## Interpretations (implemented, please confirm)
+
+4. **USB identity.** VID `0x2E8A` (in `KNOWN_VIDS` already, no change needed in the app), PID `0xDE5C`, a **test PID
+   nobody allocated**, product and manufacturer `OpenDesk`, serial number from the chip id. Set at run time
+   (`TinyUSBDevice.setID`, then detach/attach so the host sees the final descriptors), not through board menu
+   properties. `packaging/linux/70-opendesk.rules` only lists `1b4f:9206`; a `2e8a:de5c` line is needed for Linux.
+5. **Keyboard is NKRO only, no boot protocol.** One report: 8 modifier bits and a bitmap of the usages 0x00-0xDF
+   (28 bytes). Any number of keys at once, and no 6KRO report exists. The price: a BIOS/UEFI menu or a bootloader that
+   only understands the boot keyboard protocol will not see the keys (the Pro Micro firmware has the same limit with
+   HID-Project's NKRO). A type 1 action with a usage above 0xE7 is ignored.
+6. **Consumer control:** four 16 bit usages at once; a usage above 0x3FF is ignored (every usage of the
+   media keys is below it).
+7. **HID reports are queued** (64 reports, coalescing when the host does not poll) and sent from `loop()` whenever the
+   endpoint is free. Order is exact: a type 1/2 action on an encoder detent queues press then release without waiting
+   (the Pro Micro sleeps 2 ms between them). If the host has not configured the device, nothing is sent and the state is
+   re-sent when it does.
+8. **Type text (slot type 3) is typed asynchronously**, one character per 2 or more USB frames, from a 256 character
+   queue, US layout; characters outside 0x20-0x7E are skipped. Releasing the key does not interrupt it.
+9. **Encoders** use the Pro Micro's decoder unchanged, sampled by a 1 kHz repeating timer interrupt (`gpio_get_all()`,
+   all encoders in one read). Same direction convention and flags (see Pro Micro notes 5 and 6). The interrupt cannot
+   run while flash is being written (see item 2).
+10. **Sliders:** 12 bit ADC reading shifted to 10 bits, then the Pro Micro's filter (1/4 low pass, dead band 3,
+    ends snapped, 50 events per second in total). The RP2040 ADC is noisier than the AVR's: a slider can jitter by
+    one or two counts and 0/1023 may need a little travel. Pins GP26-28.
+11. **Core 1 owns all screens and the strip.** Core 0 puts operations into a 64 entry lock free queue; if it is
+    full for more than 2 ms the operation is dropped (a host that floods `TW` faster than the screen can draw loses
+    rows, but input scanning never waits for more than those 2 ms). `OK` for `TC`/`TW`/`TB`/`TL` therefore means
+    "accepted", not "drawn". A screen that does not answer at boot (I2C NACK) is left alone for the session; the
+    commands are still acknowledged.
+12. **Screens advertised** (`screens=1,2,3,4,5,6,7,8`, only 1-5 without the TFT libraries): 1-3 OLED and 4-5 HD44780 with own
+    drivers (same as the Pro Micro, now over the Wire library on the pins the descriptor names), 6-8 TFT through
+    Adafruit GFX. Text is 8x8 cells with the 5x7 font; `cols`/`rows` of a TFT are width/8 and height/8 **after rotation**
+    (240x320 gives 30x40, rotated 40x30), capped at 60. Hence a 240x320 screen shows tiny text: that is the price
+    of identical cell grids on every screen. Details:
+    - ST7789 is initialised with the descriptor's width and height (`init(w, h)`; 240x240, 240x320 and 135x240 are known to the library),
+      ILI9341 with `begin()`, ST7735 with `initR(INITR_BLACKTAB)`: green/red tab ST7735 panels may show a shifted image.
+    - TFTs use SPI0 default pins GP18/GP19 at the library's default clock; `rst` or `backlight` 0xFF means none.
+      The backlight pin is switched on at boot and `TL` sets it with PWM (`analogWrite`); keep it off the PWM slice of the buzzer.
+    - `TB` draws an outlined bar (OLED: pixels; TFT: outline and green fill; LCD: block characters and `-`).
+    - `TL`: OLED contrast, I2C LCD backlight on/off, TFT backlight PWM, WS2812 brightness; the parallel LCD ignores it
+      (`OK`).
+13. **I2C:** the screen's `sda`/`scl` are honoured (400 kHz for OLEDs, 100 kHz for the PCF8574 backpack). They must be a
+    pair of one hardware I2C block (see the table above), otherwise `ERR i2c pins`; the block (I2C0 or I2C1) follows from
+    the pins. Left at 0xFF/0xFF: GP4/GP5.
+14. **WS2812** is driven by a PIO state machine (the usual 800 kHz program), one lit pixel in a dim teal scaled by `TL`,
+    up to 64 pixels. It uses one state machine and a few instruction slots of `pio0` or `pio1`.
+15. **Buzzer:** `tone()` from the core; `BZ` returns `OK` at once, frequency clamped to 31-20000 Hz, at most 2000 ms.
+    Beep on page change is 2000 Hz for 30 ms.
+16. **`id`** is a 32 bit FNV-1a hash of the chip's 64 bit unique id (`pico_get_unique_board_id`, the flash chip's id),
+    the same after every reboot and reflash. Two Picos virtually never collide. The USB serial number is the full id.
+17. **`Z`** zeroes all 32 bytes of every slot (RAM is cheap; the Pro Micro only cleared 5 bytes of each), then sets the
+    first 12 keys of page 0 to F13..F24, and writes to flash before answering.
+18. **Factory descriptor** is byte for byte `Descriptor::factory_promicro()` (CRC 242), so `CZ` gives the same layout on
+    both chips: the pin numbers are read as GPIO numbers (GP2-GP10, GP14-GP16, GP18-GP20).
+19. **Lines** of up to 639 bytes are accepted (`ERR long` beyond); the spec says 600. Replies are built in a 256 byte
+    buffer and sent only if the whole line fits in the USB FIFO, otherwise dropped, and the firmware stays silent until
+    the host has drained the FIFO (no half lines, no waiting). Events need DTR high; replies are always attempted.
+20. **Reboot after `CC`/`CZ`** is `rp2040.reboot()` (watchdog) after detaching USB; the board is back and enumerated in
+    about 1-2 seconds. The reply `OK` is sent first and given 60 ms to leave the FIFO.
+21. **Page changes, roles, `TN`, matrix diode modes, debounce, slot types, event ordering** are exactly as in the Pro Micro
+    firmware (its notes 4, 8, 11, 15, 18, 19). A page change releases held keys and sets the indicator; a `PS` reply and the `P` event have the
+    same form.
+22. **Power loss** during a descriptor commit leaves the old descriptor, none (the built in default) or the new one:
+    the length is zeroed, the blob and CRC written, and the whole EEPROM sector committed at once; a torn sector
+    makes the next boot re-format the storage (factory descriptor and **factory action map**, because the magic number
+    is gone too). A power cut in the middle of an action sector write corrupts up to 128 actions of that sector (they read
+    back as garbage, mostly type 0 = none after a clean erase). Both need a power cut within a 60 ms window.
+23. **Pico W, Pico 2:** not built. The pins and ADC are the same on a Pico W (the LED is on the radio chip), but its FQBN is
+    `rpipicow`, and RP2350 boards need `rpipico2`; the sketch uses nothing RP2040 specific except `chip=rp2040` and the
+    flash layout.
+
+## Things in the spec that cannot be done on the Pico as written
+
+- **"CDC serial at 115200 baud (ignored on Pico)"** is true, with one trap: the TinyUSB stack reboots the Pico into
+  BOOTSEL when a host opens the port at 1200 baud. OpenDesk never does, but a generic serial monitor or a port
+  scanner that uses 1200 baud will.
+- **"Stored immediately"** (`W`) is relaxed, see item 2.
+- **"The Pro Micro build id is random, the Pico's comes from the chip"**: no problem; the descriptor's `name` is the only
+  per-user value.
+- Nothing else in the spec is impossible on the Pico. 64 keys are possible (the Pro Micro cannot, its 34 stored actions
+  limit it), at 4 pages of 64 inputs or fewer.
+
+## Not verified without hardware
+
+Compiled with arduino-cli (arduino-pico 6.3.2, Adafruit GFX 1.13.0, ST7735 and ST7789 1.12.0, ILI9341 1.7.0: no warnings from this
+code) and tested on a PC only; never run on a board. Specifically unverified:
+
+- USB enumeration of the composite device after the detach/attach at start-up, Windows/macOS/Linux behaviour of the 224 bit
+  NKRO keyboard report, the consumer report, `Serial.dtr()`, the output guard with a stalled host.
+- The flash writes (`flash_range_erase`/`program` with core 1 parked, from `loop()`), the first-boot format, the reboot
+  after `CC`, reading the action area through the XIP window.
+- All screen drivers on real hardware: OLED and LCD init sequences (ported from the Pro Micro code, itself written from
+  datasheets), the TFT libraries on core 1, I2C pin selection through `Wire`/`Wire1`.
+- The PIO WS2812 program (the stock pico-sdk program words) and `tone()` on a chosen GPIO.
+- The encoder decoder on real encoders (simulated in Python for the Pro Micro), matrix scanning with real diodes, ADC noise.
+
+What was verified: the sketch compiles with and without `-DOD_NO_TFT` (112,340 B flash / 33,548 B RAM and 101,408 B / 33,080 B);
+`config.h` is compiled on a PC and checked against the bytes the Rust crate produces and 80+ good and bad descriptors
+(`tests/host/run_host_tests.py`, including the Pico pin set, I2C pairs, TFT pins and the 256 action limit);
+`tests/test_protocol.py --selftest` and `--mock --reconfigure` run green (129 checks against a software model of the
+protocol: the test script itself has not yet talked to a real board).

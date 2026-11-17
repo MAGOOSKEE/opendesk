@@ -126,10 +126,36 @@ jobs:
           path: build/out/*.hex
           if-no-files-found: error
 
+  pico:
+    name: Firmware (Pico)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Firmware tests that need no board
+        run: |
+          python3 firmware/pico/tests/test_protocol.py --selftest
+          python3 firmware/pico/tests/test_protocol.py --mock --reconfigure
+          python3 firmware/pico/tests/host/run_host_tests.py
+      - name: Compile
+        run: |
+          URL=https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+          arduino-cli core update-index --additional-urls "$URL"
+          arduino-cli core install rp2040:rp2040 --additional-urls "$URL"
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ST7735 and ST7789 Library" "Adafruit ILI9341"
+          arduino-cli compile --fqbn rp2040:rp2040:rpipico:usbstack=tinyusb --output-dir build/pico firmware/pico
+          mkdir -p build/out
+          cp build/pico/pico.ino.uf2 build/out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-pico
+          path: build/out/*.uf2
+          if-no-files-found: error
+
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, macos, firmware]
+    needs: [windows, linux, macos, firmware, pico]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

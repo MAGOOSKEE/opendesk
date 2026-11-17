@@ -276,9 +276,12 @@ impl App {
         // A key that launches something shows that application's own icon (or a globe for a web address).
         if matches!(action, Action::App) && pc.kind == "launch" && !pc.arg.trim().is_empty() {
             match appicon::cached_resolve(&pc.arg) {
-                appicon::Target::Path(_) => {
+                appicon::Target::Path(p) => {
                     if let Some(name) = appicon::icon_for(&pc.arg) {
                         return Some(icons::IconSpec::new(&name, "FFFFFF"));
+                    }
+                    if p.is_dir() {
+                        return Some(icons::IconSpec::new("folder", "FFFFFF"));
                     }
                 }
                 appicon::Target::Url(_) => return Some(icons::IconSpec::new("public", "FFFFFF")),

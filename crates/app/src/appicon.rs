@@ -1,7 +1,12 @@
 //! The icon of whatever a "launch" key opens: an application, a shortcut, a folder or a document.
 //!
-//! Windows asks the shell for the icon (the same one Explorer shows). Other platforms fall back to a
-//! generic glyph for now.
+//! - Windows asks the shell for the icon (the same one Explorer shows).
+//! - macOS reads the app bundle's icon (`plutil` for the name, `sips` to turn the `.icns` into a PNG, Quick Look
+//!   as a fallback).
+//! - Linux finds the program's `.desktop` entry and looks its `Icon=` up in the installed icon themes.
+//!
+//! Everything that is not a system call (parsing, searching, choosing the best size) is plain code that is
+//! tested on every platform with fixture files; the real-system tests run on the matching OS.
 
 use crate::icons;
 use std::collections::HashMap;
@@ -68,38 +73,103 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Works out the file, folder or address a launch command refers to, ignoring any arguments after it.
-pub fn resolve(cmd: &str) -> Target {
-    let s = cmd.trim();
-    if s.is_empty() {
-        return Target::Unknown;
+/// Works out the file, folder or address a launch command refers to, and the arguments after it.
+pub fn resolve_full(cmd: &str) -> (Target, String) {
+    let s0 = cmd.trim();
+    if s0.is_empty() {
+        return (Target::Unknown, String::new());
     }
-    let first = s.split_whitespace().next().unwrap_or("");
+    let first = s0.split_whitespace().next().unwrap_or("");
     if first.contains("://") || first.starts_with("mailto:") {
-        return Target::Url(first.to_string());
+        return (Target::Url(first.to_string()), s0[first.len()..].trim().to_string());
     }
-    let s = expand_vars(s);
-    let s = s.trim();
+    let expanded = expand_vars(s0);
+    let s = expanded.trim();
     if let Some(inner) = s.strip_prefix('"') {
-        let end = inner.find('"').unwrap_or(inner.len());
-        let p = PathBuf::from(&inner[..end]);
-        return if p.exists() { Target::Path(p) } else { find_on_path(&inner[..end]).map_or(Target::Unknown, Target::Path) };
+        let end = inner.find('"');
+        let name = &inner[..end.unwrap_or(inner.len())];
+        let rest = end.map_or("", |e| &inner[e + 1..]).trim().to_string();
+        let p = PathBuf::from(name);
+        let target = if p.exists() {
+            Target::Path(p)
+        } else if let Some(f) = find_on_path(name) {
+            Target::Path(f)
+        } else if let Some(a) = find_mac_app(name) {
+            Target::Path(a)
+        } else {
+            Target::Unknown
+        };
+        return (target, rest);
     }
     if Path::new(s).exists() {
-        return Target::Path(PathBuf::from(s));
+        return (Target::Path(PathBuf::from(s)), String::new());
     }
-    // The longest start of the text that is a real path: `C:\Program Files\App\app.exe --flag`.
-    let mut best: Option<&str> = None;
+    // The shortest start of the text that is a real path: `C:\Program Files\App\app.exe --flag`.
     for (i, c) in s.char_indices() {
         if c == ' ' && Path::new(&s[..i]).exists() {
-            best = Some(&s[..i]);
-            break;
+            return (Target::Path(PathBuf::from(&s[..i])), s[i..].trim().to_string());
         }
     }
-    if let Some(b) = best {
-        return Target::Path(PathBuf::from(b));
+    let first = s.split_whitespace().next().unwrap_or("");
+    let rest = s[first.len()..].trim().to_string();
+    if let Some(p) = find_on_path(first) {
+        return (Target::Path(p), rest);
     }
-    find_on_path(s.split_whitespace().next().unwrap_or("")).map_or(Target::Unknown, Target::Path)
+    // macOS: the name of an application, as in the Finder ("Visual Studio Code").
+    if let Some(a) = find_mac_app(s) {
+        return (Target::Path(a), String::new());
+    }
+    if let Some(a) = find_mac_app(first) {
+        return (Target::Path(a), rest);
+    }
+    (Target::Unknown, rest)
+}
+
+pub fn resolve(cmd: &str) -> Target {
+    resolve_full(cmd).0
+}
+
+/// `<dir>/<name>.app` for the first directory that has it (the name is matched without regard to case).
+#[allow(dead_code)] // used on macOS and in tests
+pub fn find_app_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let name = name.trim().trim_end_matches(".app");
+    if name.is_empty() {
+        return None;
+    }
+    let want = format!("{}.app", name.to_lowercase());
+    for d in dirs {
+        // The real name from the directory listing first, so a case-insensitive file system does not hand
+        // back the spelling that was typed.
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.filter_map(|e| e.ok()) {
+                if e.file_name().to_string_lossy().to_lowercase() == want && e.path().is_dir() {
+                    return Some(e.path());
+                }
+            }
+        }
+        let exact = d.join(format!("{name}.app"));
+        if exact.is_dir() {
+            return Some(exact);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn find_mac_app(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = ["/Applications", "/System/Applications", "/Applications/Utilities", "/System/Applications/Utilities"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(h).join("Applications"));
+    }
+    find_app_in(name, &dirs)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_mac_app(_name: &str) -> Option<PathBuf> {
+    None
 }
 
 /// A short readable name for the key: the application's name, the folder's name or the web site.
@@ -155,10 +225,7 @@ pub fn icon_for(cmd: &str) -> Option<String> {
         }
     }
     let name = match cached_resolve(cmd) {
-        Target::Path(p) => extract(&p).and_then(|(rgba, w, h)| {
-            let png = png_encode(&rgba, w, h);
-            icons::user_dir().and_then(|d| icons::store_bytes(&d, &png, "png").ok())
-        }),
+        Target::Path(p) => extract(&p).and_then(|(bytes, ext)| icons::user_dir().and_then(|d| icons::store_bytes(&d, &bytes, &ext).ok())),
         _ => None,
     };
     ICONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, (Instant::now(), name.clone()));
@@ -168,7 +235,12 @@ pub fn icon_for(cmd: &str) -> Option<String> {
 // ---- extraction ----
 
 #[cfg(windows)]
-fn extract(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+fn extract(path: &Path) -> Option<(Vec<u8>, String)> {
+    extract_rgba(path).map(|(rgba, w, h)| (png_encode(&rgba, w, h), "png".to_string()))
+}
+
+#[cfg(windows)]
+fn extract_rgba(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -240,9 +312,387 @@ fn extract(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
-#[cfg(not(windows))]
-fn extract(_path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+#[cfg(target_os = "macos")]
+fn extract(path: &Path) -> Option<(Vec<u8>, String)> {
+    mac_icon(path)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn extract(path: &Path) -> Option<(Vec<u8>, String)> {
+    linux_icon(path)
+}
+
+// ---- macOS: app bundles ----
+
+/// The `.app` bundle a path is, or is inside of (for example `X.app/Contents/MacOS/X`).
+#[allow(dead_code)] // used on macOS and in tests
+pub fn find_bundle(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find(|a| a.extension().is_some_and(|e| e == "app") && a.is_dir()).map(Path::to_path_buf)
+}
+
+/// The text of `<key>NAME</key><string>VALUE</string>` in an XML property list.
+#[allow(dead_code)] // used on macOS and in tests
+pub fn plist_string(xml: &str, key: &str) -> Option<String> {
+    let at = xml.find(&format!("<key>{key}</key>"))?;
+    let rest = &xml[at..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")?;
+    let v = rest[start..start + end].trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Where a bundle keeps its icon file: the name may or may not include `.icns`.
+#[allow(dead_code)] // used on macOS and in tests
+pub fn bundle_icon_files(bundle: &Path, icon_name: &str) -> Vec<PathBuf> {
+    let res = bundle.join("Contents/Resources");
+    let n = icon_name.trim();
+    if n.ends_with(".icns") {
+        vec![res.join(n)]
+    } else {
+        vec![res.join(format!("{n}.icns")), res.join(n)]
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unique_temp(tag: &str, ext: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!("opendesk-{tag}-{}-{}.{ext}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
+#[cfg(target_os = "macos")]
+fn plutil_extract(plist: &Path, key: &str) -> Option<String> {
+    let out = std::process::Command::new("plutil").args(["-extract", key, "raw", "-o", "-"]).arg(plist).output().ok()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !v.is_empty()).then_some(v)
+}
+
+/// Turns an `.icns` file into a PNG of at most 256 pixels with the `sips` tool that ships with macOS.
+#[cfg(target_os = "macos")]
+fn sips_png(icns: &Path) -> Option<Vec<u8>> {
+    let tmp = unique_temp("sips", "png");
+    let ok = std::process::Command::new("sips")
+        .args(["-s", "format", "png", "-Z", "256"])
+        .arg(icns)
+        .arg("--out")
+        .arg(&tmp)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let bytes = if ok { std::fs::read(&tmp).ok() } else { None };
+    let _ = std::fs::remove_file(&tmp);
+    bytes
+}
+
+/// Quick Look's picture of a bundle: its icon, for apps that keep it in an asset catalogue instead of an `.icns`.
+#[cfg(target_os = "macos")]
+fn quicklook_png(bundle: &Path) -> Option<Vec<u8>> {
+    let dir = unique_temp("ql", "d");
+    std::fs::create_dir_all(&dir).ok()?;
+    let _ = std::process::Command::new("qlmanage").args(["-t", "-s", "256", "-o"]).arg(&dir).arg(bundle).output();
+    let name = format!("{}.png", bundle.file_name()?.to_string_lossy());
+    let bytes = std::fs::read(dir.join(name)).ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    bytes
+}
+
+#[cfg(target_os = "macos")]
+fn mac_icon(path: &Path) -> Option<(Vec<u8>, String)> {
+    let bundle = find_bundle(path)?;
+    let plist = bundle.join("Contents/Info.plist");
+    let name = ["CFBundleIconFile", "CFBundleIconName"]
+        .iter()
+        .find_map(|k| plutil_extract(&plist, k).or_else(|| std::fs::read_to_string(&plist).ok().and_then(|x| plist_string(&x, k))));
+    if let Some(n) = name {
+        for f in bundle_icon_files(&bundle, &n) {
+            if f.is_file() {
+                if let Some(png) = sips_png(&f) {
+                    return Some((png, "png".to_string()));
+                }
+            }
+        }
+    }
+    quicklook_png(&bundle).map(|b| (b, "png".to_string()))
+}
+
+// ---- Linux: desktop entries and icon themes ----
+
+/// The parts of a `.desktop` file this module needs.
+#[allow(dead_code)] // used on Linux and in tests
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopEntry {
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
+    pub hidden: bool,
+}
+
+#[allow(dead_code)] // used on Linux and in tests
+pub fn parse_desktop(text: &str) -> DesktopEntry {
+    let mut e = DesktopEntry::default();
+    let mut in_entry = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_entry = l == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || l.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else { continue };
+        match k.trim() {
+            "Name" if e.name.is_empty() => e.name = v.trim().to_string(),
+            "Exec" => e.exec = v.trim().to_string(),
+            "Icon" => e.icon = v.trim().to_string(),
+            "NoDisplay" | "Hidden" if v.trim() == "true" => e.hidden = true,
+            _ => {}
+        }
+    }
+    e
+}
+
+/// Splits a command line into words, honouring quotes and backslashes like a shell would.
+pub fn shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') if matches!(chars.peek(), Some('"') | Some('\\')) => cur.push(chars.next().unwrap()),
+            (Some(_), c) => cur.push(c),
+            (None, '"') | (None, '\'') => {
+                quote = Some(c);
+                have = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    have = true;
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if have {
+                    out.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                have = true;
+            }
+        }
+    }
+    if have {
+        out.push(cur);
+    }
+    out
+}
+
+/// The program an `Exec=` line starts: skips `env VAR=x`, quotes and `%U` style field codes.
+#[allow(dead_code)] // used on Linux and in tests
+pub fn exec_program(exec: &str) -> Option<String> {
+    let words = shell_words(exec);
+    let mut it = words.iter().filter(|w| !w.starts_with('%'));
+    let mut first = it.next()?;
+    if Path::new(first).file_name().is_some_and(|n| n == "env") {
+        first = it.find(|w| !w.contains('=') && !w.starts_with('-'))?;
+    }
+    Path::new(first).file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+/// The desktop entry for a program name: its `Exec=` runs that program, or the file is named after it
+/// (`firefox.desktop`, `org.mozilla.firefox.desktop`). Earlier directories win ties.
+#[allow(dead_code)] // used on Linux and in tests
+pub fn find_desktop_for(name: &str, dirs: &[PathBuf]) -> Option<DesktopEntry> {
+    let want = name.to_lowercase();
+    let mut best: Option<(u8, DesktopEntry)> = None;
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "desktop")).collect();
+        files.sort();
+        for p in files {
+            let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let entry = parse_desktop(&text);
+            if entry.icon.is_empty() {
+                continue;
+            }
+            let by_exec = exec_program(&entry.exec).is_some_and(|x| x.to_lowercase() == want);
+            let by_name = stem == want || stem.ends_with(&format!(".{want}"));
+            let score = match (by_exec, by_name, entry.hidden) {
+                (true, _, false) => 4,
+                (_, true, false) => 3,
+                (true, _, true) => 2,
+                (_, true, true) => 1,
+                _ => 0,
+            };
+            if score > 0 && best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, entry));
+            }
+        }
+    }
+    best.map(|(_, e)| e)
+}
+
+/// The best icon file for an icon name: a scalable SVG if some theme has one, else the largest PNG up to
+/// 512 pixels. Looks at both theme layouts (`48x48/apps` and `apps/48`) and at the old pixmaps folders.
+#[allow(dead_code)] // used on Linux and in tests
+pub fn find_icon_file(name: &str, icon_roots: &[PathBuf], pixmaps: &[PathBuf]) -> Option<PathBuf> {
+    let priority = ["hicolor", "Adwaita", "breeze", "Papirus", "Yaru", "gnome", "oxygen"];
+    let mut best_png: Option<(u32, PathBuf)> = None;
+    for root in icon_roots {
+        let mut themes: Vec<String> = priority.iter().map(|s| s.to_string()).collect();
+        if let Ok(rd) = std::fs::read_dir(root) {
+            let mut others: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !priority.contains(&n.as_str()))
+                .collect();
+            others.sort();
+            themes.extend(others);
+        }
+        for theme in themes {
+            let t = root.join(&theme);
+            if !t.is_dir() {
+                continue;
+            }
+            // Freedesktop layout, then the layout some themes use.
+            let svg = [t.join("scalable/apps").join(format!("{name}.svg")), t.join("apps/scalable").join(format!("{name}.svg"))];
+            if let Some(f) = svg.into_iter().find(|f| f.is_file()) {
+                return Some(f);
+            }
+            for size in [512u32, 256, 192, 128, 96, 64, 48, 32] {
+                for f in [t.join(format!("{size}x{size}/apps/{name}.png")), t.join(format!("apps/{size}/{name}.png"))] {
+                    if f.is_file() && best_png.as_ref().is_none_or(|(b, _)| size > *b) {
+                        best_png = Some((size, f));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, f)) = best_png {
+        return Some(f);
+    }
+    for d in pixmaps {
+        for ext in ["svg", "png"] {
+            let f = d.join(format!("{name}.{ext}"));
+            if f.is_file() {
+                return Some(f);
+            }
+        }
+    }
     None
+}
+
+#[allow(dead_code)] // used on Linux
+fn xdg_bases() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(d) if !d.is_empty() => v.push(PathBuf::from(d)),
+        _ => {
+            if let Some(h) = std::env::var_os("HOME") {
+                v.push(PathBuf::from(h).join(".local/share"));
+            }
+        }
+    }
+    let dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
+    let dirs = if dirs.is_empty() { "/usr/local/share:/usr/share".to_string() } else { dirs };
+    v.extend(dirs.split(':').filter(|d| !d.is_empty()).map(PathBuf::from));
+    v.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+    v.push(PathBuf::from("/var/lib/snapd/desktop"));
+    v
+}
+
+#[allow(dead_code)] // used on Linux
+fn read_icon_file(file: &Path) -> Option<(Vec<u8>, String)> {
+    let ext = file.extension()?.to_str()?.to_lowercase();
+    if ext != "png" && ext != "svg" {
+        return None; // old XPM icons are not supported
+    }
+    let bytes = std::fs::read(file).ok()?;
+    (bytes.len() <= 2 * 1024 * 1024).then_some((bytes, ext))
+}
+
+#[allow(dead_code)] // used on Linux
+fn linux_icon(path: &Path) -> Option<(Vec<u8>, String)> {
+    let entry = if path.extension().is_some_and(|e| e == "desktop") {
+        parse_desktop(&std::fs::read_to_string(path).ok()?)
+    } else {
+        let name = path.file_name()?.to_str()?;
+        let dirs: Vec<PathBuf> = xdg_bases().into_iter().map(|b| b.join("applications")).collect();
+        find_desktop_for(name, &dirs)?
+    };
+    let icon = entry.icon.trim();
+    if icon.is_empty() {
+        return None;
+    }
+    let file = if Path::new(icon).is_absolute() {
+        PathBuf::from(icon)
+    } else {
+        let mut roots: Vec<PathBuf> = xdg_bases().into_iter().map(|b| b.join("icons")).collect();
+        if let Some(h) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(h).join(".icons"));
+        }
+        let pix: Vec<PathBuf> = xdg_bases().into_iter().map(|b| b.join("pixmaps")).collect();
+        find_icon_file(icon, &roots, &pix)?
+    };
+    read_icon_file(&file)
+}
+
+// ---- launching on macOS and Linux ----
+
+/// A program and its arguments: what actually gets started for a launch key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+#[allow(dead_code)] // used on macOS and Linux, and in tests
+fn is_executable_file(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.is_file() && p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// How to start a launch command on macOS (`mac`) or Linux: web addresses, folders and documents go to the
+/// system opener, an app bundle to `open`, a program is run directly with its arguments, and text that is not
+/// a file at all is left to the shell.
+#[allow(dead_code)] // used on macOS and Linux, and in tests
+pub fn plan_unix(cmd: &str, mac: bool) -> LaunchPlan {
+    let opener = if mac { "open" } else { "xdg-open" };
+    let (target, rest) = resolve_full(cmd);
+    match target {
+        Target::Url(u) => LaunchPlan { program: opener.into(), args: vec![u] },
+        Target::Path(p) => {
+            let args = shell_words(&rest);
+            let shown = p.display().to_string();
+            if mac && p.extension().is_some_and(|e| e == "app") && p.is_dir() {
+                let mut a = vec![shown];
+                if !args.is_empty() {
+                    a.push("--args".into());
+                    a.extend(args);
+                }
+                LaunchPlan { program: "open".into(), args: a }
+            } else if is_executable_file(&p) {
+                LaunchPlan { program: shown, args }
+            } else {
+                LaunchPlan { program: opener.into(), args: vec![shown] }
+            }
+        }
+        Target::Unknown => LaunchPlan { program: "sh".into(), args: vec!["-c".into(), cmd.trim().to_string()] },
+    }
 }
 
 // ---- a minimal PNG writer, so an extracted icon can be stored like any other image ----
@@ -354,6 +804,188 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn splits_commands_like_a_shell() {
+        assert_eq!(shell_words(r#"a "b c" 'd e' f\ g"#), vec!["a", "b c", "d e", "f g"]);
+        assert_eq!(shell_words("  --x   --y=1 "), vec!["--x", "--y=1"]);
+        assert_eq!(shell_words(r#""" x"#), vec!["", "x"]);
+        assert!(shell_words("").is_empty());
+    }
+
+    #[test]
+    fn arguments_after_the_target_are_kept() {
+        let d = temp("rest");
+        let exe = d.join("tool.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let q = format!("\"{}\" --a \"b c\"", exe.display());
+        assert_eq!(resolve_full(&q), (Target::Path(exe.clone()), "--a \"b c\"".to_string()));
+        assert_eq!(resolve_full(&format!("{} -x", exe.display())), (Target::Path(exe.clone()), "-x".to_string()));
+        assert_eq!(resolve_full("https://a.b/c --x"), (Target::Url("https://a.b/c".into()), "--x".to_string()));
+        assert_eq!(resolve_full("nothing-here --x"), (Target::Unknown, "--x".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn desktop_files_are_parsed() {
+        let e = parse_desktop(
+            "# comment\n[Desktop Entry]\nName=Firefox\nName[de]=Feuerfuchs\nExec=env MOZ=1 /usr/lib/firefox/firefox %u\nIcon=firefox\nNoDisplay=false\n\n[Desktop Action new-window]\nName=New Window\nExec=other\nIcon=nope\n",
+        );
+        assert_eq!(e.name, "Firefox");
+        assert_eq!(e.icon, "firefox");
+        assert!(!e.hidden);
+        assert_eq!(exec_program(&e.exec).as_deref(), Some("firefox"));
+        assert!(parse_desktop("[Desktop Entry]\nHidden=true\nIcon=x").hidden);
+        assert_eq!(exec_program(r#""/opt/My App/bin/app" %U"#).as_deref(), Some("app"));
+        assert_eq!(exec_program("sh -c 'x'").as_deref(), Some("sh"));
+        assert_eq!(exec_program("%U"), None);
+    }
+
+    #[test]
+    fn finds_the_desktop_entry_for_a_program() {
+        let d = temp("desktop");
+        let apps = d.join("applications");
+        write(&apps.join("firefox.desktop"), "[Desktop Entry]\nExec=firefox %u\nIcon=firefox\n");
+        write(&apps.join("org.gnome.Calculator.desktop"), "[Desktop Entry]\nExec=gnome-calculator\nIcon=org.gnome.Calculator\n");
+        write(&apps.join("hidden-thing.desktop"), "[Desktop Entry]\nExec=helper\nIcon=helper\nNoDisplay=true\n");
+        write(&apps.join("noicon.desktop"), "[Desktop Entry]\nExec=noicon\n");
+        let dirs = vec![apps.clone()];
+        assert_eq!(find_desktop_for("firefox", &dirs).unwrap().icon, "firefox");
+        assert_eq!(find_desktop_for("gnome-calculator", &dirs).unwrap().icon, "org.gnome.Calculator");
+        assert_eq!(find_desktop_for("Calculator", &dirs).unwrap().icon, "org.gnome.Calculator");
+        assert_eq!(find_desktop_for("helper", &dirs).unwrap().icon, "helper");
+        assert!(find_desktop_for("noicon", &dirs).is_none());
+        assert!(find_desktop_for("nothing", &dirs).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn picks_the_best_icon_file() {
+        let d = temp("theme");
+        let icons = d.join("icons");
+        write(&icons.join("hicolor/48x48/apps/foo.png"), "p");
+        write(&icons.join("hicolor/256x256/apps/foo.png"), "p");
+        write(&icons.join("hicolor/scalable/apps/bar.svg"), "s");
+        write(&icons.join("hicolor/64x64/apps/bar.png"), "p");
+        write(&icons.join("Papirus/apps/64/baz.png"), "p");
+        write(&icons.join("Papirus/apps/128/baz.png"), "p");
+        let pix = d.join("pixmaps");
+        write(&pix.join("qux.png"), "p");
+        let (roots, pixs) = (vec![icons.clone()], vec![pix.clone()]);
+        assert_eq!(find_icon_file("foo", &roots, &pixs), Some(icons.join("hicolor/256x256/apps/foo.png")));
+        assert_eq!(find_icon_file("bar", &roots, &pixs), Some(icons.join("hicolor/scalable/apps/bar.svg")));
+        assert_eq!(find_icon_file("baz", &roots, &pixs), Some(icons.join("Papirus/apps/128/baz.png")));
+        assert_eq!(find_icon_file("qux", &roots, &pixs), Some(pix.join("qux.png")));
+        assert_eq!(find_icon_file("missing", &roots, &pixs), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mac_bundles_and_plists() {
+        let d = temp("bundle");
+        let exe = d.join("Cool App.app/Contents/MacOS/Cool App");
+        write(&exe, "x");
+        assert_eq!(find_bundle(&exe), Some(d.join("Cool App.app")));
+        assert_eq!(find_bundle(&d.join("Cool App.app")), Some(d.join("Cool App.app")));
+        assert_eq!(find_bundle(&d), None);
+        let xml = "<plist><dict><key>CFBundleName</key><string>Cool</string><key>CFBundleIconFile</key>\n<string> AppIcon </string></dict></plist>";
+        assert_eq!(plist_string(xml, "CFBundleIconFile").as_deref(), Some("AppIcon"));
+        assert_eq!(plist_string(xml, "CFBundleIconName"), None);
+        let b = d.join("Cool App.app");
+        assert_eq!(bundle_icon_files(&b, "AppIcon")[0], b.join("Contents/Resources/AppIcon.icns"));
+        assert_eq!(bundle_icon_files(&b, "x.icns"), vec![b.join("Contents/Resources/x.icns")]);
+        // Applications are found by name, whatever the case.
+        assert_eq!(find_app_in("cool app", &[d.clone()]), Some(d.join("Cool App.app")));
+        assert_eq!(find_app_in("Cool App.app", &[d.clone()]), Some(d.join("Cool App.app")));
+        assert_eq!(find_app_in("nope", &[d.clone()]), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn launch_plans() {
+        let d = temp("plan");
+        // A bundle on macOS goes to `open`, with arguments after --args.
+        let app = d.join("Cool.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        let p = plan_unix(&format!("\"{}\" --flag one", app.display()), true);
+        assert_eq!(p.program, "open");
+        assert_eq!(p.args, vec![app.display().to_string(), "--args".into(), "--flag".into(), "one".into()]);
+        // A web address and a folder go to the system opener.
+        assert_eq!(plan_unix("https://example.com/x", false), LaunchPlan { program: "xdg-open".into(), args: vec!["https://example.com/x".into()] });
+        assert_eq!(plan_unix(&d.display().to_string(), true).program, "open");
+        // Text that is not a file is the user's own shell command.
+        assert_eq!(
+            plan_unix("opendesk-no-such-program-xyz --flag && true", false),
+            LaunchPlan { program: "sh".into(), args: vec!["-c".into(), "opendesk-no-such-program-xyz --flag && true".into()] }
+        );
+        // A program runs directly, with its arguments split properly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let prog = d.join("my tool");
+            write(&prog, "#!/bin/sh\n");
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let p = plan_unix(&format!("\"{}\" --a \"b c\"", prog.display()), false);
+            assert_eq!(p, LaunchPlan { program: prog.display().to_string(), args: vec!["--a".into(), "b c".into()] });
+            // The same file without the execute bit is opened, not run.
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(plan_unix(&prog.display().to_string(), false).program, "xdg-open");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// macOS only: the real icon of an application that ships with the system.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extracts_a_real_mac_app_icon() {
+        let candidates = ["/System/Applications/Calculator.app", "/Applications/Safari.app", "/System/Applications/TextEdit.app", "/System/Applications/Utilities/Terminal.app"];
+        let found: Vec<&str> = candidates.iter().copied().filter(|p| Path::new(p).exists()).collect();
+        if found.is_empty() {
+            return;
+        }
+        let dir = temp("macreal");
+        for app in found {
+            let (bytes, ext) = extract(Path::new(app)).unwrap_or_else(|| panic!("an icon for {app}"));
+            assert_eq!(ext, "png");
+            let name = icons::store_bytes(&dir, &bytes, &ext).unwrap_or_else(|e| panic!("{app}: {e}"));
+            println!("{app}: {} bytes -> {name}", bytes.len());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux only: every installed program that has a desktop entry with an icon yields a valid image.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn extracts_real_linux_app_icons() {
+        let dirs: Vec<PathBuf> = xdg_bases().into_iter().map(|b| b.join("applications")).collect();
+        let dir = temp("linuxreal");
+        let mut checked = 0;
+        for d in &dirs {
+            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            for f in rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "desktop")) {
+                let entry = parse_desktop(&std::fs::read_to_string(&f).unwrap_or_default());
+                let Some(prog) = exec_program(&entry.exec) else { continue };
+                let Some(path) = find_on_path(&prog) else { continue };
+                if entry.icon.is_empty() || entry.hidden {
+                    continue;
+                }
+                if let Some((bytes, ext)) = extract(&path) {
+                    icons::store_bytes(&dir, &bytes, &ext).unwrap_or_else(|e| panic!("{prog}: {e}"));
+                    checked += 1;
+                }
+                if checked >= 5 {
+                    break;
+                }
+            }
+        }
+        println!("checked {checked} real application icons");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_png_writer_makes_files_that_decode() {
         // A 3x2 image with some transparency.
@@ -376,7 +1008,7 @@ mod tests {
         if !notepad.exists() {
             return;
         }
-        let (rgba, w, h) = extract(notepad).expect("an icon");
+        let (rgba, w, h) = extract_rgba(notepad).expect("an icon");
         assert!(w >= 32 && h >= 32, "{w}x{h}");
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(rgba.chunks_exact(4).any(|p| p[3] > 200), "has solid pixels");

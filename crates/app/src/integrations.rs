@@ -276,7 +276,15 @@ pub fn launch(cmd: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        std::process::Command::new(opener).arg(cmd).spawn().map(|_| ()).map_err(|e| e.to_string())
+        // Programs run with their arguments, app bundles and folders go to the system opener.
+        let plan = crate::appicon::plan_unix(cmd, cfg!(target_os = "macos"));
+        std::process::Command::new(&plan.program)
+            .args(&plan.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not start {}: {e}", plan.program))
     }
 }

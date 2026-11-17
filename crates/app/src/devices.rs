@@ -17,6 +17,10 @@ pub enum Cmd {
     Sound { dev: String, id: u8 },
     /// Screen brightness or backlight, 0 to 255.
     Brightness { dev: String, level: u8 },
+    /// Install the bundled firmware on this deck (it restarts, and is found again once it is back).
+    Flash(String),
+    /// Install it on the one board waiting in its bootloader, which may not run OpenDesk yet.
+    FlashNew,
     /// Draw on a screen for the Media Display role.
     Display { dev: String, ops: Vec<crate::display::Op> },
 }
@@ -70,7 +74,7 @@ fn run(tx: Sender<Msg>, rx: Receiver<Cmd>) {
     let mut last_scan = Instant::now() - Duration::from_secs(10);
 
     loop {
-        if last_scan.elapsed() >= Duration::from_secs(2) {
+        if last_scan.elapsed() >= Duration::from_secs(2) && !crate::flasher::busy() {
             last_scan = Instant::now();
             bad.retain(|_, t| t.elapsed() < Duration::from_secs(20));
             let mut skip: Vec<String> = decks.iter().map(|d| d.port_name.clone()).collect();
@@ -165,6 +169,41 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             let id = dev.clone();
             run_on(decks, &id, tx, move |d| d.factory_reset_descriptor().map(|_| Msg::Rebooting(dev)));
         }
+        Cmd::Flash(dev) => {
+            let Some(pos) = decks.iter().position(|d| d.caps.id == dev) else {
+                let _ = tx.send(Msg::Failed("That deck is not connected.".into()));
+                return;
+            };
+            let Some(busy) = crate::flasher::BusyGuard::new() else {
+                let _ = tx.send(Msg::Failed("A board is already being flashed.".into()));
+                return;
+            };
+            // Let go of the port before the board is restarted.
+            let deck = decks.remove(pos);
+            let (port, chip) = (deck.port_name.clone(), deck.caps.chip_kind());
+            drop(deck);
+            let _ = tx.send(Msg::Disconnected(dev));
+            match chip {
+                Some(chip) => spawn_flash(busy, chip, Some(port), tx.clone()),
+                None => {
+                    let _ = tx.send(Msg::Failed("This board's kind is not known, so its firmware was not touched.".into()));
+                }
+            }
+        }
+        Cmd::FlashNew => {
+            let Some(busy) = crate::flasher::BusyGuard::new() else {
+                let _ = tx.send(Msg::Failed("A board is already being flashed.".into()));
+                return;
+            };
+            match crate::flasher::waiting_board() {
+                Some(chip) => spawn_flash(busy, chip, None, tx.clone()),
+                None => {
+                    let _ = tx.send(Msg::Failed(
+                        "No single board is waiting in bootloader mode. On a Pro Micro double-tap reset; on a Pico hold BOOTSEL while plugging it in.".into(),
+                    ));
+                }
+            }
+        }
         Cmd::Sound { dev, id } => run_quiet(decks, &dev, tx, move |d| d.sound(id)),
         Cmd::Brightness { dev, level } => run_quiet(decks, &dev, tx, move |d| d.brightness(level)),
         Cmd::Display { dev, ops } => {
@@ -193,6 +232,17 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             });
         }
     }
+}
+
+/// Flashes on its own thread (it takes ten seconds or so), reporting to the window as it goes.
+fn spawn_flash(busy: crate::flasher::BusyGuard, chip: opendesk_device::descriptor::Chip, port: Option<String>, tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let mut say = |s: &str| drop(tx.send(Msg::Notice(s.to_string())));
+        match crate::flasher::install(&busy, chip, port.as_deref(), &mut say) {
+            Ok(()) => drop(tx.send(Msg::Notice("Firmware installed. The board restarts and reconnects in a few seconds.".into()))),
+            Err(e) => drop(tx.send(Msg::Failed(format!("Firmware update failed: {e}")))),
+        }
+    });
 }
 
 /// Like `run_on`, but a refusal from the deck is not worth telling the user about (used for the frequent

@@ -8,6 +8,7 @@ mod config;
 mod devices;
 mod discord;
 mod display;
+mod flasher;
 mod icons;
 mod integrations;
 mod keys;
@@ -1718,7 +1719,74 @@ impl App {
     }
 
     /// Redraws the whole Devices page from the selected entry.
+    /// What the Devices page says about the firmware of the selected deck.
+    fn fw_show(&self) {
+        let st = self.st.borrow();
+        let n = self.wiz_entry_count(&st);
+        let sel = st.wiz_sel.min(n.saturating_sub(1));
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        match st.devs.get(sel) {
+            Some(d) => {
+                let current = d.caps.protocol >= 2 && d.caps.sounds;
+                let text = if d.caps.protocol < 2 {
+                    "Original firmware (version 1). Update to name the deck, set up pages, encoders, sliders, screens and lights from this window. Key assignments on the board are reset to the defaults."
+                } else if !current {
+                    "OpenDesk firmware 2. A newer version adds menu sounds, light fill modes, a boot logo and screens without keys."
+                } else {
+                    "OpenDesk firmware 2.1, the version bundled with this app."
+                };
+                b.set_fw_text(format!("{text} Installing restarts the deck and takes about ten seconds.").into());
+                b.set_fw_can(d.caps.chip_kind().is_some());
+                b.set_fw_current(current);
+                b.set_fw_label(if current { "Reinstall firmware" } else { "Update firmware" }.into());
+            }
+            None => {
+                b.set_fw_text("Install OpenDesk firmware on a Pro Micro or Pico. Put the board in its bootloader first: double-tap reset on a Pro Micro, or hold BOOTSEL while plugging in a Pico. Only a board waiting in its bootloader is touched.".into());
+                b.set_fw_can(false);
+                b.set_fw_current(false);
+            }
+        }
+    }
+
+    fn fw_update(&self) {
+        let (dev, name, port) = {
+            let st = self.st.borrow();
+            let n = self.wiz_entry_count(&st);
+            let sel = st.wiz_sel.min(n.saturating_sub(1));
+            let Some(d) = st.devs.get(sel) else { return };
+            (d.id.clone(), st.cfg.display_name(&d.id, &d.caps.name), d.port.clone())
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title("Install firmware")
+            .set_description(format!(
+                "Install OpenDesk firmware {} on \"{name}\" ({port})? The deck restarts. It is only safe to unplug it once it is back.",
+                flasher::BUNDLED
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            let _ = self.cmd.send(Cmd::Flash(dev));
+            self.toast("Starting the firmware update...");
+        }
+    }
+
+    fn fw_new(&self) {
+        let answer = rfd::MessageDialog::new()
+            .set_title("Install firmware on a new board")
+            .set_description(
+                "Install OpenDesk firmware on the board that is waiting in its bootloader?\n\nPro Micro: double-tap its reset button. Pico: hold BOOTSEL while plugging it in.\nOnly that board is touched.",
+            )
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer == rfd::MessageDialogResult::Yes {
+            let _ = self.cmd.send(Cmd::FlashNew);
+            self.toast("Looking for the board...");
+        }
+    }
+
     fn wiz_show(&self) {
+        self.fw_show();
         let ui = self.ui();
         let b = ui.global::<Backend>();
         // Entries row.
@@ -2707,6 +2775,10 @@ fn main() {
         b.on_save(move || a.save());
         let a = app.clone();
         b.on_save_all(move || a.save_all());
+        let a = app.clone();
+        b.on_fw_update(move || a.fw_update());
+        let a = app.clone();
+        b.on_fw_new(move || a.fw_new());
         let a = app.clone();
         b.on_discard_changes(move || a.discard_changes());
         let a = app.clone();

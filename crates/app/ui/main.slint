@@ -216,6 +216,12 @@ export global Backend {
     in property <bool> wiz-is-draft;
     in property <[string]> wiz-write-names;
     in property <int> wiz-write-index;
+    in property <string> fw-text;
+    in property <string> fw-label: "Update firmware";
+    in property <bool> fw-can;
+    in property <bool> fw-current;
+    callback fw-update();
+    callback fw-new();
     callback wiz-select(int);
     callback wiz-new(int);
     callback wiz-delete();
@@ -655,6 +661,24 @@ component Page inherits Rectangle {
         wrap: word-wrap;
     }
     @children
+}
+
+// What firmware a deck runs, and buttons to install the bundled one.
+component FirmwarePanel inherits VerticalLayout {
+    spacing: 8px;
+    Caption { text: "FIRMWARE"; }
+    Text {
+        text: Backend.fw-text;
+        color: Theme.dim;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        if Backend.fw-can: Chip { text: Backend.fw-label; active: !Backend.fw-current; clicked => { Backend.fw-update(); } }
+        Chip { text: "Install on a new board..."; clicked => { Backend.fw-new(); } }
+    }
 }
 
 // A small window that shows a value for a moment, for example the volume after an encoder turned it.
@@ -1651,15 +1675,18 @@ export component MainWindow inherits Window {
                 x: 0px;
                 y: 120px;
                 width: min(parent.width, 600px);
-                height: 120px;
-                Text {
-                    x: 20px;
-                    width: parent.width - 40px;
-                    text: Backend.wiz-note;
-                    color: Theme.dim;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
+                height: 260px;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 16px;
+                    alignment: start;
+                    Text {
+                        text: Backend.wiz-note;
+                        color: Theme.dim;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    FirmwarePanel { }
                 }
             }
 
@@ -1847,6 +1874,7 @@ export component MainWindow inherits Window {
                         font-size: 11px;
                         wrap: word-wrap;
                     }
+                    FirmwarePanel { }
                     Caption { text: "PINS"; }
                     Text {
                         text: "Click a pin field on the left, then click pins on the board to add or remove them.";

@@ -4,17 +4,30 @@ One open source app for macro decks and mixers on Windows, macOS and Linux. Buil
 and set every key from a desktop app. No cloud, no account.
 
 - Keys are real USB keyboard keys, so shortcuts, media keys and typed text work even when OpenDesk is closed.
-- **PC actions** run while OpenDesk sits in the tray: open programs, folders and links, and control **OBS**.
+- **Actions** run while OpenDesk sits in the tray: open programs, folders and links, lock or sleep the computer, and
+  control **OBS**, **Discord**, an **Elgato Key Light**, **Home Assistant** and **Philips Hue**. Each has its own
+  section in the key editor's Action dropdown.
 - The key map lives on the device itself, so you can move the deck between computers.
 - Several decks at once, each with its own name, pages, labels and PC actions.
 - Pages, rotary encoders and sliders, on a Pro Micro or a Raspberry Pi Pico (see `docs/PROTOCOL-v2.md`).
 - Key icons: pick from 248 Material icons or import your own picture, with colors, gradient, border and size. A key that launches an application shows that application's own icon (Windows: the shell icon; macOS: the app bundle's icon; Linux: the icon of its desktop entry from your icon theme).
 - Encoders can nudge volumes (system, an OBS input, Discord) or drive an interactive screen (choose page and option, back, select); any key can do the same with a Screen action.
-- Sliders control system volume, an OBS input's volume, or Discord's speaker or microphone volume.
+- Sliders control system volume, an OBS input's volume, or Discord's speaker or microphone volume. Every slider and
+  encoder can be limited to a range and given a logarithmic (audio taper) feel.
+- Edit a whole profile, then **Save all** to the deck at once; **Discard** puts everything back.
+- Turning a knob that changes a value (volume and so on) shows it on the deck's screen, on the monitor, or both, as set
+  on the **Options** page. With no screen connected it appears on the monitor.
+- A **Media Display** (a deck that is mostly a screen) needs no keys: one encoder (turn for options, push to select,
+  hold and turn for pages) or two encoders with buttons. Screens: SSD1306/SH1106 OLED, HD44780 16x2, 20x4 (WH2004A) and
+  more, with a boot logo, an "App not found" message when OpenDesk is not running, and click, tick, confirm and back
+  sounds on the buzzer. Page lights can show only the current page or fill up like a progress bar.
+- **Firmware updates from the app:** Devices page, Update firmware (Pro Micro over its bootloader, Pico as a UF2 copy).
 
 ## Status
 
-Early. Everything here was built and tested on **Windows 10/11 with a Pro Micro (ATmega32U4) deck of 15 keys**.
+Early. Everything here was built and tested on **Windows 10/11 with a Pro Micro (ATmega32U4) deck of 15 keys** and a
+Raspberry Pi Pico with an OLED. The Key Light, Home Assistant and Hue integrations are tested against mock servers
+only, and firmware flashing against a fake bootloader.
 macOS and Linux builds come from CI and are **untested on real hardware**.
 
 | Platform | Download | Notes |
@@ -25,7 +38,12 @@ macOS and Linux builds come from CI and are **untested on real hardware**.
 
 ## Build the deck
 
-Hardware: a Pro Micro (5 V, 16 MHz) with each key wired between a pin and GND. The pin order is in
+The easy way: wire the board, plug it in and choose **Devices > Update firmware** in OpenDesk (or **Install on a new
+board** after double-tapping a Pro Micro's reset button or holding BOOTSEL on a Pico). The firmware is bundled; see
+[`firmware/bin`](firmware/bin/README.md). Then describe the keys, encoders, sliders, lights, screen and buzzer on the
+Devices page and write it to the board.
+
+By hand, the original 15-key Pro Micro firmware: each key wired between a pin and GND, pin order in
 [`firmware/deck/deck.ino`](firmware/deck/deck.ino) (`PINS`).
 
 ```
@@ -41,7 +59,7 @@ replaces whatever firmware was on the board; it cannot be read back.
 ## OBS
 
 In OBS open **Tools > WebSocket Server Settings** and enable the server, then enter the port and password in
-OpenDesk under **Integrations**. Give a key the **PC** action and pick what it does.
+OpenDesk under **Integrations**. In a key's **Action** dropdown choose **OBS Studio** and pick what it does.
 
 ## Discord
 
@@ -54,7 +72,7 @@ you change it in Discord itself. Setup, once:
 2. Under **OAuth2**, add `http://localhost` as a redirect.
 3. Copy the **Client ID** and **Client Secret** into OpenDesk under **Integrations > Discord** and click
    **Save and connect**. Discord asks you to approve OpenDesk once.
-4. Give a key the **PC** action **Discord: mute / unmute** or **Discord: deafen / undeafen**.
+4. In a key's **Action** dropdown choose **Discord**, then Mute / unmute or Deafen / undeafen.
 
 The Client Secret and the login token are stored in your OpenDesk settings folder on your computer only.
 OpenDesk talks to the Discord app on the same machine (the same local channel Rich Presence uses) and to
@@ -62,6 +80,19 @@ OpenDesk talks to the Discord app on the same machine (the same local channel Ri
 
 **No setup.** In Discord open **Settings > Keybinds**, assign Toggle Mute and Toggle Deafen to F13 and F14, then
 give two keys those shortcuts.
+
+## Lights and smart home
+
+Under **Integrations**:
+
+- **Key Light**: enter the light's address (Elgato Control Center or your router shows it). Keys can turn it on and
+  off and change brightness and warmth. It talks to the light on your own network; no account.
+- **Home Assistant**: enter its address and a long-lived access token (profile, Security). Keys can toggle or turn on
+  and off an entity, activate a scene, run a script, or call any service.
+- **Hue**: enter the bridge's address, press its round button and choose Pair. Keys name a light, or a room as
+  `group:Living room`.
+
+Addresses are kept in your OpenDesk settings. Tokens and the Hue login are left out of exported backups.
 
 ## Build from source
 
@@ -77,14 +108,12 @@ Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: se
 
 ## Roadmap
 
-- Setup wizard: describe a custom deck (size, matrix or direct wiring, encoders, sliders, LEDs or a screen for
-  pages) and write it to the board from the app, with firmware flashing built in.
+- Editable Media Display pages (choose the rows and what each shows or does).
 - Icon text overlays.
+- Hold-to-repeat and acceleration for encoder volume, and named profiles with per-app switching.
 - More Media Display pages (now playing, per-app volume).
-- Hold-to-repeat and acceleration for encoder volume, and per-app profile switching.
-- Profiles and per-app profile switching.
-- More Discord controls (push to talk, voice channel and volume).
-- Installer and signed builds.
+- More Discord controls (push to talk, voice channel and volume), Spotify, Twitch, multi-actions.
+- Installer and signed builds. Firmware flashing has only been tried against a fake bootloader so far.
 
 ## License
 

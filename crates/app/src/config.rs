@@ -140,12 +140,15 @@ impl Config {
                         c.sliders.insert((f[1].to_string(), i), PcAction { kind: f[3].to_string(), arg: f[4].to_string() });
                     }
                 }
-                (Some("icon"), 6) => {
+                (Some("icon"), 6 | 9) => {
                     if let Ok(slot) = f[2].parse() {
-                        c.icons.insert(
-                            (f[1].to_string(), slot),
-                            IconSpec { name: f[3].to_string(), fg: f[4].to_string(), bg: f[5].to_string() },
-                        );
+                        let mut spec = IconSpec { name: f[3].to_string(), fg: f[4].to_string(), bg: f[5].to_string(), ..IconSpec::default() };
+                        if f.len() == 9 {
+                            spec.bg2 = f[6].to_string();
+                            spec.border = f[7].to_string();
+                            spec.size = f[8].parse().unwrap_or(1);
+                        }
+                        c.icons.insert((f[1].to_string(), slot), spec);
                     }
                 }
                 (Some("design"), 4) => {
@@ -232,7 +235,16 @@ impl Config {
         let mut icons: Vec<_> = self.icons.iter().collect();
         icons.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, slot), i) in icons {
-            out.push_str(&format!("icon\t{}\t{slot}\t{}\t{}\t{}\n", clean(dev), clean(&i.name), clean(&i.fg), clean(&i.bg)));
+            out.push_str(&format!(
+                "icon\t{}\t{slot}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                clean(dev),
+                clean(&i.name),
+                clean(&i.fg),
+                clean(&i.bg),
+                clean(&i.bg2),
+                clean(&i.border),
+                i.size
+            ));
         }
         let mut sliders: Vec<_> = self.sliders.iter().collect();
         sliders.sort_by(|a, b| a.0.cmp(b.0));
@@ -326,10 +338,15 @@ mod tests {
     #[test]
     fn icons_round_trip() {
         let mut c = Config::default();
-        c.set_icon("D", 3, Some(IconSpec { name: "mic".into(), fg: "FF5A52".into(), bg: String::new() }));
-        c.set_icon("D", 4, Some(IconSpec { name: "none".into(), fg: String::new(), bg: String::new() }));
+        c.set_icon(
+            "D",
+            3,
+            Some(IconSpec { name: "mic".into(), fg: "FF5A52".into(), bg: "1B1E24".into(), bg2: "3B8CFF".into(), border: "FFFFFF".into(), size: 2 }),
+        );
+        c.set_icon("D", 4, Some(IconSpec::new("none", "")));
         let d = Config::parse(&c.serialize());
         assert_eq!(d.icon("D", 3), c.icon("D", 3));
+        assert_eq!(d.icon("D", 3).unwrap().size, 2);
         assert_eq!(d.icon("D", 4).unwrap().name, "none");
         assert_eq!(d.icon("D", 5), None);
         let mut e = d.clone();
@@ -343,6 +360,14 @@ mod tests {
         c.designs.push(("draft-1".into(), "rp2040".into(), vec![b'O', b'D', 1, 0]));
         let d = Config::parse(&c.serialize());
         assert_eq!(d.designs, c.designs);
+    }
+
+    #[test]
+    fn six_field_icon_lines_from_before_still_load() {
+        let c = Config::parse("icon\tD\t3\tmic\tFF5A52\t1B1E24\n");
+        let i = c.icon("D", 3).unwrap();
+        assert_eq!((i.name.as_str(), i.fg.as_str(), i.bg.as_str(), i.size), ("mic", "FF5A52", "1B1E24", 1));
+        assert!(i.bg2.is_empty() && i.border.is_empty());
     }
 
     #[test]

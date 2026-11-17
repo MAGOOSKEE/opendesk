@@ -9,18 +9,147 @@ include!(concat!(env!("OUT_DIR"), "/icon_table.rs"));
 /// Colours offered for icons and backgrounds (hex, no `#`).
 pub const PALETTE: [&str; 10] = ["FFFFFF", "3B8CFF", "A56BFF", "F5A524", "3DDC84", "FF6B9D", "FF5A52", "8A909B", "1B1E24", "0B0C0E"];
 
-/// A key's icon: a Material icon name, its colour and an optional background (both hex, no `#`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// How a key looks: a Material icon name or an imported image (`file:<name>`), plus colours (hex, no `#`).
+/// Empty colours mean "not used".
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IconSpec {
     pub name: String,
     pub fg: String,
     pub bg: String,
+    /// End colour of a background gradient (the gradient runs from `bg` to `bg2`).
+    pub bg2: String,
+    pub border: String,
+    /// 0 small, 1 medium, 2 large.
+    pub size: u8,
+}
+
+impl Default for IconSpec {
+    fn default() -> Self {
+        IconSpec { name: String::new(), fg: String::new(), bg: String::new(), bg2: String::new(), border: String::new(), size: 1 }
+    }
 }
 
 impl IconSpec {
     pub fn new(name: &str, fg: &str) -> IconSpec {
-        IconSpec { name: name.to_string(), fg: fg.to_string(), bg: String::new() }
+        IconSpec { name: name.to_string(), fg: fg.to_string(), ..IconSpec::default() }
     }
+
+    pub fn is_image(&self) -> bool {
+        self.name.starts_with("file:")
+    }
+
+    /// Icon height as a fraction of the key.
+    pub fn scale(&self) -> f32 {
+        let i = self.size.min(2) as usize;
+        if self.is_image() {
+            [0.42, 0.52, 0.62][i]
+        } else {
+            [0.30, 0.40, 0.50][i]
+        }
+    }
+}
+
+// ---- imported images ----
+
+const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "svg", "bmp", "gif"];
+
+/// Where imported images live: next to the settings file.
+pub fn user_dir() -> Option<std::path::PathBuf> {
+    crate::config::path().map(|p| p.with_file_name("icons"))
+}
+
+/// A stored image's file name: 16 hex digits and an allowed extension. Anything else is refused, so a
+/// settings or export file can never point outside the images folder.
+pub fn valid_user_name(file: &str) -> bool {
+    let Some((stem, ext)) = file.rsplit_once('.') else { return false };
+    stem.len() == 16 && stem.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) && IMAGE_EXTENSIONS.contains(&ext)
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Stores image bytes in `dir` under their content hash; returns the icon name (`file:<hash>.<ext>`).
+/// The image must decode, so a broken file never becomes a blank key.
+pub fn store_bytes(dir: &std::path::Path, bytes: &[u8], ext: &str) -> Result<String, String> {
+    let ext = ext.to_lowercase();
+    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err("Use a PNG, JPG, SVG, BMP or GIF image.".into());
+    }
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return Err("The image must be smaller than 2 MB.".into());
+    }
+    let file = format!("{:016x}.{ext}", fnv(bytes));
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(&file);
+    if !path.exists() {
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    }
+    if slint::Image::load_from_path(&path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return Err("That file could not be read as an image.".into());
+    }
+    Ok(format!("file:{file}"))
+}
+
+/// Copies a picked image file into the images folder.
+pub fn import_image(src: &std::path::Path) -> Result<String, String> {
+    let dir = user_dir().ok_or("No settings folder.")?;
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+    let bytes = std::fs::read(src).map_err(|e| format!("Could not read the file: {e}"))?;
+    store_bytes(&dir, &bytes, &ext)
+}
+
+/// Writes an image that came from an import file, under the name it had.
+pub fn store_named(name: &str, bytes: &[u8]) -> Result<(), String> {
+    let file = name.strip_prefix("file:").unwrap_or(name);
+    if !valid_user_name(file) {
+        return Err("bad image name".into());
+    }
+    let ext = file.rsplit('.').next().unwrap_or("");
+    let stored = store_bytes(&user_dir().ok_or("No settings folder.")?, bytes, ext)?;
+    // The content hash must match the name, or the file was altered.
+    if stored != format!("file:{file}") {
+        if let Some(d) = user_dir() {
+            if let Some(f) = stored.strip_prefix("file:") {
+                let _ = std::fs::remove_file(d.join(f));
+            }
+        }
+        return Err("image does not match its name".into());
+    }
+    Ok(())
+}
+
+/// The bytes of a stored image, for export.
+pub fn read_user_image(name: &str) -> Option<Vec<u8>> {
+    let file = name.strip_prefix("file:")?;
+    if !valid_user_name(file) {
+        return None;
+    }
+    std::fs::read(user_dir()?.join(file)).ok()
+}
+
+/// Names (`file:...`) of every stored image, newest first.
+pub fn list_user() -> Vec<String> {
+    let Some(dir) = user_dir() else { return Vec::new() };
+    let mut v: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let n = e.file_name().to_str()?.to_string();
+                    valid_user_name(&n).then(|| (e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), format!("file:{n}")))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|(_, n)| n).collect()
 }
 
 pub fn svg(name: &str) -> Option<&'static [u8]> {
@@ -39,6 +168,12 @@ pub fn search(q: &str) -> Vec<&'static str> {
 }
 
 pub fn load(name: &str) -> Option<slint::Image> {
+    if let Some(file) = name.strip_prefix("file:") {
+        if !valid_user_name(file) {
+            return None;
+        }
+        return slint::Image::load_from_path(&user_dir()?.join(file)).ok();
+    }
     slint::Image::load_from_svg_data(svg(name)?).ok()
 }
 
@@ -164,6 +299,53 @@ mod tests {
         assert_eq!(color("ff0000"), slint::Color::from_rgb_u8(255, 0, 0));
         assert_eq!(color("nope"), slint::Color::from_rgb_u8(255, 255, 255));
         assert_eq!(PALETTE.len(), 10);
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("opendesk-icons-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn imported_images_are_validated_and_deduplicated() {
+        let dir = temp_dir("store");
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#;
+        let a = store_bytes(&dir, svg, "SVG").unwrap();
+        let b = store_bytes(&dir, svg, "svg").unwrap();
+        assert_eq!(a, b);
+        assert!(a.starts_with("file:") && valid_user_name(a.strip_prefix("file:").unwrap()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(store_bytes(&dir, b"not an image", "png").is_err(), "broken files are refused");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "and leave nothing behind");
+        assert!(store_bytes(&dir, svg, "exe").is_err());
+        assert!(store_bytes(&dir, &vec![0u8; MAX_IMAGE_BYTES + 1], "png").is_err());
+        assert!(store_bytes(&dir, b"", "png").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_names_cannot_escape_the_folder() {
+        assert!(valid_user_name("0123456789abcdef.png"));
+        assert!(!valid_user_name("../0123456789abcdef.png"));
+        assert!(!valid_user_name("0123456789abcdef.exe"));
+        assert!(!valid_user_name("0123456789ABCDEF.png"));
+        assert!(!valid_user_name("short.png"));
+        assert!(!valid_user_name("..\\evil.png"));
+        assert!(load("file:../x.png").is_none());
+    }
+
+    #[test]
+    fn size_changes_the_scale() {
+        let mut g = IconSpec::new("mic", "FFFFFF");
+        let mut f = IconSpec::new("file:0123456789abcdef.png", "");
+        let (g1, f1) = (g.scale(), f.scale());
+        g.size = 2;
+        f.size = 0;
+        assert!(g.scale() > g1);
+        assert!(f.scale() < f1);
+        assert!(f1 > g1, "images fill more of the key than glyphs");
+        assert!(f.is_image() && !g.is_image());
     }
 
     #[test]

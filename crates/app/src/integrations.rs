@@ -67,6 +67,10 @@ pub fn kind_index(id: &str) -> usize {
 }
 
 pub fn describe(kind: &str, arg: &str) -> String {
+    // A launch key is named after what it opens: "Spotify", not "Open: C:\...\Spotify.exe".
+    if kind == "launch" && !arg.trim().is_empty() {
+        return crate::appicon::title(arg);
+    }
     let label = KINDS.iter().find(|k| k.id == kind).map(|k| k.short).unwrap_or("Not set");
     if arg.trim().is_empty() {
         label.to_string()

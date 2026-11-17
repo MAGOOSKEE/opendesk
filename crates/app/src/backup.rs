@@ -9,8 +9,11 @@
 //!     device <id> <protocol> <slot_size> <keys> <pages> <encoders> <name>
 //!     descriptor <id> <hex>
 //!     slot <id> <index> <hex>
+//!     image <file name> <base64>        (pictures used as key icons)
 
 use crate::config::Config;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use opendesk_device::Action;
 
 pub const HEADER: &str = "opendesk-export 1";
@@ -33,6 +36,8 @@ pub struct DeviceSnapshot {
 pub struct Backup {
     pub cfg: Config,
     pub devices: Vec<DeviceSnapshot>,
+    /// Imported pictures used as key icons: (`file:<name>`, bytes).
+    pub images: Vec<(String, Vec<u8>)>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -46,7 +51,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect()
 }
 
-pub fn export(cfg: &Config, devices: &[DeviceSnapshot]) -> String {
+pub fn export(cfg: &Config, devices: &[DeviceSnapshot], images: &[(String, Vec<u8>)]) -> String {
     let mut out = String::from(HEADER);
     out.push('\n');
     out.push_str(&cfg.serialize_for_export());
@@ -65,6 +70,9 @@ pub fn export(cfg: &Config, devices: &[DeviceSnapshot]) -> String {
             }
         }
     }
+    for (name, bytes) in images {
+        out.push_str(&format!("image\t{name}\t{}\n", B64.encode(bytes)));
+    }
     out
 }
 
@@ -75,6 +83,7 @@ pub fn parse(text: &str) -> Result<Backup, String> {
     }
     let mut cfg_lines = String::new();
     let mut devices: Vec<DeviceSnapshot> = Vec::new();
+    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
         match f.first().copied() {
@@ -92,6 +101,12 @@ pub fn parse(text: &str) -> Result<Backup, String> {
             Some("descriptor") if f.len() == 3 => {
                 if let Some(d) = devices.iter_mut().find(|d| d.id == f[1]) {
                     d.descriptor = unhex(f[2]);
+                }
+            }
+            Some("image") if f.len() == 3 => {
+                // Only names this app could have made, and only data that decodes.
+                if let (true, Ok(bytes)) = (crate::icons::valid_user_name(f[1].strip_prefix("file:").unwrap_or("")), B64.decode(f[2])) {
+                    images.push((f[1].to_string(), bytes));
                 }
             }
             Some("slot") if f.len() == 4 => {
@@ -112,7 +127,7 @@ pub fn parse(text: &str) -> Result<Backup, String> {
             }
         }
     }
-    Ok(Backup { cfg: Config::parse(&cfg_lines), devices })
+    Ok(Backup { cfg: Config::parse(&cfg_lines), devices, images })
 }
 
 /// Which connected deck a deck in the file should be applied to: the same id if it is connected, else the
@@ -180,7 +195,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let (c, d) = sample();
-        let text = export(&c, &d);
+        let text = export(&c, &d, &[]);
         let b = parse(&text).unwrap();
         assert_eq!(b.devices.len(), 1);
         assert_eq!(b.devices[0].slots, d[0].slots);
@@ -194,11 +209,26 @@ mod tests {
     #[test]
     fn secrets_are_never_exported() {
         let (c, d) = sample();
-        let text = export(&c, &d);
+        let text = export(&c, &d, &[]);
         assert!(!text.contains("secret-password"));
         assert!(!text.contains("very-secret"));
         assert!(!text.contains("obs_password"));
         assert!(!text.contains("discord_client_secret"));
+    }
+
+    #[test]
+    fn images_travel_in_the_file() {
+        let (c, d) = sample();
+        let png_like = vec![0u8, 1, 2, 3, 250, 251, 252];
+        let images = vec![("file:0123456789abcdef.png".to_string(), png_like.clone())];
+        let text = export(&c, &d, &images);
+        let b = parse(&text).unwrap();
+        assert_eq!(b.images, images);
+        // Names that could point outside the images folder are dropped on the way in.
+        let evil = format!("opendesk-export 1\nimage\tfile:../evil.png\t{}\n", B64.encode([1, 2, 3]));
+        assert!(parse(&evil).unwrap().images.is_empty());
+        let junk = "opendesk-export 1\nimage\tfile:0123456789abcdef.png\t!!!notbase64!!!\n";
+        assert!(parse(junk).unwrap().images.is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod appicon;
 mod backup;
 mod board;
 mod config;
@@ -141,6 +142,7 @@ struct State {
     /// Icon being edited for the selected key: `None` means automatic.
     ed_icon: Option<icons::IconSpec>,
     /// Slider selected for editing, and its latest unsent value (sent at most ten times a second).
+    picker_tab: usize,
     sel_slider: Option<usize>,
     slider_pending: HashMap<(String, usize), u16>,
     volume: Sender<f32>,
@@ -156,6 +158,20 @@ impl State {
     fn dev(&self) -> Option<&Dev> {
         self.devs.get(self.cur)
     }
+}
+
+/// Everything the window needs to draw one icon.
+struct Look {
+    image: slint::Image,
+    is_image: bool,
+    fg: slint::Color,
+    bg: slint::Color,
+    has_bg: bool,
+    bg2: slint::Color,
+    has_grad: bool,
+    border: slint::Color,
+    has_border: bool,
+    scale: f32,
 }
 
 struct App {
@@ -198,13 +214,7 @@ impl App {
             _ => (None, false),
         };
         let title = live.map(str::to_string).unwrap_or(title);
-        let (icon, has_icon, fg, bg, has_bg) = match self.effective_icon(st, dev, input).and_then(|s| self.image_for(&s.name).map(|i| (s, i))) {
-            Some((spec, img)) => {
-                let has_bg = icons::valid_hex(&spec.bg);
-                (img, true, icons::color(&spec.fg), if has_bg { icons::color(&spec.bg) } else { icons::color("1B1E24") }, has_bg)
-            }
-            None => (slint::Image::default(), false, icons::color("FFFFFF"), icons::color("1B1E24"), false),
-        };
+        let look = self.effective_icon(st, dev, input).and_then(|s| self.look(&s));
         KeyInfo {
             title: if label.is_empty() { title } else { label.to_string() }.into(),
             subtitle: sub.into(),
@@ -214,12 +224,36 @@ impl App {
             warn,
             caption: caption.into(),
             input: input as i32,
-            icon,
-            has_icon,
-            icon_fg: fg,
-            icon_bg: bg,
-            icon_has_bg: has_bg,
+            icon: look.as_ref().map_or_else(slint::Image::default, |l| l.image.clone()),
+            has_icon: look.is_some(),
+            icon_is_image: look.as_ref().is_some_and(|l| l.is_image),
+            icon_fg: look.as_ref().map_or(icons::color("FFFFFF"), |l| l.fg),
+            icon_bg: look.as_ref().map_or(icons::color("1B1E24"), |l| l.bg),
+            icon_has_bg: look.as_ref().is_some_and(|l| l.has_bg),
+            icon_bg2: look.as_ref().map_or(icons::color("1B1E24"), |l| l.bg2),
+            icon_has_grad: look.as_ref().is_some_and(|l| l.has_grad),
+            icon_border: look.as_ref().map_or(icons::color("FFFFFF"), |l| l.border),
+            icon_has_border: look.as_ref().is_some_and(|l| l.has_border),
+            icon_scale: look.as_ref().map_or(0.4, |l| l.scale),
         }
+    }
+
+    /// Everything the window needs to draw one icon.
+    fn look(&self, spec: &icons::IconSpec) -> Option<Look> {
+        let image = self.image_for(&spec.name)?;
+        let has_bg = icons::valid_hex(&spec.bg);
+        Some(Look {
+            image,
+            is_image: spec.is_image(),
+            fg: icons::color(if icons::valid_hex(&spec.fg) { &spec.fg } else { "FFFFFF" }),
+            bg: icons::color(if has_bg { &spec.bg } else { "1B1E24" }),
+            has_bg,
+            bg2: icons::color(if icons::valid_hex(&spec.bg2) { &spec.bg2 } else { "1B1E24" }),
+            has_grad: has_bg && icons::valid_hex(&spec.bg2),
+            border: icons::color(if icons::valid_hex(&spec.border) { &spec.border } else { "FFFFFF" }),
+            has_border: icons::valid_hex(&spec.border),
+            scale: spec.scale(),
+        })
     }
 
     // ---- icons ----
@@ -234,13 +268,30 @@ impl App {
         Some(img)
     }
 
+    /// The automatic icon for an action.
+    fn default_icon(&self, action: &Action, pc: &PcAction, discord: &discord::State) -> Option<icons::IconSpec> {
+        // A key that launches something shows that application's own icon (or a globe for a web address).
+        if matches!(action, Action::App) && pc.kind == "launch" && !pc.arg.trim().is_empty() {
+            match appicon::cached_resolve(&pc.arg) {
+                appicon::Target::Path(_) => {
+                    if let Some(name) = appicon::icon_for(&pc.arg) {
+                        return Some(icons::IconSpec::new(&name, "FFFFFF"));
+                    }
+                }
+                appicon::Target::Url(_) => return Some(icons::IconSpec::new("public", "FFFFFF")),
+                appicon::Target::Unknown => {}
+            }
+        }
+        icons::default_for(action, pc, discord)
+    }
+
     /// The icon a key shows: the one the user chose, else an automatic one, else none.
     fn effective_icon(&self, st: &State, dev: &Dev, input: usize) -> Option<icons::IconSpec> {
         let slot = dev.slot(input);
         match st.cfg.icon(&dev.id, slot) {
             Some(s) if s.name == "none" => None,
             Some(s) => Some(s.clone()),
-            None => icons::default_for(&dev.action(input), &st.cfg.pc_action(&dev.id, slot), &st.discord),
+            None => self.default_icon(&dev.action(input), &st.cfg.pc_action(&dev.id, slot), &st.discord),
         }
     }
 
@@ -252,34 +303,50 @@ impl App {
         let spec = match (&st.ed_icon, st.dev(), st.sel) {
             (Some(s), _, _) if s.name == "none" => None,
             (Some(s), _, _) => Some(s.clone()),
-            (None, Some(d), Some(i)) => icons::default_for(&d.action(i), &st.cfg.pc_action(&d.id, d.slot(i)), &st.discord),
+            (None, Some(d), Some(i)) => self.default_icon(&d.action(i), &st.cfg.pc_action(&d.id, d.slot(i)), &st.discord),
             _ => None,
         };
         let index_of = |hex: &str| icons::PALETTE.iter().position(|p| p.eq_ignore_ascii_case(hex)).map_or(-1, |i| i as i32);
-        match spec.and_then(|s| self.image_for(&s.name).map(|i| (s, i))) {
-            Some((s, img)) => {
+        match spec.and_then(|s| self.look(&s).map(|l| (s, l))) {
+            Some((s, l)) => {
                 b.set_ed_has_icon(true);
-                b.set_ed_icon(img);
-                b.set_ed_icon_fg(icons::color(&s.fg));
-                b.set_ed_icon_has_bg(icons::valid_hex(&s.bg));
-                b.set_ed_icon_bg(icons::color(if icons::valid_hex(&s.bg) { &s.bg } else { "1B1E24" }));
+                b.set_ed_icon(l.image);
+                b.set_ed_icon_is_image(l.is_image);
+                b.set_ed_icon_fg(l.fg);
+                b.set_ed_icon_has_bg(l.has_bg);
+                b.set_ed_icon_bg(l.bg);
+                b.set_ed_icon_has_grad(l.has_grad);
+                b.set_ed_icon_bg2(l.bg2);
+                b.set_ed_icon_has_border(l.has_border);
+                b.set_ed_icon_border(l.border);
+                b.set_ed_icon_scale(l.scale);
+                b.set_ed_icon_size(s.size.min(2) as i32);
                 b.set_ed_icon_fg_index(index_of(&s.fg));
                 b.set_ed_icon_bg_index(index_of(&s.bg));
+                b.set_ed_icon_bg2_index(index_of(&s.bg2));
+                b.set_ed_icon_border_index(index_of(&s.border));
             }
             None => {
                 b.set_ed_has_icon(false);
                 b.set_ed_icon(slint::Image::default());
+                b.set_ed_icon_is_image(false);
                 b.set_ed_icon_has_bg(false);
+                b.set_ed_icon_has_grad(false);
+                b.set_ed_icon_has_border(false);
                 b.set_ed_icon_fg_index(-1);
                 b.set_ed_icon_bg_index(-1);
+                b.set_ed_icon_bg2_index(-1);
+                b.set_ed_icon_border_index(-1);
             }
         }
     }
 
     fn fill_picker(&self, query: &str) {
-        let list: Vec<IconInfo> = icons::search(query)
+        let tab = self.st.borrow().picker_tab;
+        let names: Vec<String> = if tab == 0 { icons::search(query).into_iter().map(String::from).collect() } else { icons::list_user() };
+        let list: Vec<IconInfo> = names
             .into_iter()
-            .filter_map(|n| self.image_for(n).map(|image| IconInfo { name: n.into(), image }))
+            .filter_map(|n| self.image_for(&n).map(|image| IconInfo { name: n.as_str().into(), image }))
             .collect();
         self.ui().global::<Backend>().set_picker_icons(ModelRc::from(Rc::new(VecModel::from(list))));
     }
@@ -293,13 +360,19 @@ impl App {
         self.ui().global::<Backend>().set_picker_open(false);
     }
 
+    fn icon_tab(&self, tab: i32) {
+        self.st.borrow_mut().picker_tab = tab.clamp(0, 1) as usize;
+        self.ui().global::<Backend>().set_picker_tab(tab.clamp(0, 1));
+        self.fill_picker("");
+    }
+
     /// The icon to change colours on: the one being edited, else the automatic one.
     fn icon_base(&self) -> Option<icons::IconSpec> {
         let st = self.st.borrow();
         match (&st.ed_icon, st.dev(), st.sel) {
             (Some(s), _, _) if s.name == "none" => None,
             (Some(s), _, _) => Some(s.clone()),
-            (None, Some(d), Some(i)) => icons::default_for(&d.action(i), &st.cfg.pc_action(&d.id, d.slot(i)), &st.discord),
+            (None, Some(d), Some(i)) => self.default_icon(&d.action(i), &st.cfg.pc_action(&d.id, d.slot(i)), &st.discord),
             _ => None,
         }
     }
@@ -308,15 +381,35 @@ impl App {
         let base = self.icon_base();
         {
             let mut st = self.st.borrow_mut();
-            st.ed_icon = Some(icons::IconSpec {
-                name: name.to_string(),
-                fg: base.as_ref().map_or("FFFFFF".to_string(), |b| b.fg.clone()),
-                bg: base.map_or(String::new(), |b| b.bg),
-            });
+            let mut spec = base.unwrap_or_else(|| icons::IconSpec::new(name, "FFFFFF"));
+            spec.name = name.to_string();
+            if spec.fg.is_empty() {
+                spec.fg = "FFFFFF".into();
+            }
+            st.ed_icon = Some(spec);
         }
         self.icon_close();
         self.on_changed();
         self.refresh_icon_props();
+    }
+
+    /// Lets the user pick a picture and uses it as this key's icon.
+    fn icon_import(&self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose an image for this key")
+            .add_filter("Images", &["png", "jpg", "jpeg", "svg", "bmp", "gif"])
+            .pick_file()
+        else {
+            return;
+        };
+        match icons::import_image(&path) {
+            Ok(name) => {
+                // A picture replaces the glyph but keeps the key's background, border and size.
+                self.icon_pick(&name);
+                self.toast("Image imported");
+            }
+            Err(e) => self.toast(&e),
+        }
     }
 
     fn icon_clear(&self) {
@@ -325,17 +418,35 @@ impl App {
         self.refresh_icon_props();
     }
 
-    fn icon_color(&self, foreground: bool, index: i32) {
+    /// Sets one colour of the icon being edited: 0 icon, 1 background, 2 gradient end, 3 border.
+    /// A negative index clears it (not possible for the icon colour itself).
+    fn icon_color(&self, which: u8, index: i32) {
         let Some(mut spec) = self.icon_base() else { return self.toast("Choose an icon first.") };
         let hex = if index < 0 { String::new() } else { icons::PALETTE.get(index as usize).map_or(String::new(), |h| h.to_string()) };
-        if foreground {
-            if hex.is_empty() {
-                return;
+        match which {
+            0 => {
+                if hex.is_empty() {
+                    return;
+                }
+                spec.fg = hex;
             }
-            spec.fg = hex;
-        } else {
-            spec.bg = hex;
+            1 => {
+                spec.bg = hex;
+                if spec.bg.is_empty() {
+                    spec.bg2.clear();
+                }
+            }
+            2 => spec.bg2 = hex,
+            _ => spec.border = hex,
         }
+        self.st.borrow_mut().ed_icon = Some(spec);
+        self.on_changed();
+        self.refresh_icon_props();
+    }
+
+    fn icon_size(&self, size: i32) {
+        let Some(mut spec) = self.icon_base() else { return };
+        spec.size = size.clamp(0, 2) as u8;
         self.st.borrow_mut().ed_icon = Some(spec);
         self.on_changed();
         self.refresh_icon_props();
@@ -407,7 +518,7 @@ impl App {
                 extras.push(self.tile(&st, dev, *k, format!("E{n} PUSH")));
             } else {
                 // Keep three tiles per encoder so the rows line up: a quiet placeholder.
-                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, warn: false, caption: format!("E{n}").into(), input: -1, icon: slint::Image::default(), has_icon: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false });
+                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, warn: false, caption: format!("E{n}").into(), input: -1, icon: slint::Image::default(), has_icon: false, icon_is_image: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false, icon_bg2: icons::color("1B1E24"), icon_has_grad: false, icon_border: icons::color("FFFFFF"), icon_has_border: false, icon_scale: 0.4 });
             }
             extras.push(self.tile(&st, dev, dev.caps.keys + 2 * e, format!("E{n} R")));
         }
@@ -910,7 +1021,12 @@ impl App {
     }
 
     fn export_config(&self) {
-        let text = backup::export(&self.st.borrow().cfg, &self.snapshots());
+        // The pictures used as key icons go into the file too.
+        let mut names: Vec<String> = self.st.borrow().cfg.icons.values().filter(|i| i.is_image()).map(|i| i.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        let images: Vec<(String, Vec<u8>)> = names.into_iter().filter_map(|n| icons::read_user_image(&n).map(|b| (n, b))).collect();
+        let text = backup::export(&self.st.borrow().cfg, &self.snapshots(), &images);
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export OpenDesk configuration")
             .set_file_name(format!("opendesk-{}.opendesk", backup::today()))
@@ -961,6 +1077,11 @@ impl App {
             return;
         }
 
+        for (name, bytes) in &b.images {
+            if let Err(e) = icons::store_named(name, bytes) {
+                self.toast(&format!("Skipped an image: {e}"));
+            }
+        }
         let retarget = |id: &String| map.get(id).cloned().unwrap_or_else(|| id.clone());
         let mut writes: Vec<(String, usize, Action)> = Vec::new();
         {
@@ -1835,13 +1956,14 @@ fn demo_deck(cfg: &mut Config) -> Found {
         slots[i] = a;
     }
     for (slot, kind) in [(6, "obs.record"), (7, "obs.stream"), (8, "discord.mute"), (9, "discord.deafen"), (10, "launch")] {
-        cfg.set_pc("DEMO", slot, PcAction { kind: kind.into(), arg: "x".into() });
+        let arg = if kind == "launch" { "notepad" } else { "x" };
+        cfg.set_pc("DEMO", slot, PcAction { kind: kind.into(), arg: arg.into() });
     }
     // Mapped to OBS, which is not connected in a demo: moving it changes nothing real.
     cfg.set_slider("DEMO", 0, PcAction { kind: "obs.input".into(), arg: "Mic/Aux".into() });
     cfg.set_label("DEMO", 13, "Copy");
-    cfg.set_icon("DEMO", 13, Some(icons::IconSpec { name: "content_copy".into(), fg: "FFFFFF".into(), bg: "3B8CFF".into() }));
-    cfg.set_icon("DEMO", 12, Some(icons::IconSpec { name: "emoji_emotions".into(), fg: "F5A524".into(), bg: String::new() }));
+    cfg.set_icon("DEMO", 13, Some(icons::IconSpec { bg: "3B8CFF".into(), bg2: "A56BFF".into(), border: "FFFFFF".into(), size: 2, ..icons::IconSpec::new("content_copy", "FFFFFF") }));
+    cfg.set_icon("DEMO", 12, Some(icons::IconSpec::new("celebration", "F5A524")));
     cfg.set_label("DEMO", 12, "Greet");
     Found { id: "DEMO".into(), port: "demo".into(), caps, desc, slots }
 }
@@ -1935,6 +2057,7 @@ fn main() {
             metrics: display::spawn_metrics(),
             obs_connected: false,
             ed_icon: None,
+            picker_tab: 0,
             sel_slider: None,
             slider_pending: HashMap::new(),
             volume: volume::spawn(),
@@ -2007,9 +2130,19 @@ fn main() {
         let a = app.clone();
         b.on_icon_clear(move || a.icon_clear());
         let a = app.clone();
-        b.on_icon_fg(move |i| a.icon_color(true, i));
+        b.on_icon_fg(move |i| a.icon_color(0, i));
         let a = app.clone();
-        b.on_icon_bg(move |i| a.icon_color(false, i));
+        b.on_icon_bg(move |i| a.icon_color(1, i));
+        let a = app.clone();
+        b.on_icon_bg2(move |i| a.icon_color(2, i));
+        let a = app.clone();
+        b.on_icon_border(move |i| a.icon_color(3, i));
+        let a = app.clone();
+        b.on_icon_size(move |i| a.icon_size(i));
+        let a = app.clone();
+        b.on_icon_import(move || a.icon_import());
+        let a = app.clone();
+        b.on_icon_tab(move |t| a.icon_tab(t));
         let a = app.clone();
         b.on_wiz_select(move |i| a.wiz_select(i));
         let a = app.clone();
@@ -2089,6 +2222,9 @@ fn main() {
         let _ = demo_tx.send(Msg::Device(DevMsg::Connected(Box::new(found))));
         let _ = demo_tx.send(Msg::Device(DevMsg::Slider("DEMO".into(), 0, 700)));
         let _ = demo_tx.send(Msg::Device(DevMsg::Slider("DEMO".into(), 1, 300)));
+        if let Some(k) = args.iter().position(|a| a == "--demo-key").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()) {
+            app.st.borrow_mut().sel = Some(k);
+        }
         if args.iter().any(|a| a == "--demo-slider") {
             app.st.borrow_mut().sel_slider = Some(0);
         }

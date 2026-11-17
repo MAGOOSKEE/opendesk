@@ -21,17 +21,24 @@ pub struct IconSpec {
     pub border: String,
     /// 0 small, 1 medium, 2 large.
     pub size: u8,
+    /// A few characters shown as a badge on the icon, for example a number.
+    pub text: String,
 }
 
 impl Default for IconSpec {
     fn default() -> Self {
-        IconSpec { name: String::new(), fg: String::new(), bg: String::new(), bg2: String::new(), border: String::new(), size: 1 }
+        IconSpec { name: String::new(), fg: String::new(), bg: String::new(), bg2: String::new(), border: String::new(), size: 1, text: String::new() }
     }
 }
 
 impl IconSpec {
     pub fn new(name: &str, fg: &str) -> IconSpec {
         IconSpec { name: name.to_string(), fg: fg.to_string(), ..IconSpec::default() }
+    }
+
+    /// The badge text kept to what fits: up to six printable ASCII characters.
+    pub fn clean_text(s: &str) -> String {
+        s.chars().filter(|c| (' '..='~').contains(c)).take(6).collect()
     }
 
     pub fn is_image(&self) -> bool {

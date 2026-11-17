@@ -17,6 +17,7 @@ mod tray;
 #[cfg(test)]
 mod testhttp;
 mod keylight;
+mod screenview;
 mod homeassistant;
 mod hue;
 mod system;
@@ -158,6 +159,10 @@ struct State {
     quiet_saves: usize,
     /// What to say when the held-back saves are all confirmed.
     quiet_done: String,
+    /// Page of a Media Display being edited on the Devices page.
+    sp_sel: usize,
+    /// The line chosen in the virtual screen of the pages editor.
+    sp_opt: usize,
     /// Devices page: designs made in the app, working copies of the forms, and what is selected.
     designs: Vec<Design>,
     forms: HashMap<String, wizard::Form>,
@@ -274,6 +279,7 @@ impl App {
             icon_border: look.as_ref().map_or(icons::color("FFFFFF"), |l| l.border),
             icon_has_border: look.as_ref().is_some_and(|l| l.has_border),
             icon_scale: look.as_ref().map_or(0.4, |l| l.scale),
+            icon_text: self.effective_icon(st, dev, input).map(|s| s.text).unwrap_or_default().into(),
         }
     }
 
@@ -363,6 +369,7 @@ impl App {
                 b.set_ed_icon_border(l.border);
                 b.set_ed_icon_scale(l.scale);
                 b.set_ed_icon_size(s.size.min(2) as i32);
+                b.set_ed_icon_text(s.text.as_str().into());
                 b.set_ed_icon_fg_index(index_of(&s.fg));
                 b.set_ed_icon_bg_index(index_of(&s.bg));
                 b.set_ed_icon_bg2_index(index_of(&s.bg2));
@@ -370,6 +377,7 @@ impl App {
             }
             None => {
                 b.set_ed_has_icon(false);
+                b.set_ed_icon_text(SharedString::new());
                 b.set_ed_icon(slint::Image::default());
                 b.set_ed_icon_is_image(false);
                 b.set_ed_icon_has_bg(false);
@@ -486,6 +494,15 @@ impl App {
         self.refresh_icon_props();
     }
 
+    /// The badge text typed in the editor. A key with no icon gets an empty icon that only carries the text.
+    fn icon_text(&self, text: &str) {
+        let mut spec = self.icon_base().or_else(|| self.st.borrow().ed_icon.clone()).unwrap_or_default();
+        spec.text = icons::IconSpec::clean_text(text);
+        self.st.borrow_mut().ed_icon = Some(spec);
+        self.on_changed();
+        self.refresh_icon_props();
+    }
+
     fn icon_size(&self, size: i32) {
         let Some(mut spec) = self.icon_base() else { return };
         spec.size = size.clamp(0, 2) as u8;
@@ -562,7 +579,7 @@ impl App {
                 extras.push(self.tile(&st, dev, *k, format!("E{n} PUSH")));
             } else {
                 // Keep three tiles per encoder so the rows line up: a quiet placeholder.
-                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, draft: false, warn: false, caption: format!("E{n}").into(), input: -1, icon: slint::Image::default(), has_icon: false, icon_is_image: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false, icon_bg2: icons::color("1B1E24"), icon_has_grad: false, icon_border: icons::color("FFFFFF"), icon_has_border: false, icon_scale: 0.4 });
+                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, draft: false, warn: false, caption: format!("E{n}").into(), input: -1, icon_text: "".into(), icon: slint::Image::default(), has_icon: false, icon_is_image: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false, icon_bg2: icons::color("1B1E24"), icon_has_grad: false, icon_border: icons::color("FFFFFF"), icon_has_border: false, icon_scale: 0.4 });
             }
             extras.push(self.tile(&st, dev, dev.caps.keys + 2 * e, format!("E{n} R")));
         }
@@ -934,6 +951,14 @@ impl App {
         st.devs.iter().find(|d| d.is_display()).map(|d| d.id.clone())
     }
 
+    /// Whether the screen of this Media Display is on a page whose own controls take the encoders (see
+    /// `display::screen_takes_encoders`).
+    fn screen_has_encoders(&self, dev_id: &str) -> bool {
+        let st = self.st.borrow();
+        let Some(d) = st.devs.iter().find(|d| d.id == dev_id).filter(|d| d.is_display()) else { return false };
+        display::screen_takes_encoders(&st.cfg.pages(dev_id), d.nav.page)
+    }
+
     /// Moves around on a screen (page, option, back, forward) and runs what "forward" selects.
     fn screen_apply(&self, from_dev: &str, cmd: display::ScreenCmd) {
         let Some(target) = self.screen_target(from_dev) else {
@@ -943,10 +968,12 @@ impl App {
         let mut sound = None;
         {
             let mut st = self.st.borrow_mut();
+            let pages = st.cfg.pages(&target);
             if let Some(d) = st.devs.iter_mut().find(|d| d.id == target) {
+                d.nav.fix(&pages);
                 let before = d.nav;
-                let (act, page_changed) = d.nav.apply(cmd);
-                activate = act;
+                let (act, page_changed) = d.nav.apply(cmd, &pages);
+                activate = act.clone();
                 if page_changed {
                     d.redraw = true;
                 }
@@ -965,7 +992,7 @@ impl App {
             let _ = self.cmd.send(Cmd::Sound { dev: target.clone(), id });
         }
         if let Some(a) = activate {
-            let _ = self.jobs.send(Job::Run { kind: a.kind().to_string(), arg: String::new() });
+            let _ = self.jobs.send(Job::Run { kind: a.kind, arg: a.arg });
         }
         self.tick_displays();
     }
@@ -1599,16 +1626,18 @@ impl App {
         let mut activate = None;
         let used = {
             let mut st = self.st.borrow_mut();
+            let pages = st.cfg.pages(dev_id);
             let Some(d) = st.devs.iter_mut().find(|d| d.id == dev_id) else { return false };
             if !d.is_display() || d.live_action(input) != Action::None {
                 return false;
             }
+            d.nav.fix(&pages);
             let before = d.nav.page;
             if encoder_turn != 0 {
                 if encoder_turn.abs() == 1 {
-                    d.nav.turn_page(encoder_turn);
+                    d.nav.turn_page(encoder_turn, &pages);
                 } else {
-                    d.nav.turn_option(encoder_turn);
+                    d.nav.turn_option(encoder_turn, &pages);
                 }
                 if d.nav.page != before {
                     d.redraw = true;
@@ -1618,14 +1647,14 @@ impl App {
                 d.nav.back();
                 true
             } else if input == 1 {
-                activate = d.nav.forward();
+                activate = d.nav.forward(&pages);
                 true
             } else {
                 false
             }
         };
         if let Some(a) = activate {
-            let _ = self.jobs.send(Job::Run { kind: a.kind().to_string(), arg: String::new() });
+            let _ = self.jobs.send(Job::Run { kind: a.kind, arg: a.arg });
         }
         if used {
             self.tick_displays();
@@ -1643,7 +1672,10 @@ impl App {
             let obs = st.obs_connected;
             let clock = chrono::Local::now().format("%H:%M").to_string();
             let now = Instant::now();
-            for d in st.devs.iter_mut().filter(|d| d.is_display()) {
+            let State { devs, cfg, .. } = &mut *st;
+            for d in devs.iter_mut().filter(|d| d.is_display()) {
+                let pages = cfg.pages(&d.id);
+                d.nav.fix(&pages);
                 let info = display::Info { metrics: &metrics, discord: &discord, obs_connected: obs, clock: clock.clone() };
                 // A value that just changed takes over the screen for a moment.
                 let flash = d.flash.clone().filter(|(_, _, until)| *until > now);
@@ -1652,7 +1684,7 @@ impl App {
                 }
                 let next = match &flash {
                     Some((label, pct, _)) => display::value_rows(label, *pct, d.caps.cols, d.caps.rows),
-                    None => display::render(&d.nav, &info, d.caps.cols, d.caps.rows),
+                    None => display::render(&d.nav, &pages, &info, d.caps.cols, d.caps.rows),
                 };
                 if d.showing_flash != flash.is_some() {
                     d.showing_flash = flash.is_some();
@@ -1668,6 +1700,10 @@ impl App {
         }
         for (dev, ops) in sends {
             let _ = self.cmd.send(Cmd::Display { dev, ops });
+        }
+        // The virtual screen on the Devices page keeps up with the clock and the meters.
+        if self.ui().global::<Backend>().get_sp_available() {
+            self.sp_preview();
         }
     }
 
@@ -1719,6 +1755,233 @@ impl App {
     }
 
     /// Redraws the whole Devices page from the selected entry.
+    // ---- screen pages (Media Display) ----
+
+    /// The connected Media Display selected on the Devices page, if that is what is selected.
+    fn sp_dev(&self, st: &State) -> Option<String> {
+        let n = self.wiz_entry_count(st);
+        let sel = st.wiz_sel.min(n.saturating_sub(1));
+        st.devs.get(sel).filter(|d| d.is_display()).map(|d| d.id.clone())
+    }
+
+    fn sp_show(&self) {
+        let st = self.st.borrow();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let Some(dev) = self.sp_dev(&st) else {
+            b.set_sp_available(false);
+            return;
+        };
+        let pages = st.cfg.pages(&dev);
+        let sel = st.sp_sel.min(pages.len().saturating_sub(1));
+        b.set_sp_available(true);
+        b.set_sp_sel(sel as i32);
+        b.set_sp_kinds(ModelRc::from(Rc::new(VecModel::from(display::row_type_names().into_iter().map(SharedString::from).collect::<Vec<_>>()))));
+        b.set_sp_pages(ModelRc::from(Rc::new(VecModel::from(pages.iter().map(|p| SharedString::from(p.name.as_str())).collect::<Vec<_>>()))));
+        let page = &pages[sel];
+        b.set_sp_name(page.name.as_str().into());
+        let rows: Vec<SpRow> = page
+            .rows
+            .iter()
+            .map(|w| {
+                let arg = match w {
+                    display::Widget::Action { arg, .. } => arg.as_str(),
+                    _ => "",
+                };
+                SpRow { kind: w.type_index() as i32, text: w.text().unwrap_or("").into(), has_text: w.text().is_some(), arg: arg.into(), hint: w.arg_hint().into() }
+            })
+            .collect();
+        b.set_sp_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    }
+
+    /// Changes the pages of the selected Media Display, saves them and redraws its screen. `rebuild` says whether
+    /// the editor must be redrawn too (not while typing, or the box would lose the cursor).
+    fn sp_edit(&self, rebuild: bool, f: impl FnOnce(&mut Vec<display::PageDef>, &mut usize)) {
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(dev) = self.sp_dev(&st) else { return };
+            let mut pages = st.cfg.pages(&dev);
+            let mut sel = st.sp_sel.min(pages.len().saturating_sub(1));
+            f(&mut pages, &mut sel);
+            if pages.is_empty() {
+                pages = display::default_pages();
+            }
+            st.sp_sel = sel.min(pages.len() - 1);
+            st.cfg.set_pages(&dev, pages);
+            st.cfg.save();
+            if let Some(d) = st.devs.iter_mut().find(|d| d.id == dev) {
+                d.redraw = true;
+            }
+        }
+        if rebuild {
+            self.sp_show();
+        }
+        self.sp_preview();
+        self.tick_displays();
+    }
+
+    fn sp_select(&self, i: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.sp_sel = i.max(0) as usize;
+            st.sp_opt = 0;
+        }
+        self.sp_show();
+    }
+
+    /// Moves the chosen line on the virtual screen.
+    fn sp_option(&self, d: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(dev) = self.sp_dev(&st) else { return };
+            let pages = st.cfg.pages(&dev);
+            let sel = st.sp_sel.min(pages.len().saturating_sub(1));
+            let mut nav = display::Nav { page: sel, option: st.sp_opt };
+            nav.fix(&pages);
+            nav.turn_option(d, &pages);
+            st.sp_opt = nav.option;
+        }
+        self.sp_preview();
+    }
+
+    /// Draws the virtual screen: the page being edited, as the deck's own screen would show it right now.
+    fn sp_preview(&self) {
+        let st = self.st.borrow();
+        let Some(dev) = self.sp_dev(&st) else { return };
+        let Some(d) = st.devs.iter().find(|d| d.id == dev) else { return };
+        let pages = st.cfg.pages(&dev);
+        let sel = st.sp_sel.min(pages.len().saturating_sub(1));
+        let metrics = st.metrics.lock().map(|m| m.clone()).unwrap_or_default();
+        let info = display::Info { metrics: &metrics, discord: &st.discord, obs_connected: st.obs_connected, clock: chrono::Local::now().format("%H:%M").to_string() };
+        let mut nav = display::Nav { page: sel, option: st.sp_opt };
+        nav.fix(&pages);
+        let rows = display::render(&nav, &pages, &info, d.caps.cols.max(1), d.caps.rows.max(1));
+        let style = match d.desc.screen {
+            Some(opendesk_device::descriptor::Screen::CharI2c { .. }) | Some(opendesk_device::descriptor::Screen::CharParallel { .. }) => screenview::Style::Lcd,
+            _ => screenview::Style::Oled,
+        };
+        let f = screenview::frame(&rows, d.caps.cols.max(1), style);
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(f.w as u32, f.h as u32);
+        buf.make_mut_bytes().copy_from_slice(&screenview::rgba(&f, style));
+        // Whole-number scaling keeps every pixel square; the picture fits the narrow editor column.
+        let scale = (300 / f.w.max(1)).clamp(1, 4);
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        b.set_sp_image(slint::Image::from_rgba8(buf));
+        b.set_sp_img_w((f.w * scale) as i32);
+        b.set_sp_img_h((f.h * scale) as i32);
+        b.set_sp_screen_note(
+            match style {
+                screenview::Style::Oled => format!("OLED, {} x {} pixels, {} characters by {} rows, 8 x 8 pixels each.", f.w, f.h, d.caps.cols, d.caps.rows),
+                screenview::Style::Lcd => format!("Character LCD, {} x {}, 5 x 8 dots each. Letter shapes on a real LCD differ slightly.", d.caps.cols, d.caps.rows),
+            }
+            .into(),
+        );
+    }
+
+    /// The pages editor text and the virtual screen; both follow the same selection.
+    fn sp_refresh_all(&self) {
+        self.sp_show();
+        self.sp_preview();
+    }
+
+    fn sp_add_page(&self) {
+        self.sp_edit(true, |pages, sel| {
+            if pages.len() < display::MAX_PAGES {
+                pages.push(display::PageDef { name: format!("Page {}", pages.len() + 1), rows: Vec::new() });
+                *sel = pages.len() - 1;
+            }
+        });
+    }
+
+    fn sp_del_page(&self) {
+        self.sp_edit(true, |pages, sel| {
+            if pages.len() > 1 && *sel < pages.len() {
+                pages.remove(*sel);
+                *sel = (*sel).min(pages.len() - 1);
+            }
+        });
+    }
+
+    fn sp_rename(&self, name: &str) {
+        let name: String = name.chars().filter(|c| (' '..='~').contains(c)).take(display::MAX_NAME).collect();
+        // The page tabs show the name, so they are redrawn; the box the user types in is left alone.
+        self.sp_edit(false, |pages, sel| {
+            if let Some(p) = pages.get_mut(*sel) {
+                p.name = name;
+            }
+        });
+        let st = self.st.borrow();
+        if let Some(dev) = self.sp_dev(&st) {
+            let pages = st.cfg.pages(&dev);
+            self.ui().global::<Backend>().set_sp_pages(ModelRc::from(Rc::new(VecModel::from(
+                pages.iter().map(|p| SharedString::from(p.name.as_str())).collect::<Vec<_>>(),
+            ))));
+        }
+    }
+
+    fn sp_add_row(&self) {
+        self.sp_edit(true, |pages, sel| {
+            if let Some(p) = pages.get_mut(*sel) {
+                if p.rows.len() < display::MAX_ROWS {
+                    p.rows.push(display::Widget::Text(String::new()));
+                }
+            }
+        });
+    }
+
+    fn sp_del_row(&self, i: i32) {
+        self.sp_edit(true, |pages, sel| {
+            if let Some(p) = pages.get_mut(*sel) {
+                if (i as usize) < p.rows.len() {
+                    p.rows.remove(i as usize);
+                }
+            }
+        });
+    }
+
+    fn sp_move_row(&self, i: i32, dir: i32) {
+        self.sp_edit(true, |pages, sel| {
+            if let Some(p) = pages.get_mut(*sel) {
+                let (a, b) = (i as usize, i + dir);
+                if b >= 0 && (b as usize) < p.rows.len() && a < p.rows.len() {
+                    p.rows.swap(a, b as usize);
+                }
+            }
+        });
+    }
+
+    fn sp_row_kind(&self, i: i32, kind: i32) {
+        self.sp_edit(true, |pages, sel| {
+            if let Some(w) = pages.get_mut(*sel).and_then(|p| p.rows.get_mut(i as usize)) {
+                *w = display::Widget::of_type(kind.max(0) as usize, w);
+            }
+        });
+    }
+
+    fn sp_row_text(&self, i: i32, text: &str) {
+        self.sp_edit(false, |pages, sel| {
+            if let Some(w) = pages.get_mut(*sel).and_then(|p| p.rows.get_mut(i as usize)) {
+                w.set_text(text);
+            }
+        });
+    }
+
+    fn sp_row_arg(&self, i: i32, arg: &str) {
+        self.sp_edit(false, |pages, sel| {
+            if let Some(display::Widget::Action { arg: a, .. }) = pages.get_mut(*sel).and_then(|p| p.rows.get_mut(i as usize)) {
+                *a = arg.chars().take(60).collect();
+            }
+        });
+    }
+
+    fn sp_reset(&self) {
+        self.sp_edit(true, |pages, sel| {
+            *pages = display::default_pages();
+            *sel = 0;
+        });
+    }
+
     /// What the Devices page says about the firmware of the selected deck.
     fn fw_show(&self) {
         let st = self.st.borrow();
@@ -1787,6 +2050,7 @@ impl App {
 
     fn wiz_show(&self) {
         self.fw_show();
+        self.sp_refresh_all();
         let ui = self.ui();
         let b = ui.global::<Backend>();
         // Entries row.
@@ -2333,6 +2597,17 @@ impl App {
                         }
                     }
                 }
+                // The push button of an encoder selects the chosen line while the screen has the encoders.
+                let takes = {
+                    let st = self.st.borrow();
+                    st.devs.iter().find(|d| d.id == id).is_some_and(|d| i >= d.desc.grid_keys() && i < d.caps.keys && d.is_display())
+                        && !st.cfg.pc_action(&id, st.devs.iter().find(|d| d.id == id).map_or(0, |d| d.slot(i))).kind.starts_with("screen.")
+                };
+                if takes && self.screen_has_encoders(&id) {
+                    self.screen_apply(&id, display::ScreenCmd::Forward);
+                    self.refresh_ui();
+                    return;
+                }
                 // On a Media Display, an unassigned key 0 is "back" and key 1 is "forward".
                 if self.display_input(&id, i, 0) {
                     self.refresh_ui();
@@ -2357,6 +2632,14 @@ impl App {
                     let st = self.st.borrow();
                     st.devs.iter().find(|d| d.id == id).map(|d| d.caps.keys + 2 * e + usize::from(n < 0))
                 };
+                // On a page of its own screen with lines to select, the screen takes the encoders: turning chooses a
+                // line. (An encoder that is mapped to move around on the screen keeps doing that.)
+                if n != 0 && self.screen_has_encoders(&id) && !self.st.borrow().cfg.encoder(&id, e).kind.starts_with("screen.") {
+                    for _ in 0..n.unsigned_abs().min(6) {
+                        self.screen_apply(&id, display::ScreenCmd::Option(n.signum()));
+                    }
+                    return;
+                }
                 // An encoder with a mapping (volume or screen) handles its own turns.
                 if self.encoder_turn(&id, e, n) {
                     return;
@@ -2604,7 +2887,7 @@ fn demo_deck(cfg: &mut Config) -> Found {
     // Mapped to Discord's speakers, which is not connected in a demo: turning it changes nothing real.
     cfg.set_encoder("DEMO", 0, config::EncoderMap { kind: "discord.output".into(), arg: String::new(), step: 5 });
     cfg.set_label("DEMO", 13, "Copy");
-    cfg.set_icon("DEMO", 13, Some(icons::IconSpec { bg: "3B8CFF".into(), bg2: "A56BFF".into(), border: "FFFFFF".into(), size: 2, ..icons::IconSpec::new("content_copy", "FFFFFF") }));
+    cfg.set_icon("DEMO", 13, Some(icons::IconSpec { bg: "3B8CFF".into(), bg2: "A56BFF".into(), border: "FFFFFF".into(), size: 2, text: "x3".into(), ..icons::IconSpec::new("content_copy", "FFFFFF") }));
     cfg.set_icon("DEMO", 12, Some(icons::IconSpec::new("celebration", "F5A524")));
     cfg.set_label("DEMO", 12, "Greet");
     Found { id: "DEMO".into(), port: "demo".into(), caps, desc, slots }
@@ -2735,6 +3018,8 @@ fn main() {
             want_dev: None,
             quiet_saves: 0,
             quiet_done: String::new(),
+            sp_sel: 0,
+            sp_opt: 0,
             designs: Vec::new(),
             forms: HashMap::new(),
             wiz_sel: 0,
@@ -2809,6 +3094,30 @@ fn main() {
         let a = app.clone();
         b.on_fw_new(move || a.fw_new());
         let a = app.clone();
+        b.on_sp_select(move |i| a.sp_select(i));
+        let a = app.clone();
+        b.on_sp_option(move |d| a.sp_option(d));
+        let a = app.clone();
+        b.on_sp_add_page(move || a.sp_add_page());
+        let a = app.clone();
+        b.on_sp_del_page(move || a.sp_del_page());
+        let a = app.clone();
+        b.on_sp_rename(move |t| a.sp_rename(&t));
+        let a = app.clone();
+        b.on_sp_add_row(move || a.sp_add_row());
+        let a = app.clone();
+        b.on_sp_del_row(move |i| a.sp_del_row(i));
+        let a = app.clone();
+        b.on_sp_move_row(move |i, d| a.sp_move_row(i, d));
+        let a = app.clone();
+        b.on_sp_row_kind(move |i, k| a.sp_row_kind(i, k));
+        let a = app.clone();
+        b.on_sp_row_text(move |i, t| a.sp_row_text(i, &t));
+        let a = app.clone();
+        b.on_sp_row_arg(move |i, t| a.sp_row_arg(i, &t));
+        let a = app.clone();
+        b.on_sp_reset(move || a.sp_reset());
+        let a = app.clone();
         b.on_discard_changes(move || a.discard_changes());
         let a = app.clone();
         b.on_revert(move || a.load_editor());
@@ -2852,6 +3161,8 @@ fn main() {
         b.on_icon_border(move |i| a.icon_color(3, i));
         let a = app.clone();
         b.on_icon_size(move |i| a.icon_size(i));
+        let a = app.clone();
+        b.on_icon_text(move |t| a.icon_text(&t));
         let a = app.clone();
         b.on_icon_import(move || a.icon_import());
         let a = app.clone();
@@ -2932,7 +3243,22 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     // `--demo` shows a virtual deck with sample keys (for screenshots; run it with its own APPDATA).
     if args.iter().any(|a| a == "--demo") {
-        let found = demo_deck(&mut app.st.borrow_mut().cfg);
+        #[allow(unused_mut)]
+        let mut found = demo_deck(&mut app.st.borrow_mut().cfg);
+        // `--demo-display` makes the demo deck a Media Display with a 16x8 character screen.
+        if args.iter().any(|a| a == "--demo-display") {
+            found.caps.role = 2;
+            found.caps.cols = 16;
+            found.caps.rows = 8;
+            found.desc.role = 2;
+            found.desc.screen = Some(opendesk_device::descriptor::Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
+            // `--demo-lcd` makes it a 20x4 character LCD instead.
+            if args.iter().any(|a| a == "--demo-lcd") {
+                found.caps.cols = 20;
+                found.caps.rows = 4;
+                found.desc.screen = Some(opendesk_device::descriptor::Screen::CharI2c { addr: 0x27, cols: 20, rows: 4, sda: 4, scl: 5 });
+            }
+        }
         let _ = demo_tx.send(Msg::Device(DevMsg::Connected(Box::new(found))));
         let _ = demo_tx.send(Msg::Device(DevMsg::Slider("DEMO".into(), 0, 700)));
         let _ = demo_tx.send(Msg::Device(DevMsg::Slider("DEMO".into(), 1, 300)));

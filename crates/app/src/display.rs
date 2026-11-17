@@ -5,29 +5,197 @@ use crate::discord;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub const PAGES: [&str; 3] = ["System", "Discord", "OBS"];
+/// Most pages a screen can have, rows on a page, and characters in a page's name (the device shows 12).
+pub const MAX_PAGES: usize = 8;
+pub const MAX_ROWS: usize = 8;
+pub const MAX_NAME: usize = 12;
 
-/// Things the display can do when the user presses forward on an option.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activate {
-    DiscordMute,
-    DiscordDeafen,
-    ObsRecord,
-    ObsStream,
-    ObsReplay,
+/// One line of a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Widget {
+    Text(String),
+    Blank,
+    Cpu,
+    CpuBar,
+    Ram,
+    RamBar,
+    Clock,
+    ClockUptime,
+    ObsStatus,
+    /// A line the user can select and run: what it is called, the action kind (see `integrations::KINDS`), and its
+    /// argument.
+    Action { label: String, kind: String, arg: String },
 }
 
-impl Activate {
-    /// The PC action kind this runs.
-    pub fn kind(self) -> &'static str {
+/// A page the user can flip to: its name and its lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageDef {
+    pub name: String,
+    pub rows: Vec<Widget>,
+}
+
+impl PageDef {
+    pub fn actions(&self) -> Vec<&Widget> {
+        self.rows.iter().filter(|w| matches!(w, Widget::Action { .. })).collect()
+    }
+}
+
+fn action(label: &str, kind: &str) -> Widget {
+    Widget::Action { label: label.into(), kind: kind.into(), arg: String::new() }
+}
+
+/// The pages a Media Display has until the user changes them.
+pub fn default_pages() -> Vec<PageDef> {
+    vec![
+        PageDef { name: "System".into(), rows: vec![Widget::Cpu, Widget::CpuBar, Widget::Ram, Widget::RamBar, Widget::ClockUptime] },
+        PageDef { name: "Discord".into(), rows: vec![action("Mic", "discord.mute"), action("Sound", "discord.deafen")] },
+        PageDef {
+            name: "OBS".into(),
+            rows: vec![Widget::ObsStatus, action("Record", "obs.record"), action("Stream", "obs.stream"), action("Save replay", "obs.replay")],
+        },
+    ]
+}
+
+/// The kinds of line that are not actions, as (id stored in the settings file, name shown in the editor).
+pub const FIXED_ROWS: [(&str, &str); 9] = [
+    ("text", "Text"),
+    ("blank", "Blank line"),
+    ("cpu", "CPU load"),
+    ("cpubar", "CPU bar"),
+    ("ram", "Memory use"),
+    ("rambar", "Memory bar"),
+    ("clock", "Clock"),
+    ("clockup", "Clock and uptime"),
+    ("obs", "OBS status"),
+];
+
+/// Every kind of line the editor offers, in order: the fixed ones, then each action.
+pub fn row_type_names() -> Vec<String> {
+    let mut v: Vec<String> = FIXED_ROWS.iter().map(|(_, n)| n.to_string()).collect();
+    v.extend(action_kinds().iter().map(|k| action_name(k)));
+    v
+}
+
+/// Actions a line can run: everything except the choices that only move around on a screen.
+fn action_kinds() -> Vec<&'static crate::integrations::Kind> {
+    crate::integrations::KINDS.iter().filter(|k| k.group != "screen").collect()
+}
+
+fn action_name(k: &crate::integrations::Kind) -> String {
+    let cat = crate::integrations::CATEGORIES.iter().find(|c| c.ty == 4 && c.group == k.group).map_or("", |c| c.label);
+    format!("{cat}: {}", k.label)
+}
+
+impl Widget {
+    /// Index into `row_type_names()`.
+    pub fn type_index(&self) -> usize {
+        let fixed = |id: &str| FIXED_ROWS.iter().position(|(i, _)| *i == id).unwrap_or(0);
         match self {
-            Activate::DiscordMute => "discord.mute",
-            Activate::DiscordDeafen => "discord.deafen",
-            Activate::ObsRecord => "obs.record",
-            Activate::ObsStream => "obs.stream",
-            Activate::ObsReplay => "obs.replay",
+            Widget::Text(_) => fixed("text"),
+            Widget::Blank => fixed("blank"),
+            Widget::Cpu => fixed("cpu"),
+            Widget::CpuBar => fixed("cpubar"),
+            Widget::Ram => fixed("ram"),
+            Widget::RamBar => fixed("rambar"),
+            Widget::Clock => fixed("clock"),
+            Widget::ClockUptime => fixed("clockup"),
+            Widget::ObsStatus => fixed("obs"),
+            Widget::Action { kind, .. } => FIXED_ROWS.len() + action_kinds().iter().position(|k| k.id == kind).unwrap_or(0),
         }
     }
+
+    /// A line of the kind at `index` in `row_type_names()`, keeping the text, label or argument it had where that makes sense.
+    pub fn of_type(index: usize, old: &Widget) -> Widget {
+        let (old_text, old_arg) = match old {
+            Widget::Text(t) => (t.clone(), String::new()),
+            Widget::Action { label, arg, .. } => (label.clone(), arg.clone()),
+            _ => (String::new(), String::new()),
+        };
+        if index < FIXED_ROWS.len() {
+            return match FIXED_ROWS[index].0 {
+                "text" => Widget::Text(old_text),
+                "blank" => Widget::Blank,
+                "cpu" => Widget::Cpu,
+                "cpubar" => Widget::CpuBar,
+                "ram" => Widget::Ram,
+                "rambar" => Widget::RamBar,
+                "clock" => Widget::Clock,
+                "clockup" => Widget::ClockUptime,
+                _ => Widget::ObsStatus,
+            };
+        }
+        let kinds = action_kinds();
+        let k = kinds.get(index - FIXED_ROWS.len()).copied().unwrap_or(kinds[0]);
+        Widget::Action { label: if old_text.is_empty() { k.short.to_string() } else { old_text }, kind: k.id.to_string(), arg: old_arg }
+    }
+
+    /// The text box of the editor: the words of a Text line or the label of an action. None for the others.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Widget::Text(t) => Some(t),
+            Widget::Action { label, .. } => Some(label),
+            _ => None,
+        }
+    }
+
+    pub fn set_text(&mut self, s: &str) {
+        let s: String = s.chars().filter(|c| (' '..='~').contains(c)).take(32).collect();
+        match self {
+            Widget::Text(t) => *t = s,
+            Widget::Action { label, .. } => *label = s,
+            _ => {}
+        }
+    }
+
+    /// The argument box (what a Scene line switches to, for example) when the action takes one.
+    pub fn arg_hint(&self) -> &'static str {
+        match self {
+            Widget::Action { kind, .. } => crate::integrations::KINDS.iter().find(|k| k.id == *kind).map_or("", |k| k.hint),
+            _ => "",
+        }
+    }
+}
+
+/// The settings file form of a line: (type id, action kind, argument, text or label).
+pub fn widget_to_fields(w: &Widget) -> (&'static str, String, String, String) {
+    let fixed = |id: &'static str| (id, String::new(), String::new(), String::new());
+    match w {
+        Widget::Text(t) => ("text", String::new(), String::new(), t.clone()),
+        Widget::Blank => fixed("blank"),
+        Widget::Cpu => fixed("cpu"),
+        Widget::CpuBar => fixed("cpubar"),
+        Widget::Ram => fixed("ram"),
+        Widget::RamBar => fixed("rambar"),
+        Widget::Clock => fixed("clock"),
+        Widget::ClockUptime => fixed("clockup"),
+        Widget::ObsStatus => fixed("obs"),
+        Widget::Action { label, kind, arg } => ("action", kind.clone(), arg.clone(), label.clone()),
+    }
+}
+
+pub fn widget_from_fields(ty: &str, kind: &str, arg: &str, text: &str) -> Option<Widget> {
+    Some(match ty {
+        "text" => Widget::Text(text.to_string()),
+        "blank" => Widget::Blank,
+        "cpu" => Widget::Cpu,
+        "cpubar" => Widget::CpuBar,
+        "ram" => Widget::Ram,
+        "rambar" => Widget::RamBar,
+        "clock" => Widget::Clock,
+        "clockup" => Widget::ClockUptime,
+        "obs" => Widget::ObsStatus,
+        "action" if crate::integrations::KINDS.iter().any(|k| k.id == kind) => {
+            Widget::Action { label: text.to_string(), kind: kind.to_string(), arg: arg.to_string() }
+        }
+        _ => return None,
+    })
+}
+
+/// Something the display runs when the user presses forward on a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Activate {
+    pub kind: String,
+    pub arg: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,54 +286,60 @@ pub struct Nav {
 }
 
 impl Nav {
-    pub fn option_count(page: usize) -> usize {
-        match page {
-            1 => 2,
-            2 => 3,
-            _ => 0,
+    /// Lines on the page that can be selected.
+    pub fn option_count(pages: &[PageDef], page: usize) -> usize {
+        pages.get(page).map_or(0, |p| p.actions().len())
+    }
+
+    /// Pulls the position back inside the pages, which may have been edited since.
+    pub fn fix(&mut self, pages: &[PageDef]) {
+        if pages.is_empty() {
+            *self = Nav::default();
+            return;
+        }
+        self.page %= pages.len();
+        let n = Nav::option_count(pages, self.page);
+        if self.option >= n.max(1) {
+            self.option = 0;
         }
     }
 
-    pub fn turn_page(&mut self, delta: i32) {
-        let n = PAGES.len() as i32;
+    pub fn turn_page(&mut self, delta: i32, pages: &[PageDef]) {
+        let n = pages.len().max(1) as i32;
         self.page = (self.page as i32 + delta.signum()).rem_euclid(n) as usize;
         self.option = 0;
     }
 
-    pub fn turn_option(&mut self, delta: i32) {
-        let n = Nav::option_count(self.page) as i32;
+    pub fn turn_option(&mut self, delta: i32, pages: &[PageDef]) {
+        let n = Nav::option_count(pages, self.page) as i32;
         if n > 0 {
             self.option = (self.option as i32 + delta.signum()).rem_euclid(n) as usize;
         }
     }
 
-    /// Forward: do the selected option, if the page has one.
-    pub fn forward(&self) -> Option<Activate> {
-        match (self.page, self.option) {
-            (1, 0) => Some(Activate::DiscordMute),
-            (1, 1) => Some(Activate::DiscordDeafen),
-            (2, 0) => Some(Activate::ObsRecord),
-            (2, 1) => Some(Activate::ObsStream),
-            (2, 2) => Some(Activate::ObsReplay),
+    /// Forward: do the selected line, if the page has one.
+    pub fn forward(&self, pages: &[PageDef]) -> Option<Activate> {
+        match pages.get(self.page)?.actions().get(self.option)? {
+            Widget::Action { kind, arg, .. } => Some(Activate { kind: kind.clone(), arg: arg.clone() }),
             _ => None,
         }
     }
 
-    /// Back: leave the option selection (first option).
+    /// Back: leave the selection (first option).
     pub fn back(&mut self) {
         self.option = 0;
     }
 
-    /// Runs a screen command. Returns what to do when it was "forward" on an option that does something.
+    /// Runs a screen command. Returns what to do when it was "forward" on a line that does something.
     /// The second value says whether the page changed (the screen must be redrawn from scratch).
-    pub fn apply(&mut self, c: ScreenCmd) -> (Option<Activate>, bool) {
+    pub fn apply(&mut self, c: ScreenCmd, pages: &[PageDef]) -> (Option<Activate>, bool) {
         let before = self.page;
         let mut act = None;
         match c {
-            ScreenCmd::Page(d) => self.turn_page(d),
-            ScreenCmd::Option(d) => self.turn_option(d),
+            ScreenCmd::Page(d) => self.turn_page(d, pages),
+            ScreenCmd::Option(d) => self.turn_option(d, pages),
             ScreenCmd::Back => self.back(),
-            ScreenCmd::Forward => act = self.forward(),
+            ScreenCmd::Forward => act = self.forward(pages),
         }
         (act, self.page != before)
     }
@@ -207,53 +381,73 @@ fn uptime(secs: u64) -> String {
     }
 }
 
+/// True when the screen's own controls take the encoders of its deck: the page being shown has lines to select and is
+/// not the first page, which is Home. On Home and on pages with nothing to select (System, say) the encoders keep
+/// their own mappings, such as volume.
+pub fn screen_takes_encoders(pages: &[PageDef], page: usize) -> bool {
+    if pages.is_empty() {
+        return false;
+    }
+    let page = page % pages.len();
+    page != 0 && !pages[page].actions().is_empty()
+}
+
+/// What a line that runs something says on its right: the live state for Discord, "offline" when the program it
+/// talks to is not connected.
+fn action_status(kind: &str, info: &Info) -> String {
+    match kind {
+        "discord.mute" if info.discord.connected => if info.discord.mute { "MUTED" } else { "live" }.into(),
+        "discord.deafen" if info.discord.connected => if info.discord.deaf { "OFF" } else { "on" }.into(),
+        k if k.starts_with("discord.") => "offline".into(),
+        k if k.starts_with("obs.") && !info.obs_connected => "offline".into(),
+        _ => String::new(),
+    }
+}
+
 /// Draws the current page into `rows` rows of `cols` characters.
-pub fn render(nav: &Nav, info: &Info, cols: usize, rows: usize) -> Vec<Row> {
+pub fn render(nav: &Nav, pages: &[PageDef], info: &Info, cols: usize, rows: usize) -> Vec<Row> {
+    let blank = || Row::Text(" ".repeat(cols));
     let mut out: Vec<Row> = Vec::new();
-    let header = two(&PAGES[nav.page % PAGES.len()].to_uppercase(), &format!("{}/{}", nav.page + 1, PAGES.len()), cols);
+    let Some(page) = pages.get(nav.page % pages.len().max(1)) else {
+        out.resize(rows, blank());
+        return out;
+    };
+    let header = two(&page.name.to_uppercase(), &format!("{}/{}", nav.page % pages.len() + 1, pages.len()), cols);
     out.push(Row::Text(fit(&header, cols)));
-    let mark = |i: usize| if nav.option == i { ">" } else { " " };
     let cpu = info.metrics.cpu.round().clamp(0.0, 100.0) as u8;
     let mem = info.metrics.mem_percent();
-
     let tall = rows >= 6;
-    match nav.page % PAGES.len() {
-        0 => {
-            out.push(Row::Text(fit(&two("CPU", &format!("{cpu}%"), cols), cols)));
-            if tall {
-                out.push(Row::Bar(cpu));
-            }
-            out.push(Row::Text(fit(&two("RAM", &format!("{mem}%"), cols), cols)));
-            if tall {
-                out.push(Row::Bar(mem));
-            }
-            out.push(Row::Text(fit(&two(&info.clock, &format!("up {}", uptime(info.metrics.uptime_secs)), cols), cols)));
-        }
-        1 => {
-            if info.discord.connected {
-                out.push(Row::Text(fit(&two(&format!("{} Mic", mark(0)), if info.discord.mute { "MUTED" } else { "live" }, cols), cols)));
-                out.push(Row::Text(fit(&two(&format!("{} Sound", mark(1)), if info.discord.deaf { "OFF" } else { "on" }, cols), cols)));
-            } else {
-                out.push(Row::Text(fit("Discord offline", cols)));
-            }
-        }
-        _ => {
-            out.push(Row::Text(fit(&two("OBS", if info.obs_connected { "connected" } else { "offline" }, cols), cols)));
-            if info.obs_connected {
-                out.push(Row::Text(fit(&format!("{} Record", mark(0)), cols)));
-                out.push(Row::Text(fit(&format!("{} Stream", mark(1)), cols)));
-                out.push(Row::Text(fit(&format!("{} Save replay", mark(2)), cols)));
+    let mut option = 0usize;
+    // Where each selectable line landed, for a screen too short to show them all.
+    let mut at: Vec<usize> = Vec::new();
+    for w in &page.rows {
+        match w {
+            Widget::Text(t) => out.push(Row::Text(fit(t, cols))),
+            Widget::Blank => out.push(blank()),
+            Widget::Cpu => out.push(Row::Text(fit(&two("CPU", &format!("{cpu}%"), cols), cols))),
+            Widget::CpuBar if tall => out.push(Row::Bar(cpu)),
+            Widget::Ram => out.push(Row::Text(fit(&two("RAM", &format!("{mem}%"), cols), cols))),
+            Widget::RamBar if tall => out.push(Row::Bar(mem)),
+            Widget::CpuBar | Widget::RamBar => {}
+            Widget::Clock => out.push(Row::Text(fit(&info.clock, cols))),
+            Widget::ClockUptime => out.push(Row::Text(fit(&two(&info.clock, &format!("up {}", uptime(info.metrics.uptime_secs)), cols), cols))),
+            Widget::ObsStatus => out.push(Row::Text(fit(&two("OBS", if info.obs_connected { "connected" } else { "offline" }, cols), cols))),
+            Widget::Action { label, kind, .. } => {
+                let mark = if nav.option == option { ">" } else { " " };
+                at.push(out.len());
+                out.push(Row::Text(fit(&two(&format!("{mark} {label}"), &action_status(kind, info), cols), cols)));
+                option += 1;
             }
         }
     }
-    // A two row LCD shows the header and the selected line only.
+    // A two row LCD shows the header and one line only: the selected one, or the first.
     if rows <= 2 && out.len() > 2 {
-        let pick = if nav.page == 0 { 1 } else { (1 + nav.option).min(out.len() - 1) };
+        let pick = at.get(nav.option).copied().unwrap_or(1).min(out.len() - 1);
         out = vec![out[0].clone(), out[pick].clone()];
     }
     out.truncate(rows);
     while out.len() < rows {
-        out.push(Row::Text(" ".repeat(cols)));
+        out.push(blank());
     }
     out
 }
@@ -321,11 +515,15 @@ mod tests {
         rows.iter().map(|r| if let Row::Text(t) = r { t.clone() } else { "<bar>".into() }).collect()
     }
 
+    fn pages() -> Vec<PageDef> {
+        default_pages()
+    }
+
     #[test]
     fn system_page_on_a_tall_screen() {
         let m = metrics();
         let d = discord::State::default();
-        let r = render(&Nav::default(), &info(&m, &d), 16, 8);
+        let r = render(&Nav::default(), &pages(), &info(&m, &d), 16, 8);
         assert_eq!(r.len(), 8);
         let t = texts(&r);
         assert_eq!(t[0], "SYSTEM       1/3");
@@ -341,13 +539,13 @@ mod tests {
     fn small_lcd_shows_header_and_one_line() {
         let m = metrics();
         let d = discord::State::default();
-        let r = render(&Nav::default(), &info(&m, &d), 16, 2);
+        let r = render(&Nav::default(), &pages(), &info(&m, &d), 16, 2);
         assert_eq!(r.len(), 2);
         assert!(texts(&r)[0].starts_with("SYSTEM"));
         assert!(texts(&r)[1].starts_with("CPU"));
         let nav = Nav { page: 1, option: 1 };
         let d = discord::State { connected: true, mute: true, deaf: false, status: String::new(), ..Default::default() };
-        let r = render(&nav, &info(&m, &d), 16, 2);
+        let r = render(&nav, &pages(), &info(&m, &d), 16, 2);
         assert!(texts(&r)[1].contains("Sound"), "{:?}", texts(&r));
     }
 
@@ -355,49 +553,135 @@ mod tests {
     fn discord_page_marks_the_selected_option() {
         let m = metrics();
         let d = discord::State { connected: true, mute: true, deaf: false, status: String::new(), ..Default::default() };
-        let r = texts(&render(&Nav { page: 1, option: 0 }, &info(&m, &d), 16, 8));
+        let r = texts(&render(&Nav { page: 1, option: 0 }, &pages(), &info(&m, &d), 16, 8));
         assert_eq!(r[1], "> Mic      MUTED");
         assert_eq!(r[2], "  Sound       on");
         let off = discord::State::default();
-        assert_eq!(texts(&render(&Nav { page: 1, option: 0 }, &info(&m, &off), 16, 8))[1], "Discord offline ");
+        assert_eq!(texts(&render(&Nav { page: 1, option: 0 }, &pages(), &info(&m, &off), 16, 8))[1], "> Mic    offline");
     }
 
     #[test]
     fn navigation_wraps_and_activates() {
+        let p = pages();
+        let act = |kind: &str| Some(Activate { kind: kind.into(), arg: String::new() });
         let mut n = Nav::default();
-        n.turn_page(-1);
+        n.turn_page(-1, &p);
         assert_eq!(n.page, 2);
-        n.turn_page(1);
+        n.turn_page(1, &p);
         assert_eq!(n.page, 0);
-        assert_eq!(n.forward(), None);
-        n.turn_page(1);
-        n.turn_option(1);
-        assert_eq!(n.forward(), Some(Activate::DiscordDeafen));
-        n.turn_option(1);
+        assert_eq!(n.forward(&p), None);
+        n.turn_page(1, &p);
+        n.turn_option(1, &p);
+        assert_eq!(n.forward(&p), act("discord.deafen"));
+        n.turn_option(1, &p);
         assert_eq!(n.option, 0);
-        n.turn_page(1);
-        n.turn_option(-1);
-        assert_eq!(n.forward(), Some(Activate::ObsReplay));
+        n.turn_page(1, &p);
+        n.turn_option(-1, &p);
+        assert_eq!(n.forward(&p), act("obs.replay"));
         n.back();
-        assert_eq!(n.forward(), Some(Activate::ObsRecord));
-        assert_eq!(Activate::ObsRecord.kind(), "obs.record");
+        assert_eq!(n.forward(&p), act("obs.record"));
     }
 
     #[test]
     fn screen_commands_drive_the_navigation() {
+        let p = pages();
+        let deafen = Some(Activate { kind: "discord.deafen".into(), arg: String::new() });
         let mut n = Nav::default();
-        assert_eq!(n.apply(ScreenCmd::Page(1)), (None, true));
+        assert_eq!(n.apply(ScreenCmd::Page(1), &p), (None, true));
         assert_eq!(n.page, 1);
-        assert_eq!(n.apply(ScreenCmd::Option(1)), (None, false));
+        assert_eq!(n.apply(ScreenCmd::Option(1), &p), (None, false));
         assert_eq!(n.option, 1);
-        assert_eq!(n.apply(ScreenCmd::Forward), (Some(Activate::DiscordDeafen), false));
-        assert_eq!(n.apply(ScreenCmd::Back), (None, false));
+        assert_eq!(n.apply(ScreenCmd::Forward, &p), (deafen, false));
+        assert_eq!(n.apply(ScreenCmd::Back, &p), (None, false));
         assert_eq!(n.option, 0);
-        assert_eq!(n.apply(ScreenCmd::Page(-1)), (None, true));
+        assert_eq!(n.apply(ScreenCmd::Page(-1), &p), (None, true));
         assert_eq!(n.page, 0);
         // Page 0 has no options: choosing one does nothing.
-        assert_eq!(n.apply(ScreenCmd::Option(1)), (None, false));
+        assert_eq!(n.apply(ScreenCmd::Option(1), &p), (None, false));
         assert_eq!(n.option, 0);
+    }
+
+    #[test]
+    fn edited_pages_are_drawn_and_navigated() {
+        let m = metrics();
+        let d = discord::State::default();
+        let custom = vec![
+            PageDef { name: "Lights".into(), rows: vec![Widget::Text("Studio".into()), action("Desk", "hue.toggle"), Widget::Blank, action("Key", "keylight.toggle")] },
+            PageDef { name: "Empty".into(), rows: vec![] },
+        ];
+        let mut nav = Nav::default();
+        let t = texts(&render(&nav, &custom, &info(&m, &d), 16, 8));
+        assert_eq!(t[0], "LIGHTS       1/2");
+        assert_eq!(t[1], "Studio          ");
+        assert_eq!(t[2], "> Desk          ");
+        assert_eq!(t[3], " ".repeat(16));
+        assert_eq!(t[4], "  Key           ");
+        nav.turn_option(1, &custom);
+        assert_eq!(nav.forward(&custom), Some(Activate { kind: "keylight.toggle".into(), arg: String::new() }));
+        // A page with nothing on it still shows its header.
+        nav.turn_page(1, &custom);
+        let e = texts(&render(&nav, &custom, &info(&m, &d), 16, 4));
+        assert_eq!(e[0], "EMPTY        2/2");
+        assert_eq!(nav.forward(&custom), None);
+    }
+
+    #[test]
+    fn only_interactive_pages_other_than_home_take_the_encoders() {
+        let p = default_pages(); // System (home, nothing to select), Discord, OBS
+        assert!(!screen_takes_encoders(&p, 0));
+        assert!(screen_takes_encoders(&p, 1));
+        assert!(screen_takes_encoders(&p, 2));
+        assert!(screen_takes_encoders(&p, 4), "wraps like the page does");
+        // Home keeps the knobs even when it has lines to select; a page with nothing to select keeps them too.
+        let mine = vec![
+            PageDef { name: "Home".into(), rows: vec![action("Mic", "discord.mute")] },
+            PageDef { name: "Clock".into(), rows: vec![Widget::Clock] },
+            PageDef { name: "Lights".into(), rows: vec![action("Desk", "hue.toggle")] },
+        ];
+        assert!(!screen_takes_encoders(&mine, 0));
+        assert!(!screen_takes_encoders(&mine, 1));
+        assert!(screen_takes_encoders(&mine, 2));
+        assert!(!screen_takes_encoders(&[], 0));
+    }
+
+    #[test]
+    fn a_position_left_over_from_before_an_edit_is_pulled_back() {
+        let custom = vec![PageDef { name: "One".into(), rows: vec![action("A", "obs.record")] }];
+        let mut nav = Nav { page: 5, option: 3 };
+        nav.fix(&custom);
+        assert_eq!(nav, Nav { page: 0, option: 0 });
+        nav.fix(&[]);
+        assert_eq!(nav, Nav::default());
+        // No pages at all still draws something sensible.
+        let m = metrics();
+        let d = discord::State::default();
+        assert_eq!(render(&nav, &[], &info(&m, &d), 16, 4).len(), 4);
+    }
+
+    #[test]
+    fn line_kinds_round_trip_through_the_editor_and_the_settings_file() {
+        let names = row_type_names();
+        assert!(names.len() > FIXED_ROWS.len() + 10);
+        assert!(names.iter().any(|n| n == "OBS Studio: Start / stop recording"), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("Deck screen")), "moving around is not a line");
+        for page in default_pages() {
+            for w in &page.rows {
+                let i = w.type_index();
+                assert_eq!(&Widget::of_type(i, w).type_index(), &i);
+                let (ty, kind, arg, text) = widget_to_fields(w);
+                assert_eq!(widget_from_fields(ty, &kind, &arg, &text).as_ref(), Some(w));
+            }
+        }
+        // Changing the kind keeps the words, and a new action takes its own short name.
+        let t = Widget::Text("hello".into());
+        let i = FIXED_ROWS.len() + action_kinds().iter().position(|k| k.id == "obs.scene").unwrap();
+        assert_eq!(Widget::of_type(i, &t), Widget::Action { label: "hello".into(), kind: "obs.scene".into(), arg: String::new() });
+        assert_eq!(Widget::of_type(i, &Widget::Blank), Widget::Action { label: "Scene".into(), kind: "obs.scene".into(), arg: String::new() });
+        assert_eq!(widget_from_fields("action", "nope", "", ""), None);
+        assert_eq!(widget_from_fields("what", "", "", ""), None);
+        let mut x = Widget::Text(String::new());
+        x.set_text("caf\u{e9} ok");
+        assert_eq!(x.text(), Some("caf ok"));
     }
 
     #[test]
@@ -438,7 +722,7 @@ mod tests {
     fn diff_sends_only_what_changed() {
         let m = metrics();
         let d = discord::State::default();
-        let first = render(&Nav::default(), &info(&m, &d), 16, 8);
+        let first = render(&Nav::default(), &pages(), &info(&m, &d), 16, 8);
         // Nothing on screen yet: everything is drawn after a clear.
         let all = diff(&[], &first, 16, true);
         assert_eq!(all[0], Op::Clear);
@@ -447,7 +731,7 @@ mod tests {
         assert!(diff(&first, &first, 16, false).is_empty());
         // CPU changes: only the CPU text row and its bar.
         let m2 = Metrics { cpu: 80.0, ..metrics() };
-        let next = render(&Nav::default(), &info(&m2, &d), 16, 8);
+        let next = render(&Nav::default(), &pages(), &info(&m2, &d), 16, 8);
         let ops = diff(&first, &next, 16, false);
         assert_eq!(ops.len(), 2, "{ops:?}");
         assert!(matches!(ops[0], Op::Text(1, 0, _)));

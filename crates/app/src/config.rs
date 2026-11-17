@@ -77,6 +77,8 @@ pub struct Config {
     /// What turning each encoder does: (device id, encoder index) to a mapping.
     pub encoders: HashMap<(String, usize), EncoderMap>,
     /// Range and taper of sliders and encoders that control a level. Missing means the full range, linear.
+    /// Pages the user made for a Media Display, by device id. A device without an entry shows the default pages.
+    pub screen_pages: HashMap<String, Vec<crate::display::PageDef>>,
     pub slider_cal: HashMap<(String, usize), Calib>,
     pub encoder_cal: HashMap<(String, usize), Calib>,
 }
@@ -127,6 +129,19 @@ impl Config {
             self.encoders.remove(&k);
         } else {
             self.encoders.insert(k, m);
+        }
+    }
+
+    /// The pages a Media Display shows.
+    pub fn pages(&self, dev: &str) -> Vec<crate::display::PageDef> {
+        self.screen_pages.get(dev).filter(|p| !p.is_empty()).cloned().unwrap_or_else(crate::display::default_pages)
+    }
+
+    pub fn set_pages(&mut self, dev: &str, pages: Vec<crate::display::PageDef>) {
+        if pages == crate::display::default_pages() || pages.is_empty() {
+            self.screen_pages.remove(dev);
+        } else {
+            self.screen_pages.insert(dev.to_string(), pages);
         }
     }
 
@@ -213,6 +228,31 @@ impl Config {
                         );
                     }
                 }
+                (Some("screenpage"), 4) => {
+                    if let Ok(i) = f[2].parse::<usize>() {
+                        let pages = c.screen_pages.entry(f[1].to_string()).or_default();
+                        if i < crate::display::MAX_PAGES {
+                            while pages.len() <= i {
+                                pages.push(crate::display::PageDef { name: String::new(), rows: Vec::new() });
+                            }
+                            pages[i].name = f[3].chars().take(crate::display::MAX_NAME).collect();
+                        }
+                    }
+                }
+                (Some("screenrow"), 8) => {
+                    if let (Ok(p), Ok(r)) = (f[2].parse::<usize>(), f[3].parse::<usize>()) {
+                        if let (Some(w), true) = (crate::display::widget_from_fields(f[4], f[5], f[6], f[7]), p < crate::display::MAX_PAGES && r < crate::display::MAX_ROWS) {
+                            let pages = c.screen_pages.entry(f[1].to_string()).or_default();
+                            while pages.len() <= p {
+                                pages.push(crate::display::PageDef { name: String::new(), rows: Vec::new() });
+                            }
+                            while pages[p].rows.len() <= r {
+                                pages[p].rows.push(crate::display::Widget::Blank);
+                            }
+                            pages[p].rows[r] = w;
+                        }
+                    }
+                }
                 (Some("calib"), 7) => {
                     if let (Ok(i), Ok(min), Ok(max)) = (f[3].parse::<usize>(), f[4].parse::<u8>(), f[5].parse::<u8>()) {
                         let cal = Calib::new(min, max, f[6] == "1");
@@ -228,13 +268,16 @@ impl Config {
                         c.sliders.insert((f[1].to_string(), i), PcAction { kind: f[3].to_string(), arg: f[4].to_string() });
                     }
                 }
-                (Some("icon"), 6 | 9) => {
+                (Some("icon"), 6 | 9 | 10) => {
                     if let Ok(slot) = f[2].parse() {
                         let mut spec = IconSpec { name: f[3].to_string(), fg: f[4].to_string(), bg: f[5].to_string(), ..IconSpec::default() };
-                        if f.len() == 9 {
+                        if f.len() >= 9 {
                             spec.bg2 = f[6].to_string();
                             spec.border = f[7].to_string();
                             spec.size = f[8].parse().unwrap_or(1);
+                        }
+                        if f.len() == 10 {
+                            spec.text = IconSpec::clean_text(f[9]);
                         }
                         c.icons.insert((f[1].to_string(), slot), spec);
                     }
@@ -332,14 +375,15 @@ impl Config {
         icons.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, slot), i) in icons {
             out.push_str(&format!(
-                "icon\t{}\t{slot}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "icon\t{}\t{slot}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 clean(dev),
                 clean(&i.name),
                 clean(&i.fg),
                 clean(&i.bg),
                 clean(&i.bg2),
                 clean(&i.border),
-                i.size
+                i.size,
+                clean(&i.text)
             ));
         }
         let mut encoders: Vec<_> = self.encoders.iter().collect();
@@ -351,6 +395,17 @@ impl Config {
         sliders.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, i), a) in sliders {
             out.push_str(&format!("slider\t{}\t{i}\t{}\t{}\n", clean(dev), clean(&a.kind), clean(&a.arg)));
+        }
+        let mut devs: Vec<_> = self.screen_pages.iter().collect();
+        devs.sort_by(|a, b| a.0.cmp(b.0));
+        for (dev, pages) in devs {
+            for (i, page) in pages.iter().enumerate() {
+                out.push_str(&format!("screenpage\t{}\t{i}\t{}\n", clean(dev), clean(&page.name)));
+                for (j, w) in page.rows.iter().enumerate() {
+                    let (ty, kind, arg, text) = crate::display::widget_to_fields(w);
+                    out.push_str(&format!("screenrow\t{}\t{i}\t{j}\t{ty}\t{}\t{}\t{}\n", clean(dev), clean(&kind), clean(&arg), clean(&text)));
+                }
+            }
         }
         for (what, map) in [("slider", &self.slider_cal), ("encoder", &self.encoder_cal)] {
             let mut cals: Vec<_> = map.iter().collect();
@@ -501,6 +556,30 @@ mod tests {
     }
 
     #[test]
+    fn screen_pages_round_trip_and_the_defaults_are_not_stored() {
+        use crate::display::{default_pages, PageDef, Widget};
+        let mut c = Config::default();
+        assert_eq!(c.pages("D"), default_pages());
+        c.set_pages("D", default_pages());
+        assert!(!c.serialize().contains("screenpage"));
+        let mine = vec![
+            PageDef { name: "Lights".into(), rows: vec![Widget::Text("Studio".into()), Widget::Action { label: "Desk".into(), kind: "hue.toggle".into(), arg: "group:Desk".into() }, Widget::Blank, Widget::Clock] },
+            PageDef { name: "Empty".into(), rows: vec![] },
+        ];
+        c.set_pages("D", mine.clone());
+        let text = c.serialize();
+        let d = Config::parse(&text);
+        assert_eq!(d.pages("D"), mine);
+        assert_eq!(d.pages("other"), default_pages());
+        assert_eq!(Config::parse(&c.serialize_for_export()).pages("D"), mine);
+        c.set_pages("D", default_pages());
+        assert!(!c.serialize().contains("screenrow"));
+        // Hand edited nonsense is ignored rather than crashing.
+        let junk = Config::parse("screenrow\tD\t99\t0\ttext\t\t\tx\nscreenrow\tD\t0\t0\tbogus\t\t\tx\nscreenpage\tD\tx\tname\n");
+        assert_eq!(junk.pages("D"), default_pages());
+    }
+
+    #[test]
     fn encoders_round_trip() {
         let mut c = Config::default();
         c.set_encoder("D", 0, EncoderMap { kind: "obs.input".into(), arg: "Mic/Aux".into(), step: 5 });
@@ -539,7 +618,7 @@ mod tests {
         c.set_icon(
             "D",
             3,
-            Some(IconSpec { name: "mic".into(), fg: "FF5A52".into(), bg: "1B1E24".into(), bg2: "3B8CFF".into(), border: "FFFFFF".into(), size: 2 }),
+            Some(IconSpec { name: "mic".into(), fg: "FF5A52".into(), bg: "1B1E24".into(), bg2: "3B8CFF".into(), border: "FFFFFF".into(), size: 2, text: "12".into() }),
         );
         c.set_icon("D", 4, Some(IconSpec::new("none", "")));
         let d = Config::parse(&c.serialize());

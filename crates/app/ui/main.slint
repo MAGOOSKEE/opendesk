@@ -4,6 +4,18 @@ import { ComboBox, LineEdit, ScrollView, Slider, Switch } from "std-widgets.slin
 // Lexend, bundled so the look is the same on every system (SIL Open Font License).
 import "../../../assets/fonts/Lexend-VariableFont_wght.ttf";
 
+// One line of a screen page in the editor.
+export struct SpRow {
+    // Index into sp-kinds.
+    kind: int,
+    // The words of a text line or the label of an action; shown when has-text.
+    text: string,
+    has-text: bool,
+    arg: string,
+    // Placeholder of the argument box; empty means the line takes no argument.
+    hint: string,
+}
+
 export struct KeyInfo {
     title: string,
     subtitle: string,
@@ -32,6 +44,8 @@ export struct KeyInfo {
     icon-has-border: bool,
     // Icon height as a fraction of the key
     icon-scale: float,
+    // A few characters shown as a badge on the icon.
+    icon-text: string,
 }
 
 export struct IconInfo {
@@ -216,6 +230,28 @@ export global Backend {
     in property <bool> wiz-is-draft;
     in property <[string]> wiz-write-names;
     in property <int> wiz-write-index;
+    in property <bool> sp-available;
+    in property <[string]> sp-pages;
+    in property <[string]> sp-kinds;
+    in property <[SpRow]> sp-rows;
+    in property <int> sp-sel;
+    in property <string> sp-name;
+    in property <image> sp-image;
+    in property <int> sp-img-w;
+    in property <int> sp-img-h;
+    in property <string> sp-screen-note;
+    callback sp-option(int);
+    callback sp-select(int);
+    callback sp-add-page();
+    callback sp-del-page();
+    callback sp-rename(string);
+    callback sp-add-row();
+    callback sp-del-row(int);
+    callback sp-move-row(int, int);
+    callback sp-row-kind(int, int);
+    callback sp-row-text(int, string);
+    callback sp-row-arg(int, string);
+    callback sp-reset();
     in property <string> fw-text;
     in property <string> fw-label: "Update firmware";
     in property <bool> fw-can;
@@ -244,6 +280,8 @@ export global Backend {
     in property <bool> ed-icon-has-border;
     in property <float> ed-icon-scale: 0.4;
     in property <int> ed-icon-size: 1;
+    in-out property <string> ed-icon-text;
+    callback icon-text(string);
     in property <int> ed-icon-fg-index: -1;
     in property <int> ed-icon-bg-index: -1;
     in property <int> ed-icon-bg2-index: -1;
@@ -583,6 +621,23 @@ component Tile inherits Rectangle {
         colorize: info.icon-is-image ? transparent : (info.pressed ? Theme.accent-ink : info.icon-fg);
     }
 
+    if info.icon-text != "": Rectangle {
+        x: parent.width - self.width - 8px;
+        y: info.has-icon ? root.size * (0.10 + info.icon-scale) - 12px : 30px;
+        width: badge.preferred-width + 12px;
+        height: 18px;
+        border-radius: 9px;
+        background: #000000c8;
+        badge := Text {
+            text: info.icon-text;
+            color: #ffffff;
+            font-size: 11px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
     // Colour tag for the action type.
     Rectangle {
         x: 12px;
@@ -661,6 +716,89 @@ component Page inherits Rectangle {
         wrap: word-wrap;
     }
     @children
+}
+
+// Choose what each page of a Media Display's screen shows.
+component ScreenPagesPanel inherits VerticalLayout {
+    spacing: 8px;
+    Caption { text: "SCREEN PAGES"; }
+    // The virtual screen: what the deck's own screen shows for the page being edited, pixel for pixel.
+    Rectangle {
+        height: Backend.sp-img-h * 1px + 28px;
+        background: #0a0b0d;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: #2a2e36;
+        Image {
+            x: (parent.width - self.width) / 2;
+            y: 14px;
+            width: Backend.sp-img-w * 1px;
+            height: Backend.sp-img-h * 1px;
+            source: Backend.sp-image;
+            image-rendering: pixelated;
+        }
+    }
+    Text {
+        text: Backend.sp-screen-note;
+        color: Theme.dim;
+        font-size: 10px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Text { text: "Try it:"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+        Chip { text: "Option up"; clicked => { Backend.sp-option(-1); } }
+        Chip { text: "Option down"; clicked => { Backend.sp-option(1); } }
+    }
+    Text {
+        text: "Make the pages of this deck's screen. The first page is Home. On Home, and on pages with nothing to select, the knobs do the jobs you gave them (volume and so on). On a page with lines to select, the screen takes the knobs: turn to choose a line, push to run it.";
+        color: Theme.dim;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        for n[i] in Backend.sp-pages: Chip { text: n; active: i == Backend.sp-sel; clicked => { Backend.sp-select(i); } }
+        if Backend.sp-pages.length < 8: Chip { text: "+ Page"; tone: Theme.ok; clicked => { Backend.sp-add-page(); } }
+    }
+    LineEdit {
+        text: Backend.sp-name;
+        placeholder-text: "Page name (up to 12 letters)";
+        edited(t) => { Backend.sp-rename(t); }
+    }
+    for r[i] in Backend.sp-rows: VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 4px;
+            ComboBox {
+                model: Backend.sp-kinds;
+                current-index: r.kind;
+                selected(s) => { Backend.sp-row-kind(i, self.current-index); }
+            }
+            Chip { text: "Up"; enabled: i > 0; clicked => { Backend.sp-move-row(i, -1); } }
+            Chip { text: "Down"; enabled: i < Backend.sp-rows.length - 1; clicked => { Backend.sp-move-row(i, 1); } }
+            Chip { text: "X"; tone: Theme.danger; clicked => { Backend.sp-del-row(i); } }
+        }
+        if r.has-text: LineEdit {
+            text: r.text;
+            placeholder-text: r.kind >= 9 ? "Label" : "Words to show";
+            edited(t) => { Backend.sp-row-text(i, t); }
+        }
+        if r.hint != "": LineEdit {
+            text: r.arg;
+            placeholder-text: r.hint;
+            edited(t) => { Backend.sp-row-arg(i, t); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        if Backend.sp-rows.length < 8: Chip { text: "+ Line"; tone: Theme.ok; clicked => { Backend.sp-add-row(); } }
+        if Backend.sp-pages.length > 1: Chip { text: "Delete page"; clicked => { Backend.sp-del-page(); } }
+        Chip { text: "Default pages"; clicked => { Backend.sp-reset(); } }
+    }
 }
 
 // What firmware a deck runs, and buttons to install the bundled one.
@@ -1128,6 +1266,12 @@ export component MainWindow inherits Window {
                             Chip { text: "Small"; active: Backend.ed-icon-size == 0; clicked => { Backend.icon-size(0); } }
                             Chip { text: "Medium"; active: Backend.ed-icon-size == 1; clicked => { Backend.icon-size(1); } }
                             Chip { text: "Large"; active: Backend.ed-icon-size == 2; clicked => { Backend.icon-size(2); } }
+                        }
+                        Caption { text: "BADGE TEXT"; }
+                        LineEdit {
+                            text <=> Backend.ed-icon-text;
+                            placeholder-text: "A few characters on the icon, for example 3";
+                            edited(t) => { Backend.icon-text(t); }
                         }
                     }
 
@@ -1874,6 +2018,7 @@ export component MainWindow inherits Window {
                         font-size: 11px;
                         wrap: word-wrap;
                     }
+                    if Backend.sp-available: ScreenPagesPanel { }
                     FirmwarePanel { }
                     Caption { text: "PINS"; }
                     Text {

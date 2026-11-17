@@ -21,6 +21,11 @@ and set every key from a desktop app. No cloud, no account.
   hold and turn for pages) or two encoders with buttons. Screens: SSD1306/SH1106 OLED, HD44780 16x2, 20x4 (WH2004A) and
   more, with a boot logo, an "App not found" message when OpenDesk is not running, and click, tick, confirm and back
   sounds on the buzzer. Page lights can show only the current page or fill up like a progress bar.
+- **Editable screen pages** with a **virtual screen** that shows exactly what the deck's screen shows, using the
+  firmware's own font and pixel layout (OLED 8 x 8 pixel cells; LCD 5 x 8 dot cells). Pages hold text, CPU and memory
+  meters, the clock, OBS status and action lines. The first page is Home: knobs keep their jobs there and on pages with
+  nothing to select; on a page with lines to select, the screen takes the knobs (turn to choose, push to run).
+- Key icons can carry a short **badge text** (a number, for example).
 - **Firmware updates from the app:** Devices page, Update firmware (Pro Micro over its bootloader, Pico as a UF2 copy).
 
 ## Status
@@ -108,8 +113,6 @@ Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: se
 
 ## Roadmap
 
-- Editable Media Display pages (choose the rows and what each shows or does).
-- Icon text overlays.
 - Hold-to-repeat and acceleration for encoder volume, and named profiles with per-app switching.
 - More Media Display pages (now playing, per-app volume).
 - More Discord controls (push to talk, voice channel and volume), Spotify, Twitch, multi-actions.

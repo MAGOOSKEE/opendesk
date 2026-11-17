@@ -238,6 +238,21 @@ pub fn default_for(action: &Action, pc: &PcAction, discord: &discord::State) -> 
             "discord.mute" => i("mic"),
             "discord.deafen" if discord.connected && discord.deaf => Some(IconSpec::new("headset_off", "FF5A52")),
             "discord.deafen" => i("headphones"),
+            "system.lock" => i("lock"),
+            "system.sleep" => i("bedtime"),
+            "keylight.toggle" | "hue.toggle" => i("lightbulb"),
+            "keylight.on" | "hue.on" => Some(IconSpec::new("lightbulb", "FFD65A")),
+            "keylight.off" | "hue.off" => i("toggle_off"),
+            "keylight.bright.up" | "hue.bright.up" => i("brightness_high"),
+            "keylight.bright.down" | "hue.bright.down" => i("brightness_low"),
+            "keylight.temp.warmer" => Some(IconSpec::new("sunny", "FFB35A")),
+            "keylight.temp.cooler" => Some(IconSpec::new("light_mode", "8CC8FF")),
+            "ha.toggle" => i("toggle_on"),
+            "ha.on" => Some(IconSpec::new("toggle_on", "4CD964")),
+            "ha.off" => i("toggle_off"),
+            "ha.scene" => i("palette"),
+            "ha.script" => i("play_arrow"),
+            "ha.service" => i("code"),
             _ => None,
         },
     }
@@ -279,10 +294,7 @@ mod tests {
             let s = default_for(&Action::Media(c), &PcAction::default(), &d).unwrap();
             assert!(svg(&s.name).is_some(), "{}", s.name);
         }
-        for k in [
-            "launch", "obs.scene", "obs.record", "obs.stream", "obs.mute", "obs.replay", "obs.vcam", "discord.mute", "discord.deafen",
-            "screen.back", "screen.forward", "screen.page.next", "screen.page.prev", "screen.option.next", "screen.option.prev",
-        ] {
+        for k in crate::integrations::KINDS.iter().map(|k| k.id) {
             for st in [&d, &discord::State::default()] {
                 let s = default_for(&Action::App, &PcAction { kind: k.into(), arg: String::new() }, st).unwrap();
                 assert!(svg(&s.name).is_some(), "{k}: {}", s.name);

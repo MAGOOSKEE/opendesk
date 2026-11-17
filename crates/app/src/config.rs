@@ -55,6 +55,10 @@ pub struct Config {
     pub pc: HashMap<(String, usize), PcAction>,
     pub obs: ObsSettings,
     pub discord: discord::Settings,
+    /// Address of the Elgato Key Light that keys talk to unless a key names another.
+    pub keylight_host: String,
+    pub ha: crate::homeassistant::Settings,
+    pub hue: crate::hue::Settings,
     pub start_hidden: bool,
     /// Device designs made in the app and not necessarily written to a board: (id, chip, descriptor bytes).
     pub designs: Vec<(String, String, Vec<u8>)>,
@@ -230,6 +234,11 @@ impl Config {
                         "obs_password" => c.obs.password = v,
                         "discord_client_id" => c.discord.client_id = v,
                         "discord_client_secret" => c.discord.client_secret = v,
+                        "keylight_host" => c.keylight_host = v,
+                        "ha_url" => c.ha.url = v,
+                        "ha_token" => c.ha.token = v,
+                        "hue_ip" => c.hue.ip = v,
+                        "hue_user" => c.hue.user = v,
                         "start_hidden" => c.start_hidden = v == "1",
                         _ => {}
                     }
@@ -310,6 +319,17 @@ impl Config {
         if secrets && !self.discord.client_secret.is_empty() {
             out.push_str(&format!("set\tdiscord_client_secret\t{}\n", clean(&self.discord.client_secret)));
         }
+        for (k, v, secret) in [
+            ("keylight_host", &self.keylight_host, false),
+            ("ha_url", &self.ha.url, false),
+            ("ha_token", &self.ha.token, true),
+            ("hue_ip", &self.hue.ip, false),
+            ("hue_user", &self.hue.user, true),
+        ] {
+            if !v.is_empty() && (secrets || !secret) {
+                out.push_str(&format!("set\t{k}\t{}\n", clean(v)));
+            }
+        }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
         out
     }
@@ -361,6 +381,22 @@ mod tests {
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden);
+    }
+
+    #[test]
+    fn smart_home_settings_round_trip_and_tokens_stay_out_of_exports() {
+        let mut c = Config::default();
+        c.keylight_host = "192.168.1.50".into();
+        c.ha.url = "homeassistant.local:8123".into();
+        c.ha.token = "long-lived".into();
+        c.hue.ip = "192.168.1.2".into();
+        c.hue.user = "hue-user".into();
+        let d = Config::parse(&c.serialize());
+        assert_eq!((d.keylight_host.as_str(), d.ha.url.as_str(), d.ha.token.as_str()), ("192.168.1.50", "homeassistant.local:8123", "long-lived"));
+        assert_eq!((d.hue.ip.as_str(), d.hue.user.as_str()), ("192.168.1.2", "hue-user"));
+        let e = Config::parse(&c.serialize_for_export());
+        assert_eq!((e.keylight_host.as_str(), e.ha.url.as_str(), e.hue.ip.as_str()), ("192.168.1.50", "homeassistant.local:8123", "192.168.1.2"));
+        assert!(e.ha.token.is_empty() && e.hue.user.is_empty(), "secrets are not exported");
     }
 
     #[test]

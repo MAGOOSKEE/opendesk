@@ -7,30 +7,99 @@ use std::sync::mpsc::{self, Sender};
 
 pub struct Kind {
     pub id: &'static str,
+    /// The category (see `CATEGORIES`) this action is listed under.
+    pub group: &'static str,
     pub label: &'static str,
     /// Short name for key tiles.
     pub short: &'static str,
-    /// Placeholder for the argument box. Empty means the action takes no argument.
+    /// Placeholder for the argument box. Empty means the action takes no argument. A hint that starts with
+    /// "Optional" shows the box but does not insist on a value.
     pub hint: &'static str,
 }
 
-pub const KINDS: &[Kind] = &[
-    Kind { id: "launch", label: "Open program, folder or link", short: "Open", hint: "Path or web address" },
-    Kind { id: "obs.scene", label: "OBS: switch scene", short: "Scene", hint: "Scene name" },
-    Kind { id: "obs.record", label: "OBS: start / stop recording", short: "Record", hint: "" },
-    Kind { id: "obs.stream", label: "OBS: start / stop streaming", short: "Stream", hint: "" },
-    Kind { id: "obs.mute", label: "OBS: mute / unmute an input", short: "Mute input", hint: "Input name, for example Mic/Aux" },
-    Kind { id: "obs.replay", label: "OBS: save replay buffer", short: "Replay", hint: "" },
-    Kind { id: "obs.vcam", label: "OBS: start / stop virtual camera", short: "Camera", hint: "" },
-    Kind { id: "screen.back", label: "Screen: back", short: "Back", hint: "" },
-    Kind { id: "screen.forward", label: "Screen: select / forward", short: "Select", hint: "" },
-    Kind { id: "screen.page.next", label: "Screen: next page", short: "Next page", hint: "" },
-    Kind { id: "screen.page.prev", label: "Screen: previous page", short: "Prev page", hint: "" },
-    Kind { id: "screen.option.next", label: "Screen: next option", short: "Next option", hint: "" },
-    Kind { id: "screen.option.prev", label: "Screen: previous option", short: "Prev option", hint: "" },
-    Kind { id: "discord.mute", label: "Discord: mute / unmute", short: "Mic", hint: "" },
-    Kind { id: "discord.deafen", label: "Discord: deafen / undeafen", short: "Deafen", hint: "" },
+impl Kind {
+    pub fn needs_arg(&self) -> bool {
+        !self.hint.is_empty() && !self.hint.starts_with("Optional")
+    }
+}
+
+/// One entry of the editor's action dropdown. `ty` is the editor's action type (0 none, 1 shortcut, 2 media key,
+/// 3 text, 4 something this PC runs, 5 deck page); for type 4 `group` names which `KINDS` it lists.
+pub struct Category {
+    pub label: &'static str,
+    pub ty: i32,
+    pub group: &'static str,
+}
+
+pub const CATEGORIES: &[Category] = &[
+    Category { label: "None", ty: 0, group: "" },
+    Category { label: "Keyboard shortcut", ty: 1, group: "" },
+    Category { label: "Media key", ty: 2, group: "" },
+    Category { label: "Type text", ty: 3, group: "" },
+    Category { label: "Deck: change page", ty: 5, group: "" },
+    Category { label: "Computer", ty: 4, group: "pc" },
+    Category { label: "Deck screen", ty: 4, group: "screen" },
+    Category { label: "OBS Studio", ty: 4, group: "obs" },
+    Category { label: "Discord", ty: 4, group: "discord" },
+    Category { label: "Elgato Key Light", ty: 4, group: "keylight" },
+    Category { label: "Home Assistant", ty: 4, group: "ha" },
+    Category { label: "Philips Hue", ty: 4, group: "hue" },
 ];
+
+pub const KINDS: &[Kind] = &[
+    Kind { id: "launch", group: "pc", label: "Open program, folder or link", short: "Open", hint: "Path or web address" },
+    Kind { id: "system.lock", group: "pc", label: "Lock the computer", short: "Lock", hint: "" },
+    Kind { id: "system.sleep", group: "pc", label: "Put the computer to sleep", short: "Sleep", hint: "" },
+    Kind { id: "obs.scene", group: "obs", label: "Switch scene", short: "Scene", hint: "Scene name" },
+    Kind { id: "obs.record", group: "obs", label: "Start / stop recording", short: "Record", hint: "" },
+    Kind { id: "obs.stream", group: "obs", label: "Start / stop streaming", short: "Stream", hint: "" },
+    Kind { id: "obs.mute", group: "obs", label: "Mute / unmute an input", short: "Mute input", hint: "Input name, for example Mic/Aux" },
+    Kind { id: "obs.replay", group: "obs", label: "Save replay buffer", short: "Replay", hint: "" },
+    Kind { id: "obs.vcam", group: "obs", label: "Start / stop virtual camera", short: "Camera", hint: "" },
+    Kind { id: "screen.back", group: "screen", label: "Back", short: "Back", hint: "" },
+    Kind { id: "screen.forward", group: "screen", label: "Select / forward", short: "Select", hint: "" },
+    Kind { id: "screen.page.next", group: "screen", label: "Next page", short: "Next page", hint: "" },
+    Kind { id: "screen.page.prev", group: "screen", label: "Previous page", short: "Prev page", hint: "" },
+    Kind { id: "screen.option.next", group: "screen", label: "Next option", short: "Next option", hint: "" },
+    Kind { id: "screen.option.prev", group: "screen", label: "Previous option", short: "Prev option", hint: "" },
+    Kind { id: "discord.mute", group: "discord", label: "Mute / unmute", short: "Mic", hint: "" },
+    Kind { id: "discord.deafen", group: "discord", label: "Deafen / undeafen", short: "Deafen", hint: "" },
+    Kind { id: "keylight.toggle", group: "keylight", label: "Turn on / off", short: "Light", hint: "Optional: another light's address" },
+    Kind { id: "keylight.on", group: "keylight", label: "Turn on", short: "Light on", hint: "Optional: another light's address" },
+    Kind { id: "keylight.off", group: "keylight", label: "Turn off", short: "Light off", hint: "Optional: another light's address" },
+    Kind { id: "keylight.bright.up", group: "keylight", label: "Brighter", short: "Brighter", hint: "Optional: another light's address" },
+    Kind { id: "keylight.bright.down", group: "keylight", label: "Dimmer", short: "Dimmer", hint: "Optional: another light's address" },
+    Kind { id: "keylight.temp.warmer", group: "keylight", label: "Warmer", short: "Warmer", hint: "Optional: another light's address" },
+    Kind { id: "keylight.temp.cooler", group: "keylight", label: "Cooler", short: "Cooler", hint: "Optional: another light's address" },
+    Kind { id: "ha.toggle", group: "ha", label: "Toggle an entity", short: "Toggle", hint: "Entity, for example light.desk" },
+    Kind { id: "ha.on", group: "ha", label: "Turn an entity on", short: "On", hint: "Entity, for example light.desk" },
+    Kind { id: "ha.off", group: "ha", label: "Turn an entity off", short: "Off", hint: "Entity, for example light.desk" },
+    Kind { id: "ha.scene", group: "ha", label: "Activate a scene", short: "Scene", hint: "Scene, for example scene.movie" },
+    Kind { id: "ha.script", group: "ha", label: "Run a script", short: "Script", hint: "Script, for example script.goodnight" },
+    Kind { id: "ha.service", group: "ha", label: "Call any service", short: "Service", hint: "Service and entity, for example light.turn_on light.desk" },
+    Kind { id: "hue.toggle", group: "hue", label: "Turn on / off", short: "Hue", hint: "Light name, or group:Room name" },
+    Kind { id: "hue.on", group: "hue", label: "Turn on", short: "Hue on", hint: "Light name, or group:Room name" },
+    Kind { id: "hue.off", group: "hue", label: "Turn off", short: "Hue off", hint: "Light name, or group:Room name" },
+    Kind { id: "hue.bright.up", group: "hue", label: "Brighter", short: "Brighter", hint: "Light name, or group:Room name" },
+    Kind { id: "hue.bright.down", group: "hue", label: "Dimmer", short: "Dimmer", hint: "Light name, or group:Room name" },
+];
+
+/// The actions listed under one category, in order.
+pub fn kinds_in(group: &str) -> Vec<&'static Kind> {
+    KINDS.iter().filter(|k| k.group == group).collect()
+}
+
+/// Which dropdown entry shows an action of this editor type (and, for a PC action, this kind).
+pub fn category_index(ty: i32, kind: &str) -> usize {
+    let group = KINDS.iter().find(|k| k.id == kind).map_or("pc", |k| k.group);
+    CATEGORIES.iter().position(|c| c.ty == ty && (ty != 4 || c.group == group)).unwrap_or(0)
+}
+
+/// Where a kind sits inside its own category.
+pub fn index_in_group(kind: &str) -> usize {
+    let group = KINDS.iter().find(|k| k.id == kind).map_or("pc", |k| k.group);
+    kinds_in(group).iter().position(|k| k.id == kind).unwrap_or(0)
+}
 
 /// What a slider can control.
 pub struct SliderKind {
@@ -100,10 +169,6 @@ pub fn obs_mul(level: f32) -> f32 {
     l * l
 }
 
-pub fn kind_index(id: &str) -> usize {
-    KINDS.iter().position(|k| k.id == id).unwrap_or(0)
-}
-
 pub fn describe(kind: &str, arg: &str) -> String {
     // A launch key is named after what it opens: "Spotify", not "Open: C:\...\Spotify.exe".
     if kind == "launch" && !arg.trim().is_empty() {
@@ -126,6 +191,19 @@ pub enum Job {
     ObsVolumeStep { input: String, delta: f32 },
     DiscordVolumeStep { output: bool, delta: f32 },
     DiscordVolume { output: bool, level: f32 },
+    /// New addresses and tokens for the lights and the home.
+    Smart(SmartSettings),
+    TestHomeAssistant,
+    /// Ask the Hue bridge for a user. The link button must have been pressed.
+    PairHue,
+}
+
+/// Where the lights and the home are. Keys use these unless they name something else.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SmartSettings {
+    pub keylight_host: String,
+    pub ha: crate::homeassistant::Settings,
+    pub hue: crate::hue::Settings,
 }
 
 /// What the runner reports back to the window.
@@ -135,9 +213,13 @@ pub enum Report {
     /// Result of connecting to OBS: connected or not, and a message.
     Obs(bool, String),
     Discord(discord::State),
+    /// Answer to testing Home Assistant: worked or not, and a message for the Integrations page.
+    HomeAssistant(bool, String),
+    /// Answer to pairing with a Hue bridge: the new user (if it worked) and a message.
+    Hue(Option<String>, String),
 }
 
-pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettings, initial_discord: discord::Settings) -> Sender<Job> {
+pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettings, initial_discord: discord::Settings, initial_smart: SmartSettings) -> Sender<Job> {
     let notify = std::sync::Arc::new(notify);
     let discord_tx = {
         let n = notify.clone();
@@ -152,6 +234,7 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         let mut settings = initial;
+        let mut smart = initial_smart;
         let mut client: Option<Obs> = None;
         let mut last_volume_error: Option<std::time::Instant> = None;
         while let Ok(job) = rx.recv() {
@@ -169,6 +252,29 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                         }
                         Err(e) => notify(Report::Obs(false, e)),
                     }
+                }
+                Job::Smart(s) => smart = s,
+                Job::TestHomeAssistant => {
+                    let (n, ha) = (notify.clone(), smart.ha.clone());
+                    std::thread::spawn(move || match crate::homeassistant::test(&ha) {
+                        Ok(m) => n(Report::HomeAssistant(true, m)),
+                        Err(e) => n(Report::HomeAssistant(false, e)),
+                    });
+                }
+                Job::PairHue => {
+                    let (n, ip) = (notify.clone(), smart.hue.ip.clone());
+                    std::thread::spawn(move || match crate::hue::pair(&ip) {
+                        Ok(user) => n(Report::Hue(Some(user), "Paired with the Hue bridge.".into())),
+                        Err(e) => n(Report::Hue(None, e)),
+                    });
+                }
+                Job::Run { kind, arg } if is_smart(&kind) => {
+                    // Network calls run on their own thread so a light that is off the network never holds up a key.
+                    let (n, smart) = (notify.clone(), smart.clone());
+                    std::thread::spawn(move || match run_smart(&smart, &kind, &arg) {
+                        Ok(m) => n(Report::Done(m)),
+                        Err(e) => n(Report::Failed(e)),
+                    });
                 }
                 Job::DiscordConfigure(s) => drop(discord_tx.send(discord::Job::Configure(s))),
                 Job::DiscordVolume { output, level } => drop(discord_tx.send(discord::Job::Volume { output, level })),
@@ -223,6 +329,24 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
         }
     });
     tx
+}
+
+pub fn is_smart(kind: &str) -> bool {
+    ["keylight.", "ha.", "hue.", "system."].iter().any(|p| kind.starts_with(p))
+}
+
+/// Runs a light, home or system action. A Key Light key without an address uses the one from Integrations.
+pub fn run_smart(s: &SmartSettings, kind: &str, arg: &str) -> Result<String, String> {
+    if kind.starts_with("keylight.") {
+        let target = if arg.trim().is_empty() { s.keylight_host.as_str() } else { arg };
+        crate::keylight::run(kind, target)
+    } else if kind.starts_with("ha.") {
+        crate::homeassistant::run(&s.ha, kind, arg)
+    } else if kind.starts_with("hue.") {
+        crate::hue::run(&s.hue, kind, arg)
+    } else {
+        crate::system::run(kind)
+    }
 }
 
 /// Runs something against OBS, reconnecting once if the connection was lost.
@@ -286,5 +410,56 @@ pub fn launch(cmd: &str) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("Could not start {}: {e}", plan.program))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_belongs_to_a_category_and_ids_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for k in KINDS {
+            assert!(seen.insert(k.id), "duplicate {}", k.id);
+            assert!(CATEGORIES.iter().any(|c| c.ty == 4 && c.group == k.group), "{} has no category {}", k.id, k.group);
+        }
+        for c in CATEGORIES.iter().filter(|c| c.ty == 4) {
+            assert!(!kinds_in(c.group).is_empty(), "{} lists nothing", c.label);
+        }
+    }
+
+    #[test]
+    fn actions_find_their_dropdown_entry_and_back() {
+        assert_eq!(CATEGORIES[category_index(0, "")].label, "None");
+        assert_eq!(CATEGORIES[category_index(1, "")].label, "Keyboard shortcut");
+        assert_eq!(CATEGORIES[category_index(5, "")].label, "Deck: change page");
+        assert_eq!(CATEGORIES[category_index(4, "obs.record")].label, "OBS Studio");
+        assert_eq!(CATEGORIES[category_index(4, "hue.on")].label, "Philips Hue");
+        assert_eq!(CATEGORIES[category_index(4, "")].label, "Computer", "an unset PC action starts in Computer");
+        let obs = kinds_in("obs");
+        assert_eq!(obs[index_in_group("obs.mute")].id, "obs.mute");
+        assert_eq!(index_in_group("launch"), 0);
+    }
+
+    #[test]
+    fn optional_arguments_do_not_block_saving() {
+        let get = |id: &str| KINDS.iter().find(|k| k.id == id).unwrap();
+        assert!(get("obs.scene").needs_arg());
+        assert!(get("ha.toggle").needs_arg());
+        assert!(!get("keylight.toggle").needs_arg() && !get("keylight.toggle").hint.is_empty());
+        assert!(!get("obs.record").needs_arg());
+    }
+
+    #[test]
+    fn smart_actions_are_routed() {
+        for id in ["keylight.toggle", "ha.scene", "hue.off", "system.lock"] {
+            assert!(is_smart(id), "{id}");
+        }
+        for id in ["launch", "obs.scene", "discord.mute", "screen.back"] {
+            assert!(!is_smart(id), "{id}");
+        }
+        let e = run_smart(&SmartSettings::default(), "keylight.toggle", "").unwrap_err();
+        assert!(e.contains("address"), "{e}");
     }
 }

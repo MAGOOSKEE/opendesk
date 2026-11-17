@@ -12,6 +12,12 @@ mod integrations;
 mod keys;
 mod obs;
 mod tray;
+#[cfg(test)]
+mod testhttp;
+mod keylight;
+mod homeassistant;
+mod hue;
+mod system;
 mod volume;
 mod wizard;
 
@@ -602,7 +608,6 @@ impl App {
         b.set_ed_page_index(0);
         b.set_ed_text(SharedString::new());
         let pc = st.cfg.pc_action(&dev.id, slot);
-        b.set_ed_pc_index(integrations::kind_index(&pc.kind) as i32);
         b.set_ed_pc_arg(pc.arg.as_str().into());
         match dev.action(input) {
             Action::None => b.set_ed_type(0),
@@ -632,6 +637,10 @@ impl App {
                 });
             }
         }
+        // The dropdown shows where the action lives; the list under it shows the actions of that category.
+        b.set_ed_cat(integrations::category_index(b.get_ed_type(), &pc.kind) as i32);
+        Self::show_kinds(&b, integrations::CATEGORIES[b.get_ed_cat() as usize].group);
+        b.set_ed_pc_index(integrations::index_in_group(&pc.kind) as i32);
         b.set_ed_label(st.cfg.label(&dev.id, slot).into());
         let stored_icon = st.cfg.icon(&dev.id, slot).cloned();
         b.set_dirty(false);
@@ -682,8 +691,36 @@ impl App {
         let ui = self.ui();
         let b = ui.global::<Backend>();
         b.set_preview(text.into());
-        let hint = integrations::KINDS.get(b.get_ed_pc_index().max(0) as usize).map_or("", |k| k.hint);
+        let hint = Self::editor_kind(&b).map_or("", |k| k.hint);
         b.set_pc_hint(hint.into());
+    }
+
+    /// Lists the actions of one category in the dropdown under it. Categories without a list show nothing.
+    fn show_kinds(b: &Backend<'_>, group: &str) {
+        let labels: Vec<SharedString> = integrations::kinds_in(group).iter().map(|k| k.label.into()).collect();
+        b.set_pc_kinds(ModelRc::from(Rc::new(VecModel::from(labels))));
+    }
+
+    /// The PC action the editor has selected, when its category is one of this PC's actions.
+    fn editor_kind(b: &Backend<'_>) -> Option<&'static integrations::Kind> {
+        let cat = integrations::CATEGORIES.get(b.get_ed_cat().max(0) as usize)?;
+        if cat.ty != 4 {
+            return None;
+        }
+        integrations::kinds_in(cat.group).get(b.get_ed_pc_index().max(0) as usize).copied()
+    }
+
+    /// The user chose another entry in the action dropdown.
+    fn on_category_picked(&self) {
+        {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            let Some(cat) = integrations::CATEGORIES.get(b.get_ed_cat().max(0) as usize) else { return };
+            b.set_ed_type(cat.ty);
+            Self::show_kinds(&b, cat.group);
+            b.set_ed_pc_index(0);
+        }
+        self.on_changed();
     }
 
     fn on_changed(&self) {
@@ -1037,7 +1074,7 @@ impl App {
         let (label, pc) = {
             let ui = self.ui();
             let b = ui.global::<Backend>();
-            let kind = integrations::KINDS.get(b.get_ed_pc_index().max(0) as usize);
+            let kind = Self::editor_kind(&b);
             (
                 b.get_ed_label().to_string(),
                 PcAction { kind: kind.map_or(String::new(), |k| k.id.to_string()), arg: b.get_ed_pc_arg().to_string() },
@@ -1049,7 +1086,7 @@ impl App {
                 self.set_message(&format!("Text is limited to {limit} characters on this deck; the rest will be cut."));
             }
             Action::App => {
-                let needs_arg = integrations::KINDS.iter().any(|k| k.id == pc.kind && !k.hint.is_empty());
+                let needs_arg = integrations::KINDS.iter().any(|k| k.id == pc.kind && k.needs_arg());
                 if needs_arg && pc.arg.trim().is_empty() {
                     return self.set_message("This action needs a value. Fill in the box above.");
                 }
@@ -1183,6 +1220,43 @@ impl App {
         }
         self.ui().global::<Backend>().set_discord_status("Connecting...".into());
         let _ = self.jobs.send(Job::DiscordConfigure(settings));
+    }
+
+    /// Saves where the lights and the home are, and tells the runner.
+    fn smart_apply(&self) {
+        let settings = {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            integrations::SmartSettings {
+                keylight_host: b.get_keylight_host().trim().to_string(),
+                ha: homeassistant::Settings { url: b.get_ha_url().trim().to_string(), token: b.get_ha_token().trim().to_string() },
+                // The user belongs to the pairing, so a changed address keeps it until the next Pair.
+                hue: hue::Settings { ip: b.get_hue_ip().trim().to_string(), user: self.st.borrow().cfg.hue.user.clone() },
+            }
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            st.cfg.keylight_host = settings.keylight_host.clone();
+            st.cfg.ha = settings.ha.clone();
+            st.cfg.hue = settings.hue.clone();
+            st.cfg.save();
+        }
+        let _ = self.jobs.send(Job::Smart(settings));
+    }
+
+    fn smart_settings(&self) -> integrations::SmartSettings {
+        let st = self.st.borrow();
+        integrations::SmartSettings { keylight_host: st.cfg.keylight_host.clone(), ha: st.cfg.ha.clone(), hue: st.cfg.hue.clone() }
+    }
+
+    fn ha_test(&self) {
+        self.ui().global::<Backend>().set_ha_status("Testing...".into());
+        let _ = self.jobs.send(Job::TestHomeAssistant);
+    }
+
+    fn hue_pair(&self) {
+        self.ui().global::<Backend>().set_hue_status("Pairing...".into());
+        let _ = self.jobs.send(Job::PairHue);
     }
 
     fn settings_changed(&self) {
@@ -2140,6 +2214,29 @@ impl App {
                 self.st.borrow_mut().discord = d;
                 self.refresh_ui();
             }
+            Report::HomeAssistant(ok, t) => {
+                let ui = self.ui();
+                let b = ui.global::<Backend>();
+                b.set_ha_connected(ok);
+                b.set_ha_status(t.into());
+            }
+            Report::Hue(user, t) => {
+                if let Some(u) = &user {
+                    let hue = {
+                        let mut st = self.st.borrow_mut();
+                        st.cfg.hue.user = u.clone();
+                        st.cfg.save();
+                        st.cfg.hue.clone()
+                    };
+                    let mut smart = self.smart_settings();
+                    smart.hue = hue;
+                    let _ = self.jobs.send(Job::Smart(smart));
+                }
+                let ui = self.ui();
+                let b = ui.global::<Backend>();
+                b.set_hue_paired(user.is_some() || !self.st.borrow().cfg.hue.user.is_empty());
+                b.set_hue_status(t.into());
+            }
             Report::Obs(ok, t) => {
                 self.st.borrow_mut().obs_connected = ok;
                 let ui = self.ui();
@@ -2240,8 +2337,15 @@ fn main() {
         b.set_key_names(ModelRc::from(Rc::new(VecModel::from(names))));
         let media: Vec<SharedString> = keys::MEDIA.iter().map(|(n, _)| (*n).into()).collect();
         b.set_media_names(ModelRc::from(Rc::new(VecModel::from(media))));
-        let pc: Vec<SharedString> = integrations::KINDS.iter().map(|k| k.label.into()).collect();
-        b.set_pc_kinds(ModelRc::from(Rc::new(VecModel::from(pc))));
+        App::show_kinds(&b, "pc");
+        let cats: Vec<SharedString> = integrations::CATEGORIES.iter().map(|c| c.label.into()).collect();
+        b.set_cat_names(ModelRc::from(Rc::new(VecModel::from(cats))));
+        b.set_keylight_host(cfg.keylight_host.as_str().into());
+        b.set_ha_url(cfg.ha.url.as_str().into());
+        b.set_ha_token(cfg.ha.token.as_str().into());
+        b.set_hue_ip(cfg.hue.ip.as_str().into());
+        b.set_hue_paired(!cfg.hue.user.is_empty());
+        b.set_hue_status(if cfg.hue.user.is_empty() { "Not paired" } else { "Paired" }.into());
         b.set_palette(ModelRc::from(Rc::new(VecModel::from(icons::PALETTE.iter().map(|h| icons::color(h)).collect::<Vec<_>>()))));
         b.set_enc_kinds(ModelRc::from(Rc::new(VecModel::from(
             integrations::ENCODER_KINDS.iter().map(|k| SharedString::from(k.label)).collect::<Vec<_>>(),
@@ -2275,7 +2379,7 @@ fn main() {
         });
     }
     let demo_tx = msg_tx.clone();
-    let jobs = integrations::spawn(move |r| drop(msg_tx.send(Msg::Report(r))), cfg.obs.clone(), cfg.discord.clone());
+    let jobs = integrations::spawn(move |r| drop(msg_tx.send(Msg::Report(r))), cfg.obs.clone(), cfg.discord.clone(), integrations::SmartSettings { keylight_host: cfg.keylight_host.clone(), ha: cfg.ha.clone(), hue: cfg.hue.clone() });
 
     let tray = tray::Tray::new();
     let hide_on_close = tray.is_some();
@@ -2366,6 +2470,10 @@ fn main() {
         b.on_obs_apply(move || a.obs_apply());
         let a = app.clone();
         b.on_discord_apply(move || a.discord_apply());
+        b.on_smart_apply({ let a = app.clone(); move || a.smart_apply() });
+        b.on_ha_test({ let a = app.clone(); move || a.ha_test() });
+        b.on_hue_pair({ let a = app.clone(); move || a.hue_pair() });
+        b.on_category_picked({ let a = app.clone(); move || a.on_category_picked() });
         let a = app.clone();
         b.on_settings_changed(move || a.settings_changed());
         let a = app.clone();
@@ -2490,6 +2598,11 @@ fn main() {
     }
     if let Some(p) = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
         ui.global::<Backend>().set_page(p);
+    }
+
+    // `--tab 3` opens that tab of the Integrations page (screenshots).
+    if let Some(t) = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
+        ui.global::<Backend>().set_int_tab(t);
     }
 
     // `--device 1` selects the second deck once it connects (screenshots).

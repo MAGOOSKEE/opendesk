@@ -26,6 +26,42 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "discord.deafen", label: "Discord: deafen / undeafen", short: "Deafen", hint: "" },
 ];
 
+/// What a slider can control.
+pub struct SliderKind {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Placeholder for the argument box; empty means no argument.
+    pub hint: &'static str,
+}
+
+pub const SLIDER_KINDS: &[SliderKind] = &[
+    SliderKind { id: "", label: "Not mapped", hint: "" },
+    SliderKind { id: "volume.master", label: "System volume", hint: "" },
+    SliderKind { id: "obs.input", label: "OBS: input volume", hint: "Input name, for example Mic/Aux" },
+    SliderKind { id: "discord.output", label: "Discord: speaker volume", hint: "" },
+    SliderKind { id: "discord.input", label: "Discord: microphone volume", hint: "" },
+];
+
+pub fn slider_index(id: &str) -> usize {
+    SLIDER_KINDS.iter().position(|k| k.id == id).unwrap_or(0)
+}
+
+/// Text under a slider in the window: what it controls.
+pub fn slider_summary(kind: &str, arg: &str) -> String {
+    let label = SLIDER_KINDS.iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not mapped");
+    if arg.trim().is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({})", arg.trim())
+    }
+}
+
+/// OBS volume is an amplitude: squaring the slider gives a feel closer to its own fader.
+pub fn obs_mul(level: f32) -> f32 {
+    let l = level.clamp(0.0, 1.0);
+    l * l
+}
+
 pub fn kind_index(id: &str) -> usize {
     KINDS.iter().position(|k| k.id == id).unwrap_or(0)
 }
@@ -44,6 +80,8 @@ pub enum Job {
     Settings(ObsSettings),
     TestObs,
     DiscordConfigure(discord::Settings),
+    ObsVolume { input: String, mul: f32 },
+    DiscordVolume { output: bool, level: f32 },
 }
 
 /// What the runner reports back to the window.
@@ -71,6 +109,7 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
     std::thread::spawn(move || {
         let mut settings = initial;
         let mut client: Option<Obs> = None;
+        let mut last_volume_error: Option<std::time::Instant> = None;
         while let Ok(job) = rx.recv() {
             match job {
                 Job::Settings(s) => {
@@ -88,6 +127,19 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                     }
                 }
                 Job::DiscordConfigure(s) => drop(discord_tx.send(discord::Job::Configure(s))),
+                Job::DiscordVolume { output, level } => drop(discord_tx.send(discord::Job::Volume { output, level })),
+                Job::ObsVolume { input, mul } => {
+                    // Reconnects once like any OBS action; a failure is reported at most every few seconds.
+                    let result = with_obs(&mut client, &settings, |o| obs::set_volume(o, &input, mul));
+                    if let Err(e) = result {
+                        client = None;
+                        if last_volume_error.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
+                            last_volume_error = Some(std::time::Instant::now());
+                            notify(Report::Obs(false, e.clone()));
+                            notify(Report::Failed(e));
+                        }
+                    }
+                }
                 Job::Run { kind, .. } if kind.starts_with("discord.") => {
                     let job = if kind == "discord.mute" { discord::Job::ToggleMute } else { discord::Job::ToggleDeafen };
                     let _ = discord_tx.send(job);
@@ -115,6 +167,22 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
         }
     });
     tx
+}
+
+/// Runs something against OBS, reconnecting once if the connection was lost.
+fn with_obs(client: &mut Option<Obs>, settings: &ObsSettings, f: impl Fn(&mut Obs) -> Result<(), String>) -> Result<(), String> {
+    if let Some(c) = client.as_mut() {
+        if f(c).is_ok() {
+            return Ok(());
+        }
+        *client = None;
+    }
+    let mut c = Obs::connect(settings)?;
+    let r = f(&mut c);
+    if r.is_ok() {
+        *client = Some(c);
+    }
+    r
 }
 
 /// Uses the open connection, and reconnects once if OBS was restarted in the meantime.

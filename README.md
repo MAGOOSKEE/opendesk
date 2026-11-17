@@ -8,6 +8,7 @@ and set every key from a desktop app. No cloud, no account.
 - The key map lives on the device itself, so you can move the deck between computers.
 - Several decks at once, each with its own name, pages, labels and PC actions.
 - Pages, rotary encoders and sliders, on a Pro Micro or a Raspberry Pi Pico (see `docs/PROTOCOL-v2.md`).
+- Sliders control system volume, an OBS input's volume, or Discord's speaker or microphone volume.
 
 ## Status
 
@@ -78,7 +79,7 @@ Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: se
   pages) and write it to the board from the app, with firmware flashing built in.
 - Custom image icons and a fuller icon editor (shapes, text, gradients).
 - More Media Display pages (now playing, per-app volume).
-- Slider and encoder mapping to volume, OBS inputs and Discord.
+- Encoder mapping to volume and other targets (sliders already control system, OBS and Discord volume).
 - Profiles and per-app profile switching.
 - More Discord controls (push to talk, voice channel and volume).
 - Installer and signed builds.

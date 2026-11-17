@@ -65,6 +65,9 @@ export struct ProblemInfo {
 export struct SliderInfo {
     name: string,
     value: float,
+    selected: bool,
+    // What it controls, for example "System volume"
+    mapping: string,
 }
 
 export global Backend {
@@ -199,6 +202,17 @@ export global Backend {
     callback icon-clear();
     callback icon-fg(int);
     callback icon-bg(int);
+    // Slider mapping
+    in property <int> selected-slider: -1;
+    in property <[string]> sl-kinds;
+    in-out property <int> ed-sl-kind;
+    in-out property <string> ed-sl-arg;
+    in property <string> sl-hint;
+    in property <bool> sl-dirty;
+    in property <string> sl-message;
+    callback select-slider(int);
+    callback slider-changed();
+    callback slider-save();
     callback wiz-edit(int, int, string);
     callback wiz-choice(string, int);
     callback wiz-write();
@@ -680,18 +694,27 @@ export component MainWindow inherits Window {
                     y: gy + grid-h + ey + enc-rows * (tile + 10px) + sy + i * 36px;
                     width: 5 * 100px + 4 * 10px;
                     height: 30px;
+                    border-radius: Theme.r-md;
+                    background: sl.selected ? Theme.field-hi : (sarea.has-hover ? Theme.field : transparent);
+                    border-width: sl.selected ? 1px : 0px;
+                    border-color: Theme.accent;
+                    sarea := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { Backend.select-slider(i); }
+                    }
                     Text {
-                        x: 0px;
-                        width: 80px;
-                        text: sl.name;
-                        color: Theme.dim;
-                        font-size: 12px;
+                        x: 8px;
+                        width: 160px;
+                        text: sl.name + (sl.mapping == "Not mapped" ? "" : "  -  " + sl.mapping);
+                        color: sl.selected ? Theme.text : Theme.dim;
+                        font-size: 11px;
+                        overflow: elide;
                         vertical-alignment: center;
                     }
                     Rectangle {
-                        x: 90px;
+                        x: 180px;
                         y: 10px;
-                        width: parent.width - 90px;
+                        width: parent.width - 180px - 8px;
                         height: 10px;
                         border-radius: 5px;
                         background: Theme.field;
@@ -712,8 +735,8 @@ export component MainWindow inherits Window {
                 width: parent.width - self.x;
                 height: parent.height - 70px;
 
-                if Backend.selected < 0: Text {
-                    text: "Select a key to edit it";
+                if Backend.selected < 0 && Backend.selected-slider < 0: Text {
+                    text: "Select a key or a slider to edit it";
                     color: Theme.dim;
                     font-size: 14px;
                     horizontal-alignment: center;
@@ -949,6 +972,61 @@ export component MainWindow inherits Window {
                         font-size: 12px;
                         wrap: word-wrap;
                     }
+                    }
+                }
+
+                if Backend.selected-slider >= 0: VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    padding: 20px;
+                    spacing: 10px;
+                    alignment: start;
+                    Text {
+                        text: "Slider " + (Backend.selected-slider + 1);
+                        color: Theme.text;
+                        font-size: 18px;
+                        font-weight: 700;
+                    }
+                    Caption { text: "POSITION"; }
+                    Rectangle {
+                        height: 12px;
+                        border-radius: 6px;
+                        background: Theme.bg;
+                        Rectangle {
+                            x: 0px;
+                            width: parent.width * Backend.sliders[Backend.selected-slider].value;
+                            height: parent.height;
+                            border-radius: 6px;
+                            background: Theme.accent;
+                        }
+                    }
+                    Caption { text: "CONTROLS"; }
+                    ComboBox {
+                        model: Backend.sl-kinds;
+                        current-index <=> Backend.ed-sl-kind;
+                        selected(s) => { Backend.slider-changed(); }
+                    }
+                    if Backend.sl-hint != "": LineEdit {
+                        text <=> Backend.ed-sl-arg;
+                        placeholder-text: Backend.sl-hint;
+                        edited(t) => { Backend.slider-changed(); }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        padding-top: 6px;
+                        Chip {
+                            text: "Save";
+                            active: Backend.sl-dirty;
+                            enabled: Backend.sl-dirty;
+                            clicked => { Backend.slider-save(); }
+                        }
+                    }
+                    Text {
+                        text: Backend.sl-message;
+                        color: Theme.dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
                     }
                 }
 

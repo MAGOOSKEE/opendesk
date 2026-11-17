@@ -46,6 +46,8 @@ pub struct Config {
     pub designs: Vec<(String, String, Vec<u8>)>,
     /// Chosen key icons. A key without an entry gets an automatic one; the name `none` means no icon.
     pub icons: HashMap<(String, usize), IconSpec>,
+    /// What each slider controls: (device id, slider index) to a kind and argument.
+    pub sliders: HashMap<(String, usize), PcAction>,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -81,6 +83,19 @@ impl Config {
             self.labels.remove(&k);
         } else {
             self.labels.insert(k, text.to_string());
+        }
+    }
+
+    pub fn slider(&self, dev: &str, index: usize) -> PcAction {
+        self.sliders.get(&(dev.to_string(), index)).cloned().unwrap_or_default()
+    }
+
+    pub fn set_slider(&mut self, dev: &str, index: usize, a: PcAction) {
+        let k = (dev.to_string(), index);
+        if a.kind.is_empty() {
+            self.sliders.remove(&k);
+        } else {
+            self.sliders.insert(k, a);
         }
     }
 
@@ -120,6 +135,11 @@ impl Config {
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match (f.first().copied(), f.len()) {
+                (Some("slider"), 5) => {
+                    if let Ok(i) = f[2].parse() {
+                        c.sliders.insert((f[1].to_string(), i), PcAction { kind: f[3].to_string(), arg: f[4].to_string() });
+                    }
+                }
                 (Some("icon"), 6) => {
                     if let Ok(slot) = f[2].parse() {
                         c.icons.insert(
@@ -214,6 +234,11 @@ impl Config {
         for ((dev, slot), i) in icons {
             out.push_str(&format!("icon\t{}\t{slot}\t{}\t{}\t{}\n", clean(dev), clean(&i.name), clean(&i.fg), clean(&i.bg)));
         }
+        let mut sliders: Vec<_> = self.sliders.iter().collect();
+        sliders.sort_by(|a, b| a.0.cmp(b.0));
+        for ((dev, i), a) in sliders {
+            out.push_str(&format!("slider\t{}\t{i}\t{}\t{}\n", clean(dev), clean(&a.kind), clean(&a.arg)));
+        }
         let mut pcs: Vec<_> = self.pc.iter().collect();
         pcs.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, slot), a) in pcs {
@@ -282,6 +307,20 @@ mod tests {
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden);
+    }
+
+    #[test]
+    fn sliders_round_trip() {
+        let mut c = Config::default();
+        c.set_slider("D", 0, PcAction { kind: "obs.input".into(), arg: "Mic/Aux".into() });
+        c.set_slider("D", 1, PcAction { kind: "volume.master".into(), arg: String::new() });
+        let d = Config::parse(&c.serialize());
+        assert_eq!(d.slider("D", 0), c.slider("D", 0));
+        assert_eq!(d.slider("D", 1).kind, "volume.master");
+        assert_eq!(d.slider("D", 2), PcAction::default());
+        let mut e = d.clone();
+        e.set_slider("D", 0, PcAction::default());
+        assert_eq!(e.slider("D", 0).kind, "");
     }
 
     #[test]

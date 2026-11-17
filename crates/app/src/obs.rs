@@ -95,6 +95,11 @@ impl Obs {
     }
 }
 
+/// Sets an input's volume as an amplitude multiplier (0.0 silent, 1.0 unchanged).
+pub fn set_volume(obs: &mut Obs, input: &str, mul: f32) -> Result<(), String> {
+    obs.request("SetInputVolume", json!({"inputName": input, "inputVolumeMul": mul.clamp(0.0, 1.0)})).map(|_| ())
+}
+
 /// Maps a key action to an OBS request.
 pub fn run(obs: &mut Obs, kind: &str, arg: &str) -> Result<String, String> {
     match kind {

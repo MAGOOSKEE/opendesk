@@ -36,6 +36,8 @@ pub enum Job {
     Configure(Settings),
     ToggleMute,
     ToggleDeafen,
+    /// Speaker (`output`) or microphone volume, 0.0 to 1.0 of the normal level.
+    Volume { output: bool, level: f32 },
 }
 
 pub enum Event {
@@ -425,6 +427,14 @@ fn session(ctx: &mut Ctx, jobs: &Receiver<Job>, notify: &dyn Fn(Event)) -> End {
                 }
                 continue;
             }
+            Ok(Job::Volume { output, level }) => {
+                let v = (level.clamp(0.0, 1.0) * 100.0).round();
+                let args = if output { json!({"output": {"volume": v}}) } else { json!({"input": {"volume": v}}) };
+                if let Err(e) = conn.request("SET_VOICE_SETTINGS", args, Duration::from_secs(5)) {
+                    notify(Event::Failed(format!("Discord: {e}")));
+                }
+                continue;
+            }
             Ok(Job::Configure(s)) => {
                 apply_settings(ctx, s);
                 return End::Retry("Reconnecting...".into());
@@ -487,6 +497,8 @@ fn run(mut ctx: Ctx, jobs: Receiver<Job>, notify: impl Fn(Event)) {
                     apply_settings(&mut ctx, s);
                     break;
                 }
+                // A slider dragged while Discord is closed is not worth a message every tenth of a second.
+                Some(Job::Volume { .. }) => {}
                 Some(_) => notify(Event::Failed("Discord is not connected.".into())),
                 None => break,
             }

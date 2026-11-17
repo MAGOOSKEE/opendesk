@@ -11,6 +11,7 @@ mod integrations;
 mod keys;
 mod obs;
 mod tray;
+mod volume;
 mod wizard;
 
 use config::{Config, PcAction};
@@ -121,7 +122,6 @@ struct State {
     cur: usize,
     /// Input selected for editing on the current page.
     sel: Option<usize>,
-    reset_armed: bool,
     toast_until: Option<Instant>,
     discord: discord::State,
     cfg: Config,
@@ -140,6 +140,10 @@ struct State {
     obs_connected: bool,
     /// Icon being edited for the selected key: `None` means automatic.
     ed_icon: Option<icons::IconSpec>,
+    /// Slider selected for editing, and its latest unsent value (sent at most ten times a second).
+    sel_slider: Option<usize>,
+    slider_pending: HashMap<(String, usize), u16>,
+    volume: Sender<f32>,
 }
 
 /// A device made in the app. It may or may not have been written to a board.
@@ -433,7 +437,15 @@ impl App {
                 d.sliders
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| SliderInfo { name: format!("Slider {}", i + 1).into(), value: *v as f32 / 1023.0 })
+                    .map(|(i, v)| {
+                        let m = st.cfg.slider(&d.id, i);
+                        SliderInfo {
+                            name: format!("Slider {}", i + 1).into(),
+                            value: *v as f32 / 1023.0,
+                            selected: st.sel_slider == Some(i),
+                            mapping: integrations::slider_summary(&m.kind, &m.arg).into(),
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -559,10 +571,105 @@ impl App {
         {
             let mut st = self.st.borrow_mut();
             st.sel = Some(input as usize);
-            st.reset_armed = false;
+            st.sel_slider = None;
         }
         self.load_editor();
         self.refresh_ui();
+    }
+
+    // ---- sliders ----
+
+    fn select_slider(&self, i: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let n = st.dev().map_or(0, |d| d.sliders.len());
+            if i < 0 || i as usize >= n {
+                return;
+            }
+            st.sel_slider = Some(i as usize);
+            st.sel = None;
+        }
+        self.load_slider_editor();
+        self.refresh_ui();
+        self.refresh_sliders();
+    }
+
+    fn load_slider_editor(&self) {
+        let st = self.st.borrow();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let (Some(d), Some(i)) = (st.dev(), st.sel_slider) else {
+            b.set_selected_slider(-1);
+            return;
+        };
+        let m = st.cfg.slider(&d.id, i);
+        b.set_selected_slider(i as i32);
+        b.set_ed_sl_kind(integrations::slider_index(&m.kind) as i32);
+        b.set_ed_sl_arg(m.arg.as_str().into());
+        b.set_sl_dirty(false);
+        b.set_sl_message(SharedString::new());
+        let hint = integrations::SLIDER_KINDS.get(integrations::slider_index(&m.kind)).map_or("", |k| k.hint);
+        b.set_sl_hint(hint.into());
+    }
+
+    fn slider_changed(&self) {
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let hint = integrations::SLIDER_KINDS.get(b.get_ed_sl_kind().max(0) as usize).map_or("", |k| k.hint);
+        b.set_sl_hint(hint.into());
+        b.set_sl_dirty(true);
+        b.set_sl_message(SharedString::new());
+    }
+
+    fn slider_save(&self) {
+        let (kind, arg) = {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            let k = integrations::SLIDER_KINDS.get(b.get_ed_sl_kind().max(0) as usize);
+            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_sl_arg().to_string())
+        };
+        let needs_arg = integrations::SLIDER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
+        if needs_arg && arg.trim().is_empty() {
+            self.ui().global::<Backend>().set_sl_message("This needs a name. Fill in the box above.".into());
+            return;
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            let (Some(id), Some(i)) = (st.dev().map(|d| d.id.clone()), st.sel_slider) else { return };
+            st.cfg.set_slider(&id, i, PcAction { kind, arg });
+            st.cfg.save();
+        }
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        b.set_sl_dirty(false);
+        b.set_sl_message("Saved.".into());
+        drop(ui);
+        self.refresh_sliders();
+    }
+
+    /// Sends the latest slider positions to what they control. Called ten times a second.
+    fn flush_sliders(&self) {
+        let (pending, st_volume, mappings): (Vec<((String, usize), u16)>, Sender<f32>, Vec<PcAction>) = {
+            let mut st = self.st.borrow_mut();
+            if st.slider_pending.is_empty() {
+                return;
+            }
+            let pending: Vec<_> = st.slider_pending.drain().collect();
+            let mappings = pending.iter().map(|((d, i), _)| st.cfg.slider(d, *i)).collect();
+            (pending, st.volume.clone(), mappings)
+        };
+        for (((_, _), v), m) in pending.into_iter().zip(mappings) {
+            let level = (v as f32 / 1023.0).clamp(0.0, 1.0);
+            match m.kind.as_str() {
+                "volume.master" => drop(st_volume.send(level)),
+                "obs.input" if !m.arg.trim().is_empty() => {
+                    let _ = self.jobs.send(Job::ObsVolume { input: m.arg.trim().to_string(), mul: integrations::obs_mul(level) });
+                }
+                "discord.output" => drop(self.jobs.send(Job::DiscordVolume { output: true, level })),
+                "discord.input" => drop(self.jobs.send(Job::DiscordVolume { output: false, level })),
+                _ => {}
+            }
+        }
     }
 
     fn select_device(&self, i: i32) {
@@ -866,6 +973,9 @@ impl App {
             }
             for ((id, slot), a) in &b.cfg.pc {
                 st.cfg.pc.insert((retarget(id), *slot), a.clone());
+            }
+            for ((id, idx), a) in &b.cfg.sliders {
+                st.cfg.sliders.insert((retarget(id), *idx), a.clone());
             }
             for ((id, slot), i) in &b.cfg.icons {
                 st.cfg.icons.insert((retarget(id), *slot), i.clone());
@@ -1503,6 +1613,7 @@ impl App {
                 }
                 self.refresh_ui();
                 self.load_editor();
+                self.load_slider_editor();
                 self.wiz_show();
             }
             DevMsg::Disconnected(id) => {
@@ -1575,6 +1686,7 @@ impl App {
                             changed_current = pos == cur;
                         }
                     }
+                    st.slider_pending.insert((id.clone(), i), v);
                 }
                 if changed_current {
                     self.refresh_sliders();
@@ -1696,6 +1808,7 @@ fn demo_deck(cfg: &mut Config) -> Found {
         chip: "rp2040".into(),
         keys: 15,
         pages: 2,
+        sliders: 2,
         slot_size: 32,
         slots: 256,
         role: 1,
@@ -1724,6 +1837,8 @@ fn demo_deck(cfg: &mut Config) -> Found {
     for (slot, kind) in [(6, "obs.record"), (7, "obs.stream"), (8, "discord.mute"), (9, "discord.deafen"), (10, "launch")] {
         cfg.set_pc("DEMO", slot, PcAction { kind: kind.into(), arg: "x".into() });
     }
+    // Mapped to OBS, which is not connected in a demo: moving it changes nothing real.
+    cfg.set_slider("DEMO", 0, PcAction { kind: "obs.input".into(), arg: "Mic/Aux".into() });
     cfg.set_label("DEMO", 13, "Copy");
     cfg.set_icon("DEMO", 13, Some(icons::IconSpec { name: "content_copy".into(), fg: "FFFFFF".into(), bg: "3B8CFF".into() }));
     cfg.set_icon("DEMO", 12, Some(icons::IconSpec { name: "emoji_emotions".into(), fg: "F5A524".into(), bg: String::new() }));
@@ -1766,6 +1881,9 @@ fn main() {
         let pc: Vec<SharedString> = integrations::KINDS.iter().map(|k| k.label.into()).collect();
         b.set_pc_kinds(ModelRc::from(Rc::new(VecModel::from(pc))));
         b.set_palette(ModelRc::from(Rc::new(VecModel::from(icons::PALETTE.iter().map(|h| icons::color(h)).collect::<Vec<_>>()))));
+        b.set_sl_kinds(ModelRc::from(Rc::new(VecModel::from(
+            integrations::SLIDER_KINDS.iter().map(|k| SharedString::from(k.label)).collect::<Vec<_>>(),
+        ))));
         b.set_obs_host(cfg.obs.host.as_str().into());
         b.set_obs_port(cfg.obs.port.to_string().into());
         b.set_obs_password(cfg.obs.password.as_str().into());
@@ -1804,7 +1922,6 @@ fn main() {
             devs: Vec::new(),
             cur: 0,
             sel: None,
-            reset_armed: false,
             toast_until: None,
             discord: discord::State::default(),
             cfg,
@@ -1818,6 +1935,9 @@ fn main() {
             metrics: display::spawn_metrics(),
             obs_connected: false,
             ed_icon: None,
+            sel_slider: None,
+            slider_pending: HashMap::new(),
+            volume: volume::spawn(),
         }),
         table,
         cmd: cmd_tx,
@@ -1846,6 +1966,12 @@ fn main() {
         b.on_select(move |i| a.select(i));
         let a = app.clone();
         b.on_select_device(move |i| a.select_device(i));
+        let a = app.clone();
+        b.on_select_slider(move |i| a.select_slider(i));
+        let a = app.clone();
+        b.on_slider_changed(move || a.slider_changed());
+        let a = app.clone();
+        b.on_slider_save(move || a.slider_save());
         let a = app.clone();
         b.on_select_page(move |i| a.select_page(i));
         let a = app.clone();
@@ -1921,7 +2047,12 @@ fn main() {
     let timer = Timer::default();
     {
         let a = app.clone();
+        let mut ticks = 0u32;
         timer.start(TimerMode::Repeated, Duration::from_millis(25), move || {
+            ticks += 1;
+            if ticks % 4 == 0 {
+                a.flush_sliders();
+            }
             while let Ok(m) = msg_rx.try_recv() {
                 a.handle(m);
             }
@@ -1956,6 +2087,11 @@ fn main() {
     if args.iter().any(|a| a == "--demo") {
         let found = demo_deck(&mut app.st.borrow_mut().cfg);
         let _ = demo_tx.send(Msg::Device(DevMsg::Connected(Box::new(found))));
+        let _ = demo_tx.send(Msg::Device(DevMsg::Slider("DEMO".into(), 0, 700)));
+        let _ = demo_tx.send(Msg::Device(DevMsg::Slider("DEMO".into(), 1, 300)));
+        if args.iter().any(|a| a == "--demo-slider") {
+            app.st.borrow_mut().sel_slider = Some(0);
+        }
         if args.iter().any(|a| a == "--demo-picker") {
             app.st.borrow_mut().sel = Some(0);
             app.icon_open();

@@ -133,7 +133,7 @@ static const uint8_t PROGMEM FACTORY_DESC[] = {
   1, 8, 'O', 'p', 'e', 'n', 'D', 'e', 's', 'k',
   2, 1, 1,
   3, 2, 3, 5,
-  4, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 14, 18, 19, 20,
+  4, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 14, 15, 18, 19, 20,
   8, 2, 1, 0,
 };
 #define FACTORY_LEN (sizeof(FACTORY_DESC))

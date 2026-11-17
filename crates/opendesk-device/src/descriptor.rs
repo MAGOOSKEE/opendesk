@@ -107,7 +107,7 @@ impl Descriptor {
             name: "OpenDesk".into(),
             role: ROLE_DECK,
             grid: (3, 5),
-            keys: Keys::Direct(vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 14, 18, 19, 20]),
+            keys: Keys::Direct(vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 14, 15, 18, 19, 20]),
             encoders: vec![],
             sliders: vec![],
             pages: 1,

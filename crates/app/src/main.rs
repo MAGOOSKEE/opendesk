@@ -1728,7 +1728,7 @@ impl App {
         let b = ui.global::<Backend>();
         match st.devs.get(sel) {
             Some(d) => {
-                let current = d.caps.protocol >= 2 && d.caps.sounds;
+                let current = d.caps.protocol >= 2 && flasher::firmware_is_current(&d.caps.fw);
                 let text = if d.caps.protocol < 2 {
                     "Original firmware (version 1). Update to name the deck, set up pages, encoders, sliders, screens and lights from this window. Key assignments on the board are reset to the defaults."
                 } else if !current {
@@ -2620,7 +2620,36 @@ fn auto_launch() -> Option<auto_launch::AutoLaunch> {
         .ok()
 }
 
+/// `opendesk --flash promicro COM5` / `--flash pico COM8` installs the bundled firmware on the named port without
+/// opening the window. `--flash promicro bootloader` (or `pico bootloader`) uses a board already waiting in its
+/// bootloader. A port is always named; nothing is picked automatically.
+fn flash_from_cli(args: &[String]) -> bool {
+    let Some(i) = args.iter().position(|a| a == "--flash") else { return false };
+    let (Some(kind), Some(port)) = (args.get(i + 1), args.get(i + 2)) else {
+        eprintln!("usage: opendesk --flash <promicro|pico> <port|bootloader>");
+        return true;
+    };
+    let chip = match kind.as_str() {
+        "promicro" => Chip::ProMicro,
+        "pico" => Chip::Pico,
+        _ => {
+            eprintln!("unknown board kind {kind}");
+            return true;
+        }
+    };
+    let Some(busy) = flasher::BusyGuard::new() else { return true };
+    let port = (port != "bootloader").then(|| port.as_str());
+    match flasher::install(&busy, chip, port, &mut |s| println!("{s}")) {
+        Ok(()) => println!("OK: firmware installed"),
+        Err(e) => println!("FAILED: {e}"),
+    }
+    true
+}
+
 fn main() {
+    if flash_from_cli(&std::env::args().collect::<Vec<_>>()) {
+        return;
+    }
     // One copy only: a second launch would fight over the serial ports.
     // `--allow-multiple` is for development (a test copy next to the real one with its own settings).
     let instance = if std::env::args().any(|a| a == "--allow-multiple") {

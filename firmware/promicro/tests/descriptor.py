@@ -103,7 +103,7 @@ def parse(blob: bytes) -> dict:
     return out
 
 
-FACTORY = build(name="OpenDesk", grid=(3, 5), keys=("direct", [2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 14, 18, 19, 20]))
+FACTORY = build(name="OpenDesk", grid=(3, 5), keys=("direct", [2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 14, 15, 18, 19, 20]))
 
 # Output of Descriptor::to_bytes in Rust for the same descriptors (see crates/opendesk-device).
 GOLDEN = {

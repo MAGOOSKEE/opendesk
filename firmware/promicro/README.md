@@ -7,7 +7,7 @@ descriptor* (stored in the EEPROM), and the board reboots into that configuratio
 - Contract: [`docs/PROTOCOL-v2.md`](../../docs/PROTOCOL-v2.md). Where this firmware had to differ or the spec is
   unclear, see [`SPEC-NOTES.md`](SPEC-NOTES.md).
 - Out of the box (no descriptor stored) it is the 15 key direct wired deck of the v1 firmware: pins
-  2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 14, A0, A1, A2. Keys 1-12 send F13..F24.
+  2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 14, 15, A0, A1, A2. Keys 1-12 send F13..F24.
 - The old `firmware/deck/deck.ino` (protocol v1) is untouched and still builds.
 
 What it can do: up to 64 keys (direct or diode matrix, 5 ms debounce; in practice 34 inputs, see SPEC-NOTES), 4 rotary

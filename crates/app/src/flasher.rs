@@ -18,6 +18,16 @@ pub const PICO_UF2: &[u8] = include_bytes!("../../../firmware/bin/pico-v2.uf2");
 /// The version of the bundled firmware, shown in the window.
 pub const BUNDLED: &str = "2.1";
 
+/// True when a hello `fw=` string such as `promicro-2.1.0` names a version at least as new as the bundled firmware.
+pub fn firmware_is_current(fw: &str) -> bool {
+    let ver = fw.rsplit('-').next().unwrap_or("");
+    let num = |s: &str| s.parse::<u32>().unwrap_or(0);
+    let mut it = ver.split('.');
+    let have = (num(it.next().unwrap_or("")), num(it.next().unwrap_or("")));
+    let mut want = BUNDLED.split('.');
+    have >= (num(want.next().unwrap_or("")), num(want.next().unwrap_or("")))
+}
+
 /// True while a board is being flashed, so the device scan leaves its ports alone.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -540,6 +550,16 @@ mod tests {
         copy_uf2(&dir, PICO_UF2).unwrap();
         assert_eq!(std::fs::read(dir.join("OpenDesk.uf2")).unwrap(), PICO_UF2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn firmware_versions_are_compared() {
+        assert!(firmware_is_current("promicro-2.1.0"));
+        assert!(firmware_is_current("pico-2.2.0"));
+        assert!(firmware_is_current("pico-3.0"));
+        assert!(!firmware_is_current("promicro-2.0.4"));
+        assert!(!firmware_is_current("deck-1.0"));
+        assert!(!firmware_is_current(""));
     }
 
     #[test]

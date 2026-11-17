@@ -13,6 +13,8 @@ pub enum Cmd {
     WriteDescriptor { dev: String, desc: Descriptor },
     FactoryDescriptor(String),
     ScreenTest(String),
+    /// Draw on a screen for the Media Display role.
+    Display { dev: String, ops: Vec<crate::display::Op> },
 }
 
 /// Everything the window needs to show a deck that just connected.
@@ -159,6 +161,18 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             let id = dev.clone();
             run_on(decks, &id, tx, move |d| d.factory_reset_descriptor().map(|_| Msg::Rebooting(dev)));
         }
+        Cmd::Display { dev, ops } => {
+            run_quiet(decks, &dev, tx, move |d| {
+                for op in &ops {
+                    match op {
+                        crate::display::Op::Clear => d.text_clear()?,
+                        crate::display::Op::Text(r, c, t) => d.text_write(*r, *c, t)?,
+                        crate::display::Op::Bar(r, c, w, p) => d.text_bar(*r, *c, *w, *p)?,
+                    }
+                }
+                Ok(())
+            });
+        }
         Cmd::ScreenTest(dev) => {
             let id = dev.clone();
             run_on(decks, &id, tx, move |d| {
@@ -171,6 +185,19 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
                 d.text_bar(3, 0, d.caps.cols.clamp(4, 16), 60)?;
                 Ok(Msg::Notice("Test text sent to the screen.".into()))
             });
+        }
+    }
+}
+
+/// Like `run_on`, but a refusal from the deck is not worth telling the user about (used for the frequent
+/// screen updates); only a lost connection is reported.
+fn run_quiet(decks: &mut Vec<Deck>, id: &str, tx: &Sender<Msg>, f: impl FnOnce(&mut Deck) -> Result<(), Error>) {
+    let Some(pos) = decks.iter().position(|d| d.caps.id == id) else { return };
+    match f(&mut decks[pos]) {
+        Ok(()) | Err(Error::Protocol(_)) => {}
+        Err(_) => {
+            decks.remove(pos);
+            let _ = tx.send(Msg::Disconnected(id.to_string()));
         }
     }
 }

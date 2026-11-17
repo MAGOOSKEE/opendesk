@@ -5,6 +5,7 @@ mod board;
 mod config;
 mod devices;
 mod discord;
+mod display;
 mod integrations;
 mod keys;
 mod obs;
@@ -44,6 +45,10 @@ struct Dev {
     page: usize,
     down: Vec<bool>,
     sliders: Vec<u16>,
+    /// Media Display state: where the user is, what is on the screen now, and whether it must be redrawn.
+    nav: display::Nav,
+    shown: Vec<display::Row>,
+    redraw: bool,
 }
 
 impl Dev {
@@ -60,7 +65,15 @@ impl Dev {
             page: 0,
             down: vec![false; keys],
             sliders: vec![0; sliders],
+            nav: display::Nav::default(),
+            shown: Vec::new(),
+            redraw: true,
         }
+    }
+
+    /// A deck whose screen the app draws (the Media Display role).
+    fn is_display(&self) -> bool {
+        self.caps.role & 2 != 0 && self.caps.has_screen()
     }
 
     fn slot(&self, input: usize) -> usize {
@@ -122,6 +135,8 @@ struct State {
     wiz_write_to: usize,
     /// The pin field last clicked in: (section, index). Clicked board pins go there.
     wiz_focus: Option<(usize, usize)>,
+    metrics: std::sync::Arc<std::sync::Mutex<display::Metrics>>,
+    obs_connected: bool,
 }
 
 /// A device made in the app. It may or may not have been written to a board.
@@ -736,6 +751,73 @@ impl App {
         self.toast(&if n > 0 { format!("Importing {n} keys...") } else { "Imported".to_string() });
     }
 
+    // ---- Media Display ----
+
+    /// Routes an input of a Media Display deck to its navigation. Returns true when it was used.
+    /// `encoder_turn`: 0 for a key press, otherwise the turn direction times (encoder index + 1).
+    fn display_input(&self, dev_id: &str, input: usize, encoder_turn: i32) -> bool {
+        let mut activate = None;
+        let used = {
+            let mut st = self.st.borrow_mut();
+            let Some(d) = st.devs.iter_mut().find(|d| d.id == dev_id) else { return false };
+            if !d.is_display() || d.action(input) != Action::None {
+                return false;
+            }
+            let before = d.nav.page;
+            if encoder_turn != 0 {
+                if encoder_turn.abs() == 1 {
+                    d.nav.turn_page(encoder_turn);
+                } else {
+                    d.nav.turn_option(encoder_turn);
+                }
+                if d.nav.page != before {
+                    d.redraw = true;
+                }
+                true
+            } else if input == 0 {
+                d.nav.back();
+                true
+            } else if input == 1 {
+                activate = d.nav.forward();
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(a) = activate {
+            let _ = self.jobs.send(Job::Run { kind: a.kind().to_string(), arg: String::new() });
+        }
+        if used {
+            self.tick_displays();
+        }
+        used
+    }
+
+    /// Draws every Media Display deck's screen; only what changed is sent.
+    fn tick_displays(&self) {
+        let mut sends: Vec<(String, Vec<display::Op>)> = Vec::new();
+        {
+            let mut st = self.st.borrow_mut();
+            let metrics = st.metrics.lock().map(|m| m.clone()).unwrap_or_default();
+            let discord = st.discord.clone();
+            let obs = st.obs_connected;
+            let clock = chrono::Local::now().format("%H:%M").to_string();
+            for d in st.devs.iter_mut().filter(|d| d.is_display()) {
+                let info = display::Info { metrics: &metrics, discord: &discord, obs_connected: obs, clock: clock.clone() };
+                let next = display::render(&d.nav, &info, d.caps.cols, d.caps.rows);
+                let ops = display::diff(&d.shown, &next, d.caps.cols, d.redraw);
+                if !ops.is_empty() {
+                    sends.push((d.id.clone(), ops));
+                }
+                d.shown = next;
+                d.redraw = false;
+            }
+        }
+        for (dev, ops) in sends {
+            let _ = self.cmd.send(Cmd::Display { dev, ops });
+        }
+    }
+
     // ---- Devices page (setup wizard) ----
 
     /// Entries on the Devices page: connected decks first, then designs.
@@ -1302,6 +1384,11 @@ impl App {
                         }
                     }
                 }
+                // On a Media Display, an unassigned key 0 is "back" and key 1 is "forward".
+                if self.display_input(&id, i, 0) {
+                    self.refresh_ui();
+                    return;
+                }
                 self.run_pc(&id, i, 1);
                 self.refresh_ui();
             }
@@ -1321,6 +1408,12 @@ impl App {
                     let st = self.st.borrow();
                     st.devs.iter().find(|d| d.id == id).map(|d| d.caps.keys + 2 * e + usize::from(n < 0))
                 };
+                // On a Media Display, an unassigned encoder 0 chooses the page and encoder 1 the option.
+                if let Some(inp) = input {
+                    if self.display_input(&id, inp, if n < 0 { -1 } else { 1 } * (e as i32 + 1)) {
+                        return;
+                    }
+                }
                 if let Some(input) = input {
                     self.run_pc(&id, input, n.unsigned_abs() as usize);
                 }
@@ -1435,6 +1528,7 @@ impl App {
                 self.refresh_ui();
             }
             Report::Obs(ok, t) => {
+                self.st.borrow_mut().obs_connected = ok;
                 let ui = self.ui();
                 let b = ui.global::<Backend>();
                 b.set_obs_connected(ok);
@@ -1526,6 +1620,8 @@ fn main() {
             wiz_sel: 0,
             wiz_write_to: 0,
             wiz_focus: None,
+            metrics: display::spawn_metrics(),
+            obs_connected: false,
         }),
         table,
         cmd: cmd_tx,
@@ -1634,6 +1730,13 @@ fn main() {
                 a.ui().global::<Backend>().set_toast(SharedString::new());
             }
         });
+    }
+
+    // Media Display decks are redrawn twice a second.
+    let display_timer = Timer::default();
+    {
+        let a = app.clone();
+        display_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || a.tick_displays());
     }
 
     // `--page 1` opens straight to a page (0 Keys, 1 Integrations, 2 Settings); handy for screenshots.

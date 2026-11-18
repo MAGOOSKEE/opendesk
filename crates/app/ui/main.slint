@@ -14,6 +14,10 @@ export struct SpRow {
     arg: string,
     // Placeholder of the argument box; empty means the line takes no argument.
     hint: string,
+    // A System monitor line: what it measures (0 CPU, 1 memory, 2 GPU) and how it is drawn (0 value, 1 bar, 2 both).
+    monitor: bool,
+    metric: int,
+    style: int,
 }
 
 export struct KeyInfo {
@@ -249,6 +253,8 @@ export global Backend {
     callback sp-del-row(int);
     callback sp-move-row(int, int);
     callback sp-row-kind(int, int);
+    callback sp-row-metric(int, int);
+    callback sp-row-style(int, int);
     callback sp-row-text(int, string);
     callback sp-row-arg(int, string);
     callback sp-reset();
@@ -780,6 +786,25 @@ component ScreenPagesPanel inherits VerticalLayout {
             Chip { text: "Up"; enabled: i > 0; clicked => { Backend.sp-move-row(i, -1); } }
             Chip { text: "Down"; enabled: i < Backend.sp-rows.length - 1; clicked => { Backend.sp-move-row(i, 1); } }
             Chip { text: "X"; tone: Theme.danger; clicked => { Backend.sp-del-row(i); } }
+        }
+        if r.monitor: VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                Text { text: "Shows"; color: Theme.dim; font-size: 11px; width: 44px; vertical-alignment: center; }
+                Chip { text: "CPU"; active: r.metric == 0; clicked => { Backend.sp-row-metric(i, 0); } }
+                Chip { text: "Memory"; active: r.metric == 1; clicked => { Backend.sp-row-metric(i, 1); } }
+                Chip { text: "GPU"; active: r.metric == 2; clicked => { Backend.sp-row-metric(i, 2); } }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                Text { text: "As"; color: Theme.dim; font-size: 11px; width: 44px; vertical-alignment: center; }
+                Chip { text: "Value"; active: r.style == 0; clicked => { Backend.sp-row-style(i, 0); } }
+                Chip { text: "Bar"; active: r.style == 1; clicked => { Backend.sp-row-style(i, 1); } }
+                Chip { text: "Both"; active: r.style == 2; clicked => { Backend.sp-row-style(i, 2); } }
+            }
         }
         if r.has-text: LineEdit {
             text: r.text;

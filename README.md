@@ -22,8 +22,9 @@ and set every key from a desktop app. No cloud, no account.
   more, with a boot logo, an "App not found" message when OpenDesk is not running, and click, tick, confirm and back
   sounds on the buzzer. Page lights can show only the current page or fill up like a progress bar.
 - **Editable screen pages** with a **virtual screen** that shows exactly what the deck's screen shows, using the
-  firmware's own font and pixel layout (OLED 8 x 8 pixel cells; LCD 5 x 8 dot cells). Pages hold text, CPU and memory
-  meters, the clock, OBS status and action lines. The first page is Home: knobs keep their jobs there and on pages with
+  firmware's own font and pixel layout (OLED 8 x 8 pixel cells; LCD 5 x 8 dot cells). Pages hold text, **System monitor** lines (CPU, memory or GPU
+  load as a value, a bar or both), the clock, OBS status and action lines. GPU load comes from `nvidia-smi`, the Windows
+  GPU counters (AMD and Intel), Linux sysfs or macOS `ioreg`. The first page is Home: knobs keep their jobs there and on pages with
   nothing to select; on a page with lines to select, the screen takes the knobs (turn to choose, push to run).
 - Key icons can carry a short **badge text** (a number, for example).
 - **Firmware updates from the app:** Devices page, Update firmware (Pro Micro over its bootloader, Pico as a UF2 copy).

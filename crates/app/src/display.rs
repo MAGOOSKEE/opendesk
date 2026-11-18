@@ -15,16 +15,79 @@ pub const MAX_NAME: usize = 12;
 pub enum Widget {
     Text(String),
     Blank,
-    Cpu,
-    CpuBar,
-    Ram,
-    RamBar,
+    /// A reading of the computer: CPU, memory or GPU load, as a value, a bar or both.
+    Monitor { metric: Metric, style: MonStyle },
     Clock,
     ClockUptime,
     ObsStatus,
     /// A line the user can select and run: what it is called, the action kind (see `integrations::KINDS`), and its
     /// argument.
     Action { label: String, kind: String, arg: String },
+}
+
+/// What a System monitor line measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    Cpu,
+    Ram,
+    Gpu,
+}
+
+impl Metric {
+    pub const ALL: [Metric; 3] = [Metric::Cpu, Metric::Ram, Metric::Gpu];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Metric::Cpu => "cpu",
+            Metric::Ram => "ram",
+            Metric::Gpu => "gpu",
+        }
+    }
+
+    /// The short name drawn on the screen.
+    pub fn label(self) -> &'static str {
+        match self {
+            Metric::Cpu => "CPU",
+            Metric::Ram => "RAM",
+            Metric::Gpu => "GPU",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Metric> {
+        Metric::ALL.into_iter().find(|m| m.id() == s)
+    }
+
+    pub fn index(self) -> usize {
+        Metric::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+}
+
+/// How a System monitor line is drawn: the percentage, a bar, or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonStyle {
+    Value,
+    Bar,
+    Both,
+}
+
+impl MonStyle {
+    pub const ALL: [MonStyle; 3] = [MonStyle::Value, MonStyle::Bar, MonStyle::Both];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            MonStyle::Value => "value",
+            MonStyle::Bar => "bar",
+            MonStyle::Both => "both",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<MonStyle> {
+        MonStyle::ALL.into_iter().find(|m| m.id() == s)
+    }
+
+    pub fn index(self) -> usize {
+        MonStyle::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
 }
 
 /// A page the user can flip to: its name and its lines.
@@ -44,10 +107,14 @@ fn action(label: &str, kind: &str) -> Widget {
     Widget::Action { label: label.into(), kind: kind.into(), arg: String::new() }
 }
 
+fn mon(metric: Metric) -> Widget {
+    Widget::Monitor { metric, style: MonStyle::Both }
+}
+
 /// The pages a Media Display has until the user changes them.
 pub fn default_pages() -> Vec<PageDef> {
     vec![
-        PageDef { name: "System".into(), rows: vec![Widget::Cpu, Widget::CpuBar, Widget::Ram, Widget::RamBar, Widget::ClockUptime] },
+        PageDef { name: "System".into(), rows: vec![mon(Metric::Cpu), mon(Metric::Ram), mon(Metric::Gpu), Widget::ClockUptime] },
         PageDef { name: "Discord".into(), rows: vec![action("Mic", "discord.mute"), action("Sound", "discord.deafen")] },
         PageDef {
             name: "OBS".into(),
@@ -57,13 +124,10 @@ pub fn default_pages() -> Vec<PageDef> {
 }
 
 /// The kinds of line that are not actions, as (id stored in the settings file, name shown in the editor).
-pub const FIXED_ROWS: [(&str, &str); 9] = [
+pub const FIXED_ROWS: [(&str, &str); 6] = [
     ("text", "Text"),
     ("blank", "Blank line"),
-    ("cpu", "CPU load"),
-    ("cpubar", "CPU bar"),
-    ("ram", "Memory use"),
-    ("rambar", "Memory bar"),
+    ("monitor", "System monitor"),
     ("clock", "Clock"),
     ("clockup", "Clock and uptime"),
     ("obs", "OBS status"),
@@ -93,10 +157,7 @@ impl Widget {
         match self {
             Widget::Text(_) => fixed("text"),
             Widget::Blank => fixed("blank"),
-            Widget::Cpu => fixed("cpu"),
-            Widget::CpuBar => fixed("cpubar"),
-            Widget::Ram => fixed("ram"),
-            Widget::RamBar => fixed("rambar"),
+            Widget::Monitor { .. } => fixed("monitor"),
             Widget::Clock => fixed("clock"),
             Widget::ClockUptime => fixed("clockup"),
             Widget::ObsStatus => fixed("obs"),
@@ -115,10 +176,7 @@ impl Widget {
             return match FIXED_ROWS[index].0 {
                 "text" => Widget::Text(old_text),
                 "blank" => Widget::Blank,
-                "cpu" => Widget::Cpu,
-                "cpubar" => Widget::CpuBar,
-                "ram" => Widget::Ram,
-                "rambar" => Widget::RamBar,
+                "monitor" => if matches!(old, Widget::Monitor { .. }) { old.clone() } else { mon(Metric::Cpu) },
                 "clock" => Widget::Clock,
                 "clockup" => Widget::ClockUptime,
                 _ => Widget::ObsStatus,
@@ -162,10 +220,7 @@ pub fn widget_to_fields(w: &Widget) -> (&'static str, String, String, String) {
     match w {
         Widget::Text(t) => ("text", String::new(), String::new(), t.clone()),
         Widget::Blank => fixed("blank"),
-        Widget::Cpu => fixed("cpu"),
-        Widget::CpuBar => fixed("cpubar"),
-        Widget::Ram => fixed("ram"),
-        Widget::RamBar => fixed("rambar"),
+        Widget::Monitor { metric, style } => ("monitor", metric.id().to_string(), style.id().to_string(), String::new()),
         Widget::Clock => fixed("clock"),
         Widget::ClockUptime => fixed("clockup"),
         Widget::ObsStatus => fixed("obs"),
@@ -177,10 +232,12 @@ pub fn widget_from_fields(ty: &str, kind: &str, arg: &str, text: &str) -> Option
     Some(match ty {
         "text" => Widget::Text(text.to_string()),
         "blank" => Widget::Blank,
-        "cpu" => Widget::Cpu,
-        "cpubar" => Widget::CpuBar,
-        "ram" => Widget::Ram,
-        "rambar" => Widget::RamBar,
+        "monitor" => Widget::Monitor { metric: Metric::from_id(kind)?, style: MonStyle::from_id(arg).unwrap_or(MonStyle::Both) },
+        // Settings written before the System monitor line existed.
+        "cpu" => Widget::Monitor { metric: Metric::Cpu, style: MonStyle::Value },
+        "cpubar" => Widget::Monitor { metric: Metric::Cpu, style: MonStyle::Bar },
+        "ram" => Widget::Monitor { metric: Metric::Ram, style: MonStyle::Value },
+        "rambar" => Widget::Monitor { metric: Metric::Ram, style: MonStyle::Bar },
         "clock" => Widget::Clock,
         "clockup" => Widget::ClockUptime,
         "obs" => Widget::ObsStatus,
@@ -204,6 +261,8 @@ pub struct Metrics {
     pub mem_used: u64,
     pub mem_total: u64,
     pub uptime_secs: u64,
+    /// GPU load in percent; None when this computer offers no way to read it.
+    pub gpu: Option<f32>,
 }
 
 impl Metrics {
@@ -232,6 +291,18 @@ pub fn spawn_metrics() -> Arc<Mutex<Metrics>> {
                 m.uptime_secs = sysinfo::System::uptime();
             }
             std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    // The GPU is read on its own thread: asking for it can take a second, and not every computer can answer.
+    let out = shared.clone();
+    std::thread::spawn(move || {
+        let mut sampler = crate::gpu::Sampler::new();
+        loop {
+            let g = sampler.sample();
+            if let Ok(mut m) = out.lock() {
+                m.gpu = g;
+            }
+            std::thread::sleep(Duration::from_secs(2));
         }
     });
     shared
@@ -424,11 +495,22 @@ pub fn render(nav: &Nav, pages: &[PageDef], info: &Info, cols: usize, rows: usiz
         match w {
             Widget::Text(t) => out.push(Row::Text(fit(t, cols))),
             Widget::Blank => out.push(blank()),
-            Widget::Cpu => out.push(Row::Text(fit(&two("CPU", &format!("{cpu}%"), cols), cols))),
-            Widget::CpuBar if tall => out.push(Row::Bar(cpu)),
-            Widget::Ram => out.push(Row::Text(fit(&two("RAM", &format!("{mem}%"), cols), cols))),
-            Widget::RamBar if tall => out.push(Row::Bar(mem)),
-            Widget::CpuBar | Widget::RamBar => {}
+            Widget::Monitor { metric, style } => {
+                let value: Option<u8> = match metric {
+                    Metric::Cpu => Some(cpu),
+                    Metric::Ram => Some(mem),
+                    Metric::Gpu => info.metrics.gpu.map(|g| g.round().clamp(0.0, 100.0) as u8),
+                };
+                // A bar needs room (and a reading); without either the value is shown so the line is never empty.
+                let bar = value.filter(|_| tall && *style != MonStyle::Value);
+                if *style != MonStyle::Bar || bar.is_none() {
+                    let text = value.map_or("n/a".to_string(), |v| format!("{v}%"));
+                    out.push(Row::Text(fit(&two(metric.label(), &text, cols), cols)));
+                }
+                if let Some(v) = bar {
+                    out.push(Row::Bar(v));
+                }
+            }
             Widget::Clock => out.push(Row::Text(fit(&info.clock, cols))),
             Widget::ClockUptime => out.push(Row::Text(fit(&two(&info.clock, &format!("up {}", uptime(info.metrics.uptime_secs)), cols), cols))),
             Widget::ObsStatus => out.push(Row::Text(fit(&two("OBS", if info.obs_connected { "connected" } else { "offline" }, cols), cols))),
@@ -508,7 +590,7 @@ mod tests {
     }
 
     fn metrics() -> Metrics {
-        Metrics { cpu: 45.4, mem_used: 6, mem_total: 16, uptime_secs: 3 * 3600 + 12 * 60 }
+        Metrics { cpu: 45.4, mem_used: 6, mem_total: 16, uptime_secs: 3 * 3600 + 12 * 60, gpu: None }
     }
 
     fn texts(rows: &[Row]) -> Vec<String> {
@@ -531,8 +613,51 @@ mod tests {
         assert_eq!(r[2], Row::Bar(45));
         assert_eq!(t[3], "RAM          38%");
         assert_eq!(r[4], Row::Bar(38));
-        assert_eq!(t[5], "14:05   up 3h12m");
+        // No GPU reading on this computer: the line says so instead of vanishing.
+        assert_eq!(t[5], "GPU          n/a");
+        assert_eq!(t[6], "14:05   up 3h12m");
         assert!(t.iter().all(|x| x == "<bar>" || x.len() == 16));
+        // With a reading it gets a bar like the others.
+        let g = Metrics { gpu: Some(61.6), ..metrics() };
+        let r = render(&Nav::default(), &pages(), &info(&g, &d), 16, 8);
+        assert_eq!(texts(&r)[5], "GPU          62%");
+        assert_eq!(r[6], Row::Bar(62));
+        assert_eq!(texts(&r)[7], "14:05   up 3h12m");
+    }
+
+    #[test]
+    fn a_system_monitor_line_adapts_to_its_style_and_the_screen() {
+        let d = discord::State::default();
+        let g = Metrics { gpu: Some(40.0), ..metrics() };
+        let line = |metric, style| PageDef { name: "M".into(), rows: vec![Widget::Monitor { metric, style }] };
+        let draw = |p: &PageDef, rows| texts(&render(&Nav::default(), std::slice::from_ref(p), &info(&g, &d), 16, rows));
+        // Value only: one text row, no bar even on a tall screen.
+        assert_eq!(draw(&line(Metric::Gpu, MonStyle::Value), 8)[1], "GPU          40%");
+        assert_eq!(draw(&line(Metric::Gpu, MonStyle::Value), 8)[2], " ".repeat(16));
+        // Bar only: the bar replaces the value on a tall screen...
+        let bar = render(&Nav::default(), &[line(Metric::Ram, MonStyle::Bar)], &info(&g, &d), 16, 8);
+        assert_eq!(bar[1], Row::Bar(38));
+        // ...and a short screen, which cannot draw one, shows the value instead.
+        assert_eq!(draw(&line(Metric::Ram, MonStyle::Bar), 4)[1], "RAM          38%");
+        // A bar of something that cannot be read falls back to its text.
+        let none = Metrics { gpu: None, ..metrics() };
+        let r = texts(&render(&Nav::default(), &[line(Metric::Gpu, MonStyle::Bar)], &info(&none, &d), 16, 8));
+        assert_eq!(r[1], "GPU          n/a");
+    }
+
+    #[test]
+    fn older_settings_become_monitor_lines() {
+        assert_eq!(widget_from_fields("cpu", "", "", ""), Some(Widget::Monitor { metric: Metric::Cpu, style: MonStyle::Value }));
+        assert_eq!(widget_from_fields("rambar", "", "", ""), Some(Widget::Monitor { metric: Metric::Ram, style: MonStyle::Bar }));
+        let w = Widget::Monitor { metric: Metric::Gpu, style: MonStyle::Both };
+        let (ty, kind, arg, text) = widget_to_fields(&w);
+        assert_eq!(widget_from_fields(ty, &kind, &arg, &text), Some(w));
+        assert_eq!(widget_from_fields("monitor", "disk", "bar", ""), None);
+        // Picking System monitor in the editor keeps an existing monitor and makes a new one start on the CPU.
+        let i = FIXED_ROWS.iter().position(|(id, _)| *id == "monitor").unwrap();
+        let keep = Widget::Monitor { metric: Metric::Gpu, style: MonStyle::Bar };
+        assert_eq!(Widget::of_type(i, &keep), keep);
+        assert_eq!(Widget::of_type(i, &Widget::Blank), Widget::Monitor { metric: Metric::Cpu, style: MonStyle::Both });
     }
 
     #[test]

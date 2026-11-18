@@ -9,6 +9,7 @@ mod devices;
 mod discord;
 mod display;
 mod flasher;
+mod gpu;
 mod icons;
 mod integrations;
 mod keys;
@@ -1788,7 +1789,11 @@ impl App {
                     display::Widget::Action { arg, .. } => arg.as_str(),
                     _ => "",
                 };
-                SpRow { kind: w.type_index() as i32, text: w.text().unwrap_or("").into(), has_text: w.text().is_some(), arg: arg.into(), hint: w.arg_hint().into() }
+                let (monitor, metric, style) = match w {
+                    display::Widget::Monitor { metric, style } => (true, metric.index() as i32, style.index() as i32),
+                    _ => (false, 0, 0),
+                };
+                SpRow { kind: w.type_index() as i32, text: w.text().unwrap_or("").into(), has_text: w.text().is_some(), arg: arg.into(), hint: w.arg_hint().into(), monitor, metric, style }
             })
             .collect();
         b.set_sp_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
@@ -1955,6 +1960,22 @@ impl App {
         self.sp_edit(true, |pages, sel| {
             if let Some(w) = pages.get_mut(*sel).and_then(|p| p.rows.get_mut(i as usize)) {
                 *w = display::Widget::of_type(kind.max(0) as usize, w);
+            }
+        });
+    }
+
+    fn sp_row_metric(&self, i: i32, m: i32) {
+        self.sp_edit(true, |pages, sel| {
+            if let Some(display::Widget::Monitor { metric, .. }) = pages.get_mut(*sel).and_then(|p| p.rows.get_mut(i as usize)) {
+                *metric = display::Metric::ALL.get(m.max(0) as usize).copied().unwrap_or(*metric);
+            }
+        });
+    }
+
+    fn sp_row_style(&self, i: i32, s: i32) {
+        self.sp_edit(true, |pages, sel| {
+            if let Some(display::Widget::Monitor { style, .. }) = pages.get_mut(*sel).and_then(|p| p.rows.get_mut(i as usize)) {
+                *style = display::MonStyle::ALL.get(s.max(0) as usize).copied().unwrap_or(*style);
             }
         });
     }
@@ -3113,6 +3134,10 @@ fn main() {
         b.on_sp_row_kind(move |i, k| a.sp_row_kind(i, k));
         let a = app.clone();
         b.on_sp_row_text(move |i, t| a.sp_row_text(i, &t));
+        let a = app.clone();
+        b.on_sp_row_metric(move |i, m| a.sp_row_metric(i, m));
+        let a = app.clone();
+        b.on_sp_row_style(move |i, s| a.sp_row_style(i, s));
         let a = app.clone();
         b.on_sp_row_arg(move |i, t| a.sp_row_arg(i, &t));
         let a = app.clone();

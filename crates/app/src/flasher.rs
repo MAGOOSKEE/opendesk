@@ -227,7 +227,9 @@ fn enter_caterina(app_port: Option<&str>, say: &mut dyn FnMut(&str)) -> Result<S
         return Err("No board is waiting in its bootloader. Double-tap the reset button and try again.".into());
     };
     say("Restarting the board into its bootloader...");
-    touch_1200(app)?;
+    // A board can restart while its port is still being opened, which makes the open fail although it worked,
+    // so the wait goes on; the failure is only reported if the bootloader never shows up.
+    let touched = touch_1200(app);
     let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(250));
@@ -236,7 +238,8 @@ fn enter_caterina(app_port: Option<&str>, say: &mut dyn FnMut(&str)) -> Result<S
             return Ok(p);
         }
     }
-    Err("The board did not show up in its bootloader. Try double-tapping its reset button, then Install again.".into())
+    let why = touched.err().map(|e| format!(" ({e})")).unwrap_or_default();
+    Err(format!("The board did not show up in its bootloader{why}. Try double-tapping its reset button, then Install again."))
 }
 
 /// Installs the Pro Micro firmware. `app_port` is the port of the running board, or None when it is already waiting
@@ -320,14 +323,17 @@ pub fn flash_pico(_busy: &BusyGuard, app_port: Option<&str>, uf2: &[u8], say: &m
                 return Err("No Pico is waiting in BOOTSEL mode. Hold the BOOTSEL button while plugging it in, then try again.".into());
             };
             say("Restarting the Pico into BOOTSEL mode...");
-            touch_1200(app)?;
+            // The Pico restarts while its port is being opened, so the open can fail although it worked (it did on
+            // real hardware); keep waiting for the drive and only mention the failure if it never appears.
+            let touched = touch_1200(app);
             let until = Instant::now() + Duration::from_secs(12);
             loop {
                 if let Some(d) = find_rp2_drive() {
                     break d;
                 }
                 if Instant::now() > until {
-                    return Err("The Pico did not show up as a drive. Hold BOOTSEL while plugging it in, then Install again.".into());
+                    let why = touched.err().map(|e| format!(" ({e})")).unwrap_or_default();
+                    return Err(format!("The Pico did not show up as a drive{why}. Hold BOOTSEL while plugging it in, then Install again."));
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }

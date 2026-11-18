@@ -79,6 +79,8 @@ pub struct Config {
     /// Range and taper of sliders and encoders that control a level. Missing means the full range, linear.
     /// Pages the user made for a Media Display, by device id. A device without an entry shows the default pages.
     pub screen_pages: HashMap<String, Vec<crate::display::PageDef>>,
+    /// What each screen of a device with several shows: (device id, screen index) to its mode. Missing means the default.
+    pub screen_modes: HashMap<(String, usize), crate::display::ScreenMode>,
     pub slider_cal: HashMap<(String, usize), Calib>,
     pub encoder_cal: HashMap<(String, usize), Calib>,
 }
@@ -142,6 +144,23 @@ impl Config {
             self.screen_pages.remove(dev);
         } else {
             self.screen_pages.insert(dev.to_string(), pages);
+        }
+    }
+
+    pub fn screen_mode(&self, dev: &str, screen: usize, pages: usize) -> crate::display::ScreenMode {
+        match self.screen_modes.get(&(dev.to_string(), screen)) {
+            // A page that no longer exists is not an error: it wraps like the screen itself does.
+            Some(m) => *m,
+            None => crate::display::ScreenMode::default_for(screen, pages),
+        }
+    }
+
+    pub fn set_screen_mode(&mut self, dev: &str, screen: usize, mode: crate::display::ScreenMode, pages: usize) {
+        let k = (dev.to_string(), screen);
+        if mode == crate::display::ScreenMode::default_for(screen, pages) {
+            self.screen_modes.remove(&k);
+        } else {
+            self.screen_modes.insert(k, mode);
         }
     }
 
@@ -226,6 +245,18 @@ impl Config {
                             (f[1].to_string(), i),
                             EncoderMap { kind: f[3].to_string(), arg: f[4].to_string(), step: f[5].parse::<u32>().unwrap_or(2).clamp(1, 25) as u8 },
                         );
+                    }
+                }
+                (Some("screenmode"), 5) => {
+                    if let (Ok(n), Ok(p)) = (f[2].parse::<usize>(), f[4].parse::<usize>()) {
+                        let mode = match f[3] {
+                            "follow" => Some(crate::display::ScreenMode::Follow),
+                            "fixed" if p < crate::display::MAX_PAGES => Some(crate::display::ScreenMode::Fixed(p)),
+                            _ => None,
+                        };
+                        if let (Some(m), true) = (mode, n < 4) {
+                            c.screen_modes.insert((f[1].to_string(), n), m);
+                        }
                     }
                 }
                 (Some("screenpage"), 4) => {
@@ -395,6 +426,15 @@ impl Config {
         sliders.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, i), a) in sliders {
             out.push_str(&format!("slider\t{}\t{i}\t{}\t{}\n", clean(dev), clean(&a.kind), clean(&a.arg)));
+        }
+        let mut modes: Vec<_> = self.screen_modes.iter().collect();
+        modes.sort_by(|a, b| a.0.cmp(b.0));
+        for ((dev, n), m) in modes {
+            let (kind, page) = match m {
+                crate::display::ScreenMode::Follow => ("follow", 0),
+                crate::display::ScreenMode::Fixed(p) => ("fixed", *p),
+            };
+            out.push_str(&format!("screenmode\t{}\t{n}\t{kind}\t{page}\n", clean(dev)));
         }
         let mut devs: Vec<_> = self.screen_pages.iter().collect();
         devs.sort_by(|a, b| a.0.cmp(b.0));
@@ -577,6 +617,25 @@ mod tests {
         // Hand edited nonsense is ignored rather than crashing.
         let junk = Config::parse("screenrow\tD\t99\t0\ttext\t\t\tx\nscreenrow\tD\t0\t0\tbogus\t\t\tx\nscreenpage\tD\tx\tname\n");
         assert_eq!(junk.pages("D"), default_pages());
+    }
+
+    #[test]
+    fn screen_modes_round_trip_and_defaults_are_not_stored() {
+        use crate::display::ScreenMode::{Fixed, Follow};
+        let mut c = Config::default();
+        assert_eq!(c.screen_mode("D", 0, 3), Follow);
+        assert_eq!(c.screen_mode("D", 1, 3), Fixed(1));
+        c.set_screen_mode("D", 1, Fixed(1), 3);
+        assert!(!c.serialize().contains("screenmode"), "the default is not stored");
+        c.set_screen_mode("D", 1, Fixed(2), 3);
+        c.set_screen_mode("D", 0, Fixed(0), 3);
+        let d = Config::parse(&c.serialize());
+        assert_eq!((d.screen_mode("D", 1, 3), d.screen_mode("D", 0, 3)), (Fixed(2), Fixed(0)));
+        c.set_screen_mode("D", 1, Follow, 3);
+        assert_eq!(Config::parse(&c.serialize()).screen_mode("D", 1, 3), Follow);
+        // Nonsense is ignored.
+        let junk = Config::parse("screenmode\tD\t9\tfollow\t0\nscreenmode\tD\t1\tsideways\t0\nscreenmode\tD\tx\tfixed\t0\n");
+        assert_eq!(junk.screen_mode("D", 1, 3), Fixed(1));
     }
 
     #[test]

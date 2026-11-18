@@ -33,6 +33,8 @@ pub enum Id {
     StripPin,
     StripCount,
     Scr(usize),
+    /// A field of another screen: which one (0 is the second screen of the device) and the field.
+    XScr(usize, usize),
     BuzzerPin,
 }
 
@@ -68,16 +70,28 @@ pub const SCREEN_CHOICES: [ScreenChoice; 10] = [
 
 /// Which choice the form's screen is: the same kind and, for a character LCD, the same size.
 pub fn choice_index(f: &Form) -> Option<usize> {
-    let kind = f.screen?;
+    choice_index_of(f.screen, &f.scr)
+}
+
+/// The same for any screen of the form: its kind and its parameter fields.
+pub fn choice_index_of(kind: Option<u8>, scr: &[String; 8]) -> Option<usize> {
+    let kind = kind?;
     let (cols, rows): (u8, u8) = match kind {
-        4 => (f.scr[1].trim().parse().unwrap_or(0), f.scr[2].trim().parse().unwrap_or(0)),
-        5 => (f.scr[0].trim().parse().unwrap_or(0), f.scr[1].trim().parse().unwrap_or(0)),
+        4 => (scr[1].trim().parse().unwrap_or(0), scr[2].trim().parse().unwrap_or(0)),
+        5 => (scr[0].trim().parse().unwrap_or(0), scr[1].trim().parse().unwrap_or(0)),
         _ => (0, 0),
     };
     SCREEN_CHOICES
         .iter()
         .position(|c| c.kind == kind && c.cols == cols && c.rows == rows)
         .or_else(|| SCREEN_CHOICES.iter().position(|c| c.kind == kind))
+}
+
+/// One more screen of a device: its kind and parameter fields, like the first screen has in `Form`.
+#[derive(Clone, Debug, Default)]
+pub struct ScreenSlot {
+    pub kind: Option<u8>,
+    pub scr: [String; 8],
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +121,8 @@ pub struct Form {
     pub strip_count: String,
     pub screen: Option<u8>,
     pub scr: [String; 8],
+    /// Screens after the first (v2.2).
+    pub extra: Vec<ScreenSlot>,
     pub buzzer_pin: String,
     pub buzzer_beep: bool,
     /// The buzzer plays the UI sounds the app asks for (menus, confirm, back).
@@ -190,6 +206,7 @@ impl Form {
             strip_count: "8".into(),
             screen: None,
             scr: Default::default(),
+            extra: Vec::new(),
             buzzer_pin: d.buzzer.map_or(String::new(), |b| pin_text(chip, b.pin)),
             buzzer_beep: d.buzzer.is_some_and(|b| b.beep_on_page),
             buzzer_sounds: d.buzzer.is_some_and(|b| b.sounds),
@@ -230,7 +247,67 @@ impl Form {
             f.set_screen(Some(s.kind()));
             f.scr = screen_values(chip, s);
         }
+        for s in &d.more_screens {
+            f.extra.push(ScreenSlot { kind: Some(s.kind()), scr: screen_values(chip, s) });
+        }
         f
+    }
+
+    /// Adds a screen after the existing ones (an OLED to start with); false when the board cannot drive another.
+    pub fn add_screen(&mut self) -> bool {
+        if self.screen.is_none() || 1 + self.extra.len() >= self.chip.max_screens() {
+            return false;
+        }
+        let mut slot = ScreenSlot::default();
+        slot.kind = Some(1);
+        slot.scr = default_scr(self.chip, Some(1));
+        // The first free address, so two OLEDs on one bus do not start out clashing.
+        slot.scr[0] = "3D".into();
+        self.extra.push(slot);
+        true
+    }
+
+    pub fn remove_screen(&mut self, k: usize) {
+        if k < self.extra.len() {
+            self.extra.remove(k);
+        }
+    }
+
+    /// Chooses a named kind of screen for another screen of the device.
+    pub fn set_extra_choice(&mut self, k: usize, c: Option<&ScreenChoice>) {
+        let Some(slot) = self.extra.get_mut(k) else { return };
+        match c {
+            None => slot.kind = None,
+            Some(c) => {
+                slot.kind = Some(c.kind);
+                slot.scr = default_scr(self.chip, Some(c.kind));
+                match c.kind {
+                    4 => {
+                        slot.scr[1] = c.cols.to_string();
+                        slot.scr[2] = c.rows.to_string();
+                    }
+                    5 => {
+                        slot.scr[0] = c.cols.to_string();
+                        slot.scr[1] = c.rows.to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The fields of another screen.
+    pub fn extra_fields(&self, k: usize) -> Vec<Field> {
+        let Some(slot) = self.extra.get(k) else { return vec![] };
+        screen_labels(slot.kind).iter().enumerate().map(|(i, l)| Field { id: Id::XScr(k, i), label: l.to_string(), value: slot.scr[i].clone(), hint: "" }).collect()
+    }
+
+    /// The fields of the section with this number in the window: 0 to 6 are the `SECTIONS`, 7 and up the other screens.
+    pub fn fields_at(&self, section: usize) -> Vec<Field> {
+        match SECTIONS.get(section) {
+            Some(s) => self.fields(*s),
+            None => self.extra_fields(section.saturating_sub(SECTIONS.len())),
+        }
     }
 
     /// Chooses a named screen: its kind and, for a character LCD, its size.
@@ -252,23 +329,7 @@ impl Form {
     /// Chooses a screen kind and fills in sensible defaults for its parameters.
     pub fn set_screen(&mut self, kind: Option<u8>) {
         self.screen = kind;
-        let c = self.chip;
-        let (sda, scl) = c.default_i2c();
-        let p = |n: u8| pin_text(c, n);
-        let pico = c == Chip::Pico;
-        let v: Vec<String> = match kind {
-            Some(1..=3) => vec!["3C".into(), p(sda), p(scl)],
-            Some(4) => vec!["27".into(), "16".into(), "2".into(), p(sda), p(scl)],
-            Some(5) => vec!["16".into(), "2".into(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()],
-            Some(6) => vec!["240".into(), "240".into(), if pico { p(17) } else { String::new() }, if pico { p(16) } else { String::new() }, if pico { p(20) } else { String::new() }, if pico { p(21) } else { String::new() }, "0".into()],
-            Some(7) => vec!["240".into(), "320".into(), if pico { p(17) } else { String::new() }, if pico { p(16) } else { String::new() }, if pico { p(20) } else { String::new() }, if pico { p(21) } else { String::new() }, "0".into()],
-            Some(8) => vec!["128".into(), "160".into(), if pico { p(17) } else { String::new() }, if pico { p(16) } else { String::new() }, if pico { p(20) } else { String::new() }, if pico { p(21) } else { String::new() }, "0".into()],
-            _ => vec![],
-        };
-        self.scr = Default::default();
-        for (i, x) in v.into_iter().enumerate() {
-            self.scr[i] = x;
-        }
+        self.scr = default_scr(self.chip, kind);
     }
 
     pub fn to_descriptor(&self) -> Result<Descriptor, String> {
@@ -323,7 +384,12 @@ impl Form {
         };
         let screen = match self.screen {
             None => None,
-            Some(k) => Some(self.build_screen(k)?),
+            Some(k) => Some(build_screen_from(c, k, &self.scr)?),
+        };
+        let more_screens = if screen.is_some() {
+            self.extra.iter().filter_map(|s| s.kind.map(|k| build_screen_from(c, k, &s.scr))).collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
         };
         let buzzer = if self.buzzer_pin.trim().is_empty() {
             None
@@ -340,41 +406,8 @@ impl Form {
             pages: self.pages.max(1),
             indicator,
             screen,
+            more_screens,
             buzzer,
-        })
-    }
-
-    fn build_screen(&self, kind: u8) -> Result<Screen, String> {
-        let c = self.chip;
-        let s = &self.scr;
-        let pin = |i: usize| parse_pin(c, &s[i]);
-        Ok(match kind {
-            1..=3 => Screen::Oled { kind, addr: hex_or_dec(&s[0], "The address")?, sda: pin(1)?, scl: pin(2)? },
-            4 => Screen::CharI2c {
-                addr: hex_or_dec(&s[0], "The address")?,
-                cols: num(&s[1], "Columns")? as u8,
-                rows: num(&s[2], "Rows")? as u8,
-                sda: pin(3)?,
-                scl: pin(4)?,
-            },
-            5 => Screen::CharParallel {
-                cols: num(&s[0], "Columns")? as u8,
-                rows: num(&s[1], "Rows")? as u8,
-                rs: pin(2)?,
-                en: pin(3)?,
-                data: [pin(4)?, pin(5)?, pin(6)?, pin(7)?],
-            },
-            6..=8 => Screen::Tft {
-                kind,
-                width: num(&s[0], "Width")? as u16,
-                height: num(&s[1], "Height")? as u16,
-                cs: pin(2)?,
-                dc: pin(3)?,
-                rst: pin(4)?,
-                backlight: pin(5)?,
-                rotation: num(&s[6], "Rotation")?.min(3) as u8,
-            },
-            _ => return Err("Unknown screen type.".into()),
         })
     }
 
@@ -410,16 +443,7 @@ impl Form {
                 ],
                 _ => vec![],
             },
-            Section::Screen => {
-                let labels: &[&str] = match self.screen {
-                    Some(1..=3) => &["I2C address", "SDA pin", "SCL pin"],
-                    Some(4) => &["I2C address", "Columns", "Rows", "SDA pin", "SCL pin"],
-                    Some(5) => &["Columns", "Rows", "RS pin", "EN pin", "D4 pin", "D5 pin", "D6 pin", "D7 pin"],
-                    Some(6..=8) => &["Width", "Height", "CS pin", "DC pin", "Reset pin", "Backlight pin", "Rotation (0 to 3)"],
-                    _ => &[],
-                };
-                labels.iter().enumerate().map(|(i, l)| f(Id::Scr(i), l, &self.scr[i], "")).collect()
-            }
+            Section::Screen => screen_labels(self.screen).iter().enumerate().map(|(i, l)| f(Id::Scr(i), l, &self.scr[i], "")).collect(),
             Section::Buzzer => vec![f(Id::BuzzerPin, "Buzzer pin", &self.buzzer_pin, "Leave empty if there is none")],
         }
     }
@@ -446,9 +470,76 @@ impl Form {
             Id::StripPin => self.strip_pin = v,
             Id::StripCount => self.strip_count = v,
             Id::Scr(i) => self.scr[i.min(7)] = v,
+            Id::XScr(k, i) => {
+                if let Some(slot) = self.extra.get_mut(k) {
+                    slot.scr[i.min(7)] = v;
+                }
+            }
             Id::BuzzerPin => self.buzzer_pin = v,
         }
     }
+}
+
+/// The labels of the parameter fields of a screen kind.
+fn screen_labels(kind: Option<u8>) -> &'static [&'static str] {
+    match kind {
+        Some(1..=3) => &["I2C address", "SDA pin", "SCL pin"],
+        Some(4) => &["I2C address", "Columns", "Rows", "SDA pin", "SCL pin"],
+        Some(5) => &["Columns", "Rows", "RS pin", "EN pin", "D4 pin", "D5 pin", "D6 pin", "D7 pin"],
+        Some(6..=8) => &["Width", "Height", "CS pin", "DC pin", "Reset pin", "Backlight pin", "Rotation (0 to 3)"],
+        _ => &[],
+    }
+}
+
+/// The parameter fields a newly chosen screen kind starts with.
+fn default_scr(c: Chip, kind: Option<u8>) -> [String; 8] {
+    let (sda, scl) = c.default_i2c();
+    let p = |n: u8| pin_text(c, n);
+    let pico = c == Chip::Pico;
+    let spi = |w: &str, h: &str| -> Vec<String> {
+        vec![w.into(), h.into(), if pico { p(17) } else { String::new() }, if pico { p(16) } else { String::new() }, if pico { p(20) } else { String::new() }, if pico { p(21) } else { String::new() }, "0".into()]
+    };
+    let v: Vec<String> = match kind {
+        Some(1..=3) => vec!["3C".into(), p(sda), p(scl)],
+        Some(4) => vec!["27".into(), "16".into(), "2".into(), p(sda), p(scl)],
+        Some(5) => vec!["16".into(), "2".into(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()],
+        Some(6) => spi("240", "240"),
+        Some(7) => spi("240", "320"),
+        Some(8) => spi("128", "160"),
+        _ => vec![],
+    };
+    let mut out: [String; 8] = Default::default();
+    for (i, x) in v.into_iter().enumerate() {
+        out[i] = x;
+    }
+    out
+}
+
+/// Builds a screen of this kind from the text of its parameter fields.
+fn build_screen_from(c: Chip, kind: u8, s: &[String; 8]) -> Result<Screen, String> {
+    let pin = |i: usize| parse_pin(c, &s[i]);
+    Ok(match kind {
+        1..=3 => Screen::Oled { kind, addr: hex_or_dec(&s[0], "The address")?, sda: pin(1)?, scl: pin(2)? },
+        4 => Screen::CharI2c { addr: hex_or_dec(&s[0], "The address")?, cols: num(&s[1], "Columns")? as u8, rows: num(&s[2], "Rows")? as u8, sda: pin(3)?, scl: pin(4)? },
+        5 => Screen::CharParallel {
+            cols: num(&s[0], "Columns")? as u8,
+            rows: num(&s[1], "Rows")? as u8,
+            rs: pin(2)?,
+            en: pin(3)?,
+            data: [pin(4)?, pin(5)?, pin(6)?, pin(7)?],
+        },
+        6..=8 => Screen::Tft {
+            kind,
+            width: num(&s[0], "Width")? as u16,
+            height: num(&s[1], "Height")? as u16,
+            cs: pin(2)?,
+            dc: pin(3)?,
+            rst: pin(4)?,
+            backlight: pin(5)?,
+            rotation: num(&s[6], "Rotation")?.min(3) as u8,
+        },
+        _ => return Err("Unknown screen type.".into()),
+    })
 }
 
 fn screen_values(chip: Chip, s: &Screen) -> [String; 8] {
@@ -490,6 +581,7 @@ mod tests {
             pages: 3,
             indicator: Indicator::Leds { pins: vec![0, 1, 21], active_low: true, fill: true },
             screen: None,
+            more_screens: vec![],
             buzzer: Some(Buzzer { pin: 11, beep_on_page: true, sounds: true }),
         }
     }
@@ -578,6 +670,54 @@ mod tests {
         f.set(Id::Cols, "2");
         f.set(Id::Enc(1), "5");
         assert!(f.to_descriptor().unwrap_err().contains("Encoder 2"));
+    }
+
+    #[test]
+    fn a_device_can_have_more_than_one_screen() {
+        let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::ProMicro);
+        // Keep the keys off the I2C pins (2 and 3) the screens use.
+        f.key_pins = "4, 5".into();
+        f.rows = "1".into();
+        f.cols = "2".into();
+        assert!(!f.add_screen(), "there is nothing to add another to without a first screen");
+        f.set_screen(Some(1));
+        assert!(f.add_screen());
+        // The second OLED starts at the other usual address, so the pair is valid at once.
+        let d = f.to_descriptor().unwrap();
+        assert_eq!(d.screens().len(), 2);
+        assert_eq!(d.more_screens[0], Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 });
+        assert!(d.check(Chip::ProMicro, None).iter().all(|p| !p.error), "{:?}", d.check(Chip::ProMicro, None));
+        // A Pro Micro drives two; a Pico four.
+        assert!(!f.add_screen());
+        let mut g = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        g.set_screen(Some(1));
+        assert!(g.add_screen() && g.add_screen() && g.add_screen());
+        assert!(!g.add_screen());
+        // Changing the kind of another screen and its fields shows in the descriptor, and survives a round trip.
+        let wh = SCREEN_CHOICES.iter().find(|c| c.label.contains("WH2004A")).unwrap();
+        g.set_extra_choice(1, Some(wh));
+        g.set(Id::XScr(1, 2), "6");
+        g.set(Id::XScr(1, 3), "7");
+        for (i, pin) in ["8", "9", "10", "11"].iter().enumerate() {
+            g.set(Id::XScr(1, 4 + i), pin);
+        }
+        let d = g.to_descriptor().unwrap();
+        assert_eq!(d.more_screens[1], Screen::CharParallel { cols: 20, rows: 4, rs: 6, en: 7, data: [8, 9, 10, 11] });
+        assert_eq!(g.extra_fields(1).len(), 8);
+        let back = Form::from_descriptor(&d, Chip::Pico);
+        assert_eq!(back.extra.len(), 3);
+        assert_eq!(back.to_descriptor().unwrap(), d);
+        // fields_at reaches the other screens after the seven sections.
+        assert_eq!(back.fields_at(SECTIONS.len() + 1).len(), 8);
+        assert_eq!(back.fields_at(0).len(), 1);
+        // A screen set to "no screen" is left out, and removing one closes the gap.
+        g.set_extra_choice(0, None);
+        assert_eq!(g.to_descriptor().unwrap().more_screens.len(), 2);
+        g.remove_screen(0);
+        assert_eq!(g.extra.len(), 2);
+        // Without a first screen the others are ignored.
+        g.set_screen(None);
+        assert!(g.to_descriptor().unwrap().screens().is_empty());
     }
 
     #[test]

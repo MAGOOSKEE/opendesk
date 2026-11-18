@@ -244,3 +244,46 @@ The app reports and draws it as a 20 by 4 text grid like any other.
 Nothing new on the wire: the app writes a whole profile by sending `W` for every slot that changed, then reads
 nothing back. A firmware must stay responsive while that burst is written (the Pico flushes flash 300 ms after
 the last write; the Pro Micro writes EEPROM immediately and answers `OK` in the meantime).
+
+## v2.2 additions: more than one screen
+
+A device may drive several screens, for example two OLEDs showing different pages of a Media Display. Everything
+below is backward compatible: a firmware that predates it simply drives the first screen, and an app talking to an
+older firmware never selects another one.
+
+### Descriptor
+
+Tag 9 (*screen*) may appear more than once. The first is **screen 0**, the next **screen 1**, and so on, in the order
+they appear. Limits: the Pro Micro drives at most 2 screens, the Pico at most 4. Firmware that does not know how to
+drive a screen kind (or has no room for another) ignores that tag, as it always did, and does not count it.
+
+- I2C screens on the same bus need different addresses (two SSD1306 at 0x3C and 0x3D, for example). The Pro Micro has
+  one I2C bus (pins 2 and 3). The Pico has two: `i2c0` for SDA/SCL pairs GP0/1, GP4/5, GP8/9, GP12/13, GP16/17,
+  GP20/21 and `i2c1` for GP2/3, GP6/7, GP10/11, GP14/15, GP18/19, GP26/27, so two screens with the same address can
+  share a Pico if they are on different buses.
+- Parallel LCDs and SPI TFTs need their own pins, which must not clash with any other pin in the descriptor.
+- A page indicator of kind 3 (*screen*) shows the page on screen 0 only.
+
+### Hello
+
+Two tokens are added; without them the device has one screen (or none, when `cols=0`):
+
+| Token | Meaning |
+|---|---|
+| `nscr` | Number of screens the device is driving (0 to 4). |
+| `scr` | The text cells of every screen, screen 0 first, as `COLSxROWS` separated by commas, for example `scr=16x8,20x4`. The first entry equals `cols` and `rows`. |
+
+### Command
+
+| Command | Reply | Meaning |
+|---|---|---|
+| `TS <n>` | `OK` or `ERR` | Choose screen `n` (0 based) for the screen commands that follow: `TC`, `TW`, `TB` and `TL`. `ERR` when there is no screen `n`. |
+
+The choice is kept until the next `TS` and is screen 0 after power up and after `CC`. `TN` (page names), `BZ` and
+`BS` do not depend on it. The boot logo, the *app not found* message and the show-again-after-host-loss behaviour
+(v2.1) apply to **every** screen. A device with one screen answers `OK` to `TS 0` and `ERR` to anything else.
+
+### App behaviour
+
+Each screen of a Media Display shows either **what the controls have navigated to** (the usual interactive page) or a
+**fixed page** chosen in the app. Only navigated screens show the selection marker.

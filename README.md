@@ -26,6 +26,9 @@ and set every key from a desktop app. No cloud, no account.
   load as a value, a bar or both), the clock, OBS status and action lines. GPU load comes from `nvidia-smi`, the Windows
   GPU counters (AMD and Intel), Linux sysfs or macOS `ioreg`. The first page is Home: knobs keep their jobs there and on pages with
   nothing to select; on a page with lines to select, the screen takes the knobs (turn to choose, push to run).
+- **More than one screen on a device** (protocol v2.2): for example an OLED and a 20x4 LCD. Add screens on the Devices
+  page; each screen either follows the controls or always shows a page of its own, and the virtual screen draws each
+  at its own size and type. A Pro Micro drives two screens, a Pico four.
 - Key icons can carry a short **badge text** (a number, for example).
 - **Firmware updates from the app:** Devices page, Update firmware (Pro Micro over its bootloader, Pico as a UF2 copy).
 

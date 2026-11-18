@@ -97,6 +97,8 @@ pub struct Descriptor {
     pub pages: u8,
     pub indicator: Indicator,
     pub screen: Option<Screen>,
+    /// Screens after the first (v2.2): screen 1, 2, 3. Empty on a device with one screen or none.
+    pub more_screens: Vec<Screen>,
     pub buzzer: Option<Buzzer>,
 }
 
@@ -113,8 +115,14 @@ impl Descriptor {
             pages: 1,
             indicator: Indicator::None,
             screen: None,
+            more_screens: vec![],
             buzzer: None,
         }
+    }
+
+    /// Every screen, screen 0 first.
+    pub fn screens(&self) -> Vec<&Screen> {
+        self.screen.iter().chain(self.more_screens.iter()).collect()
     }
 
     /// Keys in the grid.
@@ -187,7 +195,7 @@ impl Descriptor {
             Indicator::Screen => pages.push(3),
         }
         tlv(8, &pages);
-        if let Some(s) = &self.screen {
+        for s in self.screens() {
             let mut v = vec![s.kind()];
             match s {
                 Screen::Oled { addr, sda, scl, .. } => v.extend_from_slice(&[*addr, *sda, *scl]),
@@ -236,6 +244,7 @@ impl Descriptor {
             pages: 1,
             indicator: Indicator::None,
             screen: None,
+            more_screens: vec![],
             buzzer: None,
         };
         let mut i = 0;
@@ -267,7 +276,14 @@ impl Descriptor {
                         _ => Indicator::None,
                     };
                 }
-                9 if !v.is_empty() => d.screen = Some(parse_screen(v)),
+                9 if !v.is_empty() => {
+                    let sc = parse_screen(v);
+                    if d.screen.is_none() {
+                        d.screen = Some(sc);
+                    } else if d.more_screens.len() < 3 {
+                        d.more_screens.push(sc);
+                    }
+                }
                 10 if v.len() >= 2 => d.buzzer = Some(Buzzer { pin: v[0], beep_on_page: v[1] & 1 != 0, sounds: v[1] & 2 != 0 }),
                 _ => {} // unknown tag: skip, never fail
             }
@@ -349,48 +365,67 @@ impl Descriptor {
             Indicator::Screen if self.screen.is_none() => err("Page indicator is the screen, but no screen is configured.".into()),
             _ => {}
         }
-        match &self.screen {
-            Some(Screen::Oled { sda, scl, .. }) | Some(Screen::CharI2c { sda, scl, .. }) => {
-                if let Some((fsda, fscl)) = chip.fixed_i2c() {
-                    claim(fsda, "the screen's SDA", &mut err);
-                    claim(fscl, "the screen's SCL", &mut err);
-                } else {
-                    // Left unset, the Pico uses its default pair.
-                    let (sda, scl) = if *sda == NONE && *scl == NONE { chip.default_i2c() } else { (*sda, *scl) };
-                    if !chip.i2c_pair_ok(sda, scl) {
+        if !self.more_screens.is_empty() && 1 + self.more_screens.len() > chip.max_screens() {
+            err(format!("A {} drives at most {} screens.", chip.name(), chip.max_screens()));
+        }
+        // The first screen of an I2C bus claims its pins; a second one on the same pins only needs its own address.
+        let mut i2c_seen: Vec<(u8, u8, u8)> = Vec::new();
+        for (n, scr) in self.screens().into_iter().enumerate() {
+            let first = n == 0;
+            match scr {
+                Screen::Oled { addr, sda, scl, .. } | Screen::CharI2c { addr, sda, scl, .. } => {
+                    let (sda, scl) = match chip.fixed_i2c() {
+                        Some(p) => p,
+                        // Left unset, the Pico uses its default pair.
+                        None if *sda == NONE && *scl == NONE => chip.default_i2c(),
+                        None => (*sda, *scl),
+                    };
+                    if chip.fixed_i2c().is_none() && !chip.i2c_pair_ok(sda, scl) {
                         err(format!(
                             "{} and {} are not a hardware I2C pair (SCL must be the pin after SDA, for example GP4 and GP5).",
                             chip.pin_name(sda),
                             chip.pin_name(scl)
                         ));
                     }
-                    claim(sda, "the screen's SDA", &mut err);
-                    claim(scl, "the screen's SCL", &mut err);
+                    if i2c_seen.iter().any(|&(a, b, ad)| a == sda && b == scl && ad == *addr) {
+                        err(format!("Two screens on the same I2C pins need different addresses (both use 0x{:02X}).", addr));
+                    }
+                    if !i2c_seen.iter().any(|&(a, b, _)| a == sda && b == scl) {
+                        if chip.fixed_i2c().is_none() && i2c_seen.iter().any(|&(a, _, _)| chip.i2c_bus(a) == chip.i2c_bus(sda)) {
+                            err(format!("{} and an earlier screen's pins are on the same hardware I2C bus; use a pair on the other bus.", chip.pin_name(sda)));
+                        }
+                        claim(sda, if first { "the screen's SDA" } else { "another screen's SDA" }, &mut err);
+                        claim(scl, if first { "the screen's SCL" } else { "another screen's SCL" }, &mut err);
+                    }
+                    i2c_seen.push((sda, scl, *addr));
                 }
+                Screen::CharParallel { rs, en, data, .. } => {
+                    claim(*rs, if first { "the LCD RS" } else { "another LCD's RS" }, &mut err);
+                    claim(*en, if first { "the LCD EN" } else { "another LCD's EN" }, &mut err);
+                    data.iter().for_each(|&x| claim(x, if first { "an LCD data line" } else { "another LCD's data line" }, &mut err));
+                }
+                Screen::Tft { cs, dc, rst, backlight, width, height, .. } => {
+                    let spi = chip.spi_pins();
+                    if spi.is_empty() {
+                        err(format!("A {} cannot drive an SPI screen.", chip.name()));
+                    }
+                    // Screens on one SPI bus share its clock and data pins and need their own CS.
+                    if first {
+                        spi.iter().for_each(|&x| claim(x, "the screen's SPI clock or data", &mut err));
+                    }
+                    if *cs == NONE || *dc == NONE {
+                        err("A TFT screen needs the CS and DC pins.".into());
+                    }
+                    if !(64..=480).contains(width) || !(64..=480).contains(height) {
+                        err("The TFT size must be between 64 and 480 pixels.".into());
+                    }
+                    claim(*cs, if first { "the TFT CS" } else { "another TFT's CS" }, &mut err);
+                    claim(*dc, if first { "the TFT DC" } else { "another TFT's DC" }, &mut err);
+                    claim(*rst, if first { "the TFT reset" } else { "another TFT's reset" }, &mut err);
+                    claim(*backlight, if first { "the TFT backlight" } else { "another TFT's backlight" }, &mut err);
+                }
+                Screen::Other { .. } => {}
             }
-            Some(Screen::CharParallel { rs, en, data, .. }) => {
-                claim(*rs, "the LCD RS", &mut err);
-                claim(*en, "the LCD EN", &mut err);
-                data.iter().for_each(|&x| claim(x, "an LCD data line", &mut err));
-            }
-            Some(Screen::Tft { cs, dc, rst, backlight, width, height, .. }) => {
-                let spi = chip.spi_pins();
-                if spi.is_empty() {
-                    err(format!("A {} cannot drive an SPI screen.", chip.name()));
-                }
-                spi.iter().for_each(|&x| claim(x, "the screen's SPI clock or data", &mut err));
-                if *cs == NONE || *dc == NONE {
-                    err("A TFT screen needs the CS and DC pins.".into());
-                }
-                if !(64..=480).contains(width) || !(64..=480).contains(height) {
-                    err("The TFT size must be between 64 and 480 pixels.".into());
-                }
-                claim(*cs, "the TFT CS", &mut err);
-                claim(*dc, "the TFT DC", &mut err);
-                claim(*rst, "the TFT reset", &mut err);
-                claim(*backlight, "the TFT backlight", &mut err);
-            }
-            _ => {}
         }
         if let Some(b) = &self.buzzer {
             claim(b.pin, "the buzzer", &mut err);
@@ -581,6 +616,22 @@ impl Chip {
         }
     }
 
+    /// Most screens one board drives (v2.2).
+    pub fn max_screens(&self) -> usize {
+        match self {
+            Chip::ProMicro => 2,
+            Chip::Pico => 4,
+        }
+    }
+
+    /// The hardware I2C bus of an SDA pin: the Pico has two, GP0/4/8/12/16/20 on `i2c0` and GP2/6/10/14/18/26 on `i2c1`.
+    pub fn i2c_bus(&self, sda: u8) -> u8 {
+        match self {
+            Chip::ProMicro => 0,
+            Chip::Pico => (sda / 2) % 2,
+        }
+    }
+
     /// Whether two pins form a hardware I2C pair (SCL is the pin after SDA).
     pub fn i2c_pair_ok(&self, sda: u8, scl: u8) -> bool {
         match self {
@@ -622,6 +673,7 @@ mod tests {
             pages: 3,
             indicator: Indicator::Leds { pins: vec![19, 20, 21], active_low: true, fill: true },
             screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 }),
+            more_screens: vec![],
             buzzer: Some(Buzzer { pin: 0, beep_on_page: true, sounds: true }),
         }
     }
@@ -704,6 +756,7 @@ mod tests {
             pages: 1,
             indicator: Indicator::None,
             screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 }),
+            more_screens: vec![],
             buzzer: None,
         };
         let enc = |a, b, btn| Encoder { a, b, button: btn, reverse: false, half_steps: false };
@@ -828,6 +881,66 @@ mod tests {
         d.keys = Keys::Direct(vec![4]);
         d.grid = (1, 1);
         assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("used twice")));
+    }
+
+    #[test]
+    fn more_than_one_screen_round_trips_and_keeps_the_old_layout_for_one() {
+        let mut d = Descriptor::factory_promicro();
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 });
+        let one = d.to_bytes().unwrap();
+        d.more_screens = vec![Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 }, Screen::CharI2c { addr: 0x27, cols: 20, rows: 4, sda: 2, scl: 3 }];
+        let three = d.to_bytes().unwrap();
+        let back = Descriptor::from_bytes(&three).unwrap();
+        assert_eq!(back.screens().len(), 3);
+        assert_eq!(back, d);
+        assert_eq!(back.more_screens[0], Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 });
+        // Each screen is its own tag 9, so the bytes of a one screen device are exactly what they were.
+        assert!(three.len() > one.len());
+        assert_eq!(Descriptor::from_bytes(&one).unwrap().more_screens, vec![]);
+        // More than three extra screens in a file are not kept.
+        let mut many = d.clone();
+        many.more_screens = vec![Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 }; 6];
+        assert_eq!(Descriptor::from_bytes(&many.to_bytes().unwrap()).unwrap().more_screens.len(), 3);
+    }
+
+    #[test]
+    fn several_screens_follow_the_bus_and_pin_rules() {
+        let oled = |addr, sda, scl| Screen::Oled { kind: 1, addr, sda, scl };
+        let mut d = Descriptor::factory_promicro();
+        d.keys = Keys::Direct(vec![4]);
+        d.grid = (1, 1);
+        // A Pro Micro has one I2C bus: two screens work with different addresses...
+        d.screen = Some(oled(0x3C, 2, 3));
+        d.more_screens = vec![oled(0x3D, 2, 3)];
+        assert!(d.check(Chip::ProMicro, None).iter().all(|p| !p.error), "{:?}", d.check(Chip::ProMicro, None));
+        // ...not with the same one, and not three of them.
+        d.more_screens = vec![oled(0x3C, 2, 3)];
+        assert!(d.check(Chip::ProMicro, None).iter().any(|p| p.text.contains("different addresses")));
+        d.more_screens = vec![oled(0x3D, 2, 3), oled(0x3F, 2, 3)];
+        assert!(d.check(Chip::ProMicro, None).iter().any(|p| p.text.contains("at most 2 screens")));
+
+        // A Pico has two buses: GP4/5 is i2c0, GP6/7 is i2c1, GP8/9 is i2c0 again.
+        d.keys = Keys::Direct(vec![0]);
+        d.screen = Some(oled(0x3C, 4, 5));
+        d.more_screens = vec![oled(0x3C, 6, 7)];
+        assert!(d.check(Chip::Pico, None).iter().all(|p| !p.error), "same address on different buses is fine");
+        d.more_screens = vec![oled(0x3D, 8, 9)];
+        assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("same hardware I2C bus")));
+        // Sharing one pair needs different addresses and claims the pins once.
+        d.more_screens = vec![oled(0x3D, 4, 5)];
+        assert!(d.check(Chip::Pico, None).iter().all(|p| !p.error));
+        // Another screen's pins may not be used by a key.
+        d.more_screens = vec![oled(0x3C, 6, 7)];
+        d.keys = Keys::Direct(vec![6]);
+        assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("used twice")));
+        // Parallel LCDs need pins of their own too.
+        d.keys = Keys::Direct(vec![0]);
+        let lcd = |rs, en| Screen::CharParallel { cols: 16, rows: 2, rs, en, data: [10, 11, 12, 13] };
+        d.screen = Some(lcd(8, 9));
+        d.more_screens = vec![lcd(14, 15)];
+        assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("used twice")), "the data lines clash");
+        d.more_screens = vec![Screen::CharParallel { cols: 16, rows: 2, rs: 14, en: 15, data: [16, 17, 20, 21] }];
+        assert!(d.check(Chip::Pico, None).iter().all(|p| !p.error), "{:?}", d.check(Chip::Pico, None));
     }
 
     #[test]

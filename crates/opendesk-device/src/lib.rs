@@ -42,6 +42,8 @@ pub struct Caps {
     pub cols: usize,
     pub rows: usize,
     pub screens: Vec<u8>,
+    /// Text cells (columns, rows) of every screen, screen 0 first (v2.2). Empty when the firmware only reports `cols` and `rows`.
+    pub cells: Vec<(usize, usize)>,
     /// The firmware plays UI sounds on request (`BS`).
     pub sounds: bool,
     /// The firmware shows a boot logo and an "app not found" message on its screen.
@@ -90,6 +92,12 @@ impl Caps {
                 "cols" => c.cols = num(),
                 "rows" => c.rows = num(),
                 "screens" => c.screens = v.split(',').filter_map(|s| s.parse().ok()).collect(),
+                "scr" => {
+                    c.cells = v
+                        .split(',')
+                        .filter_map(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+                        .collect()
+                }
                 "sounds" => c.sounds = v == "1",
                 "boot" => c.boot = v == "1",
                 _ => {} // unknown token: ignore
@@ -120,6 +128,24 @@ impl Caps {
 
     pub fn has_screen(&self) -> bool {
         self.rows > 0 && self.cols > 0
+    }
+
+    /// How many screens the device drives.
+    pub fn screen_count(&self) -> usize {
+        if self.cells.is_empty() {
+            usize::from(self.has_screen())
+        } else {
+            self.cells.len()
+        }
+    }
+
+    /// The text cells (columns, rows) of screen `n`.
+    pub fn screen_cells(&self, n: usize) -> (usize, usize) {
+        match self.cells.get(n) {
+            Some(c) => *c,
+            None if n == 0 => (self.cols, self.rows),
+            None => (0, 0),
+        }
     }
 }
 
@@ -171,6 +197,8 @@ pub struct Deck {
     events: VecDeque<Event>,
     pub port_name: String,
     pub caps: Caps,
+    /// The screen the text commands address now (see `select_screen`).
+    cur_screen: usize,
 }
 
 /// A serial port that looks like it could be an OpenDesk device.
@@ -212,7 +240,7 @@ impl Deck {
         let mut port = serialport::new(name, BAUD).timeout(Duration::from_millis(50)).open()?;
         // The firmware only reports inputs while DTR is high.
         let _ = port.write_data_terminal_ready(true);
-        let mut d = Deck { port, buf: Vec::new(), events: VecDeque::new(), port_name: name.to_string(), caps: Caps::default() };
+        let mut d = Deck { port, buf: Vec::new(), events: VecDeque::new(), port_name: name.to_string(), caps: Caps::default(), cur_screen: 0 };
         d.hello()?;
         Ok(d)
     }
@@ -326,6 +354,21 @@ impl Deck {
 
     // ---- screen and buzzer (v2) ----
 
+    /// Chooses the screen the text commands (`text_clear`, `text_write`, `text_bar`, `brightness`) address. Screen 0 is
+    /// the default; a device that predates several screens only has that one.
+    pub fn select_screen(&mut self, n: usize) -> Result<(), Error> {
+        self.need_screen()?;
+        if n >= self.caps.screen_count() {
+            return Err(Error::Protocol(format!("this device has no screen {}", n + 1)));
+        }
+        if n == self.cur_screen {
+            return Ok(());
+        }
+        self.request(&format!("TS {n}"), "OK", Duration::from_millis(500))?;
+        self.cur_screen = n;
+        Ok(())
+    }
+
     pub fn text_clear(&mut self) -> Result<(), Error> {
         self.need_screen()?;
         self.request("TC", "OK", Duration::from_millis(500)).map(|_| ())
@@ -361,6 +404,12 @@ impl Deck {
     pub fn brightness(&mut self, level: u8) -> Result<(), Error> {
         self.need_screen()?;
         self.request(&format!("TL {level}"), "OK", Duration::from_millis(500)).map(|_| ())
+    }
+
+    /// Brightness of one particular screen.
+    pub fn brightness_of(&mut self, screen: usize, level: u8) -> Result<(), Error> {
+        self.select_screen(screen)?;
+        self.brightness(level)
     }
 
     pub fn buzz(&mut self, hz: u16, ms: u16) -> Result<(), Error> {
@@ -506,6 +555,19 @@ fn from_hex(s: &str) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hello_lists_every_screen() {
+        let one = Caps::parse_v2("OK OPENDESK 2 id=A name=D fw=pico-2.1.0 keys=4 slot=24 slots=34 role=2 cols=16 rows=8 chip=rp2040").unwrap();
+        assert_eq!((one.screen_count(), one.screen_cells(0), one.screen_cells(1)), (1, (16, 8), (0, 0)));
+        let two = Caps::parse_v2("OK OPENDESK 2 id=A name=D fw=pico-2.2.0 keys=4 slot=24 slots=34 role=2 cols=16 rows=8 nscr=2 scr=16x8,20x4 chip=rp2040").unwrap();
+        assert_eq!((two.screen_count(), two.screen_cells(0), two.screen_cells(1)), (2, (16, 8), (20, 4)));
+        let none = Caps::parse_v2("OK OPENDESK 2 id=A name=D fw=pico-2.1.0 keys=4 slot=24 slots=34 chip=rp2040").unwrap();
+        assert_eq!(none.screen_count(), 0);
+        // Nonsense in the list is skipped rather than trusted.
+        let odd = Caps::parse_v2("OK OPENDESK 2 id=A name=D fw=x keys=4 slot=24 slots=34 cols=16 rows=8 scr=16x8,bogus,x4,12x").unwrap();
+        assert_eq!(odd.screen_count(), 1);
+    }
+
     use super::*;
 
     #[test]

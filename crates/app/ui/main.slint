@@ -85,6 +85,13 @@ export struct FormField {
     hint: string,
 }
 
+// Another screen of a device on the Devices page: its title, chosen kind and parameter fields.
+export struct ExtraScreen {
+    title: string,
+    index: int,
+    fields: [FormField],
+}
+
 export struct ProblemInfo {
     text: string,
     error: bool,
@@ -225,6 +232,10 @@ export global Backend {
     in property <bool> wiz-sounds;
     in property <bool> wiz-led-fill;
     in property <[string]> wiz-screen-names;
+    in property <[ExtraScreen]> wiz-extras;
+    in property <bool> wiz-can-add-screen;
+    callback wiz-screen-add();
+    callback wiz-screen-remove(int);
     in property <int> wiz-screen-index;
     in property <bool> wiz-has-screen;
     in property <[ProblemInfo]> wiz-problems;
@@ -241,6 +252,13 @@ export global Backend {
     in property <int> sp-sel;
     in property <string> sp-name;
     in property <image> sp-image;
+    in property <int> sp-screen-count;
+    in property <[string]> sp-screen-names;
+    in property <int> sp-scr;
+    in property <bool> sp-follow: true;
+    in property <int> sp-fixed-page;
+    callback sp-screen(int);
+    callback sp-mode(bool, int);
     in property <int> sp-img-w;
     in property <int> sp-img-h;
     in property <string> sp-screen-note;
@@ -728,6 +746,33 @@ component Page inherits Rectangle {
 component ScreenPagesPanel inherits VerticalLayout {
     spacing: 8px;
     Caption { text: "SCREEN PAGES"; }
+    if Backend.sp-screen-count > 1: VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for n[i] in Backend.sp-screen-names: Chip { text: n; active: i == Backend.sp-scr; clicked => { Backend.sp-screen(i); } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            Chip { text: "Follows the controls"; active: Backend.sp-follow; clicked => { Backend.sp-mode(true, Backend.sp-fixed-page); } }
+            Chip { text: "Always shows a page"; active: !Backend.sp-follow; clicked => { Backend.sp-mode(false, Backend.sp-fixed-page); } }
+        }
+        if !Backend.sp-follow: ComboBox {
+            model: Backend.sp-pages;
+            current-index: Backend.sp-fixed-page;
+            selected(s) => { Backend.sp-mode(false, self.current-index); }
+        }
+        Text {
+            text: Backend.sp-follow
+                ? "This screen shows the page the controls are on, with the selection."
+                : "This screen always shows the page chosen above, whatever the controls do.";
+            color: Theme.dim;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
     // The virtual screen: what the deck's own screen shows for the page being edited, pixel for pixel.
     Rectangle {
         height: Backend.sp-img-h * 1px + 28px;
@@ -1963,6 +2008,25 @@ export component MainWindow inherits Window {
                         selected(s) => { Backend.wiz-choice("screen", self.current-index); }
                     }
                     FieldList { fields: Backend.wiz-f5; section: 5; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
+                    for e[k] in Backend.wiz-extras: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Caption { text: e.title; }
+                            Rectangle { }
+                            Chip { text: "Remove"; clicked => { Backend.wiz-screen-remove(k); } }
+                        }
+                        ComboBox {
+                            model: Backend.wiz-screen-names;
+                            current-index: e.index;
+                            selected(s) => { Backend.wiz-choice("xscreen" + k, self.current-index); }
+                        }
+                        FieldList { fields: e.fields; section: 7 + k; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
+                    }
+                    if Backend.wiz-can-add-screen: HorizontalLayout {
+                        alignment: start;
+                        Chip { text: "+ Add another screen"; tone: Theme.ok; clicked => { Backend.wiz-screen-add(); } }
+                    }
 
                     Caption { text: "BUZZER"; }
                     FieldList { fields: Backend.wiz-f6; section: 6; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }

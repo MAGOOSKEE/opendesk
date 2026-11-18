@@ -25,6 +25,36 @@ pub enum Widget {
     Action { label: String, kind: String, arg: String },
 }
 
+/// What one screen of a Media Display shows when the device has several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenMode {
+    /// The page the controls have navigated to, with the selection marker: the interactive screen.
+    Follow,
+    /// Always this page (0 based), with no selection.
+    Fixed(usize),
+}
+
+impl ScreenMode {
+    /// The mode a screen has until the user chooses: the first follows the controls, the others each show a page
+    /// of their own so the screens do not repeat one another.
+    pub fn default_for(screen: usize, pages: usize) -> ScreenMode {
+        if screen == 0 || pages == 0 {
+            ScreenMode::Follow
+        } else {
+            ScreenMode::Fixed(screen % pages)
+        }
+    }
+
+    /// The position to draw for this screen, given where the controls are.
+    pub fn nav(self, controls: Nav, pages: usize) -> Nav {
+        match self {
+            ScreenMode::Follow => controls,
+            // No option is chosen on a screen nobody navigates, so no line is marked.
+            ScreenMode::Fixed(p) => Nav { page: p % pages.max(1), option: usize::MAX },
+        }
+    }
+}
+
 /// What a System monitor line measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
@@ -748,6 +778,25 @@ mod tests {
         let e = texts(&render(&nav, &custom, &info(&m, &d), 16, 4));
         assert_eq!(e[0], "EMPTY        2/2");
         assert_eq!(nav.forward(&custom), None);
+    }
+
+    #[test]
+    fn every_screen_has_a_mode_and_a_fixed_one_marks_nothing() {
+        assert_eq!(ScreenMode::default_for(0, 3), ScreenMode::Follow);
+        assert_eq!(ScreenMode::default_for(1, 3), ScreenMode::Fixed(1));
+        assert_eq!(ScreenMode::default_for(3, 3), ScreenMode::Fixed(0), "wraps around the pages");
+        assert_eq!(ScreenMode::default_for(1, 0), ScreenMode::Follow);
+        let controls = Nav { page: 2, option: 1 };
+        assert_eq!(ScreenMode::Follow.nav(controls, 3), controls);
+        let fixed = ScreenMode::Fixed(1).nav(controls, 3);
+        assert_eq!(fixed.page, 1);
+        // The Discord page on a fixed screen shows its lines without the > marker.
+        let m = metrics();
+        let d = discord::State { connected: true, ..Default::default() };
+        let t = texts(&render(&fixed, &pages(), &info(&m, &d), 16, 8));
+        assert_eq!(t[1], "  Mic       live");
+        assert_eq!(t[2], "  Sound       on");
+        assert_eq!(ScreenMode::Fixed(7).nav(controls, 3).page, 1);
     }
 
     #[test]

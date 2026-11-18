@@ -22,7 +22,7 @@ pub enum Cmd {
     /// Install it on the one board waiting in its bootloader, which may not run OpenDesk yet.
     FlashNew,
     /// Draw on a screen for the Media Display role.
-    Display { dev: String, ops: Vec<crate::display::Op> },
+    Display { dev: String, screen: usize, ops: Vec<crate::display::Op> },
 }
 
 /// Everything the window needs to show a deck that just connected.
@@ -205,9 +205,15 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             }
         }
         Cmd::Sound { dev, id } => run_quiet(decks, &dev, tx, move |d| d.sound(id)),
-        Cmd::Brightness { dev, level } => run_quiet(decks, &dev, tx, move |d| d.brightness(level)),
-        Cmd::Display { dev, ops } => {
+        Cmd::Brightness { dev, level } => run_quiet(decks, &dev, tx, move |d| {
+            for n in 0..d.caps.screen_count().max(1) {
+                d.brightness_of(n, level)?;
+            }
+            Ok(())
+        }),
+        Cmd::Display { dev, screen, ops } => {
             run_quiet(decks, &dev, tx, move |d| {
+                d.select_screen(screen)?;
                 for op in &ops {
                     match op {
                         crate::display::Op::Clear => d.text_clear()?,
@@ -224,11 +230,18 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
                 for p in 0..d.caps.pages {
                     d.page_name(p, &format!("Page {}", p + 1))?;
                 }
-                d.text_clear()?;
-                d.text_write(0, 0, "OpenDesk")?;
-                d.text_write(1, 0, "Screen test")?;
-                d.text_bar(3, 0, d.caps.cols.clamp(4, 16), 60)?;
-                Ok(Msg::Notice("Test text sent to the screen.".into()))
+                let count = d.caps.screen_count().max(1);
+                for n in 0..count {
+                    d.select_screen(n)?;
+                    let (cols, rows) = d.caps.screen_cells(n);
+                    d.text_clear()?;
+                    d.text_write(0, 0, "OpenDesk")?;
+                    d.text_write(1.min(rows.saturating_sub(1)), 0, &format!("Screen {}", n + 1))?;
+                    if rows > 3 {
+                        d.text_bar(3, 0, cols.clamp(4, 16), 60)?;
+                    }
+                }
+                Ok(Msg::Notice(if count > 1 { format!("Test text sent to all {count} screens.") } else { "Test text sent to the screen.".into() }))
             });
         }
     }

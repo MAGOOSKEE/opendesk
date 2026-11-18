@@ -64,7 +64,8 @@ struct Dev {
     sliders: Vec<u16>,
     /// Media Display state: where the user is, what is on the screen now, and whether it must be redrawn.
     nav: display::Nav,
-    shown: Vec<display::Row>,
+    /// What each screen shows now.
+    shown: Vec<Vec<display::Row>>,
     redraw: bool,
     /// A value to show on the screen for a moment: what it is, the percentage, and until when.
     flash: Option<(String, u8, Instant)>,
@@ -164,6 +165,8 @@ struct State {
     sp_sel: usize,
     /// The line chosen in the virtual screen of the pages editor.
     sp_opt: usize,
+    /// The screen of a device with several that the pages editor is showing.
+    sp_scr: usize,
     /// Devices page: designs made in the app, working copies of the forms, and what is selected.
     designs: Vec<Design>,
     forms: HashMap<String, wizard::Form>,
@@ -1665,7 +1668,7 @@ impl App {
 
     /// Draws every Media Display deck's screen; only what changed is sent.
     fn tick_displays(&self) {
-        let mut sends: Vec<(String, Vec<display::Op>)> = Vec::new();
+        let mut sends: Vec<(String, usize, Vec<display::Op>)> = Vec::new();
         {
             let mut st = self.st.borrow_mut();
             let metrics = st.metrics.lock().map(|m| m.clone()).unwrap_or_default();
@@ -1683,24 +1686,33 @@ impl App {
                 if flash.is_none() {
                     d.flash = None;
                 }
-                let next = match &flash {
-                    Some((label, pct, _)) => display::value_rows(label, *pct, d.caps.cols, d.caps.rows),
-                    None => display::render(&d.nav, &pages, &info, d.caps.cols, d.caps.rows),
-                };
+                let screens = d.caps.screen_count().max(1);
+                if d.shown.len() != screens {
+                    d.shown = vec![Vec::new(); screens];
+                    d.redraw = true;
+                }
                 if d.showing_flash != flash.is_some() {
                     d.showing_flash = flash.is_some();
                     d.redraw = true;
                 }
-                let ops = display::diff(&d.shown, &next, d.caps.cols, d.redraw);
-                if !ops.is_empty() {
-                    sends.push((d.id.clone(), ops));
+                for n in 0..screens {
+                    let (cols, rows) = d.caps.screen_cells(n);
+                    let nav = cfg.screen_mode(&d.id, n, pages.len()).nav(d.nav, pages.len());
+                    let next = match &flash {
+                        Some((label, pct, _)) => display::value_rows(label, *pct, cols, rows),
+                        None => display::render(&nav, &pages, &info, cols, rows),
+                    };
+                    let ops = display::diff(&d.shown[n], &next, cols, d.redraw);
+                    if !ops.is_empty() {
+                        sends.push((d.id.clone(), n, ops));
+                    }
+                    d.shown[n] = next;
                 }
-                d.shown = next;
                 d.redraw = false;
             }
         }
-        for (dev, ops) in sends {
-            let _ = self.cmd.send(Cmd::Display { dev, ops });
+        for (dev, screen, ops) in sends {
+            let _ = self.cmd.send(Cmd::Display { dev, screen, ops });
         }
         // The virtual screen on the Devices page keeps up with the clock and the meters.
         if self.ui().global::<Backend>().get_sp_available() {
@@ -1775,6 +1787,21 @@ impl App {
         };
         let pages = st.cfg.pages(&dev);
         let sel = st.sp_sel.min(pages.len().saturating_sub(1));
+        let count = st.devs.iter().find(|d| d.id == dev).map_or(1, |d| d.caps.screen_count().max(1));
+        let scr = st.sp_scr.min(count - 1);
+        b.set_sp_screen_count(count as i32);
+        b.set_sp_screen_names(ModelRc::from(Rc::new(VecModel::from((1..=count).map(|n| SharedString::from(format!("Screen {n}"))).collect::<Vec<_>>()))));
+        b.set_sp_scr(scr as i32);
+        match st.cfg.screen_mode(&dev, scr, pages.len()) {
+            display::ScreenMode::Follow => {
+                b.set_sp_follow(true);
+                b.set_sp_fixed_page(0);
+            }
+            display::ScreenMode::Fixed(p) => {
+                b.set_sp_follow(false);
+                b.set_sp_fixed_page((p % pages.len().max(1)) as i32);
+            }
+        }
         b.set_sp_available(true);
         b.set_sp_sel(sel as i32);
         b.set_sp_kinds(ModelRc::from(Rc::new(VecModel::from(display::row_type_names().into_iter().map(SharedString::from).collect::<Vec<_>>()))));
@@ -1825,6 +1852,33 @@ impl App {
         self.tick_displays();
     }
 
+    /// Another screen of a device with several.
+    fn sp_screen(&self, n: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.sp_scr = n.max(0) as usize;
+        }
+        self.sp_refresh_all();
+    }
+
+    /// What the chosen screen shows: the controls' page, or one page of its own.
+    fn sp_mode(&self, follow: bool, page: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(dev) = self.sp_dev(&st) else { return };
+            let pages = st.cfg.pages(&dev).len();
+            let n = st.sp_scr;
+            let mode = if follow { display::ScreenMode::Follow } else { display::ScreenMode::Fixed(page.max(0) as usize % pages.max(1)) };
+            st.cfg.set_screen_mode(&dev, n, mode, pages);
+            st.cfg.save();
+            if let Some(d) = st.devs.iter_mut().find(|d| d.id == dev) {
+                d.redraw = true;
+            }
+        }
+        self.sp_refresh_all();
+        self.tick_displays();
+    }
+
     fn sp_select(&self, i: i32) {
         {
             let mut st = self.st.borrow_mut();
@@ -1860,12 +1914,15 @@ impl App {
         let info = display::Info { metrics: &metrics, discord: &st.discord, obs_connected: st.obs_connected, clock: chrono::Local::now().format("%H:%M").to_string() };
         let mut nav = display::Nav { page: sel, option: st.sp_opt };
         nav.fix(&pages);
-        let rows = display::render(&nav, &pages, &info, d.caps.cols.max(1), d.caps.rows.max(1));
-        let style = match d.desc.screen {
+        let scr = st.sp_scr.min(d.caps.screen_count().max(1) - 1);
+        let (cols, nrows) = d.caps.screen_cells(scr);
+        let (cols, nrows) = (cols.max(1), nrows.max(1));
+        let rows = display::render(&nav, &pages, &info, cols, nrows);
+        let style = match d.desc.screens().get(scr) {
             Some(opendesk_device::descriptor::Screen::CharI2c { .. }) | Some(opendesk_device::descriptor::Screen::CharParallel { .. }) => screenview::Style::Lcd,
             _ => screenview::Style::Oled,
         };
-        let f = screenview::frame(&rows, d.caps.cols.max(1), style);
+        let f = screenview::frame(&rows, cols, style);
         let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(f.w as u32, f.h as u32);
         buf.make_mut_bytes().copy_from_slice(&screenview::rgba(&f, style));
         // Whole-number scaling keeps every pixel square; the picture fits the narrow editor column.
@@ -1877,8 +1934,8 @@ impl App {
         b.set_sp_img_h((f.h * scale) as i32);
         b.set_sp_screen_note(
             match style {
-                screenview::Style::Oled => format!("OLED, {} x {} pixels, {} characters by {} rows, 8 x 8 pixels each.", f.w, f.h, d.caps.cols, d.caps.rows),
-                screenview::Style::Lcd => format!("Character LCD, {} x {}, 5 x 8 dots each. Letter shapes on a real LCD differ slightly.", d.caps.cols, d.caps.rows),
+                screenview::Style::Oled => format!("OLED, {} x {} pixels, {} characters by {} rows, 8 x 8 pixels each.", f.w, f.h, cols, nrows),
+                screenview::Style::Lcd => format!("Character LCD, {} x {}, 5 x 8 dots each. Letter shapes on a real LCD differ slightly.", cols, nrows),
             }
             .into(),
         );
@@ -2171,6 +2228,20 @@ impl App {
         b.set_wiz_f4(to_model(wizard::Section::Pages));
         b.set_wiz_f5(to_model(wizard::Section::Screen));
         b.set_wiz_f6(to_model(wizard::Section::Buzzer));
+        let extras: Vec<ExtraScreen> = form
+            .extra
+            .iter()
+            .enumerate()
+            .map(|(k, slot)| ExtraScreen {
+                title: format!("SCREEN {}", k + 2).into(),
+                index: wizard::choice_index_of(slot.kind, &slot.scr).and_then(|c| choices.iter().position(|&i| i == c)).map_or(0, |i| i as i32 + 1),
+                fields: ModelRc::from(Rc::new(VecModel::from(
+                    form.extra_fields(k).into_iter().map(|f| FormField { label: f.label.into(), value: f.value.into(), hint: f.hint.into() }).collect::<Vec<_>>(),
+                ))),
+            })
+            .collect();
+        b.set_wiz_extras(ModelRc::from(Rc::new(VecModel::from(extras))));
+        b.set_wiz_can_add_screen(form.screen.is_some() && 1 + form.extra.len() < form.chip.max_screens());
         drop(st);
         drop(ui);
         self.wiz_validate();
@@ -2265,10 +2336,9 @@ impl App {
         let Some((sec, idx)) = self.st.borrow().wiz_focus else {
             return self.toast("Click a pin field first, then click pins on the board.");
         };
-        let Some(section) = wizard::SECTIONS.get(sec).copied() else { return };
         let done = self
             .wiz_form(|f, _| {
-                let field = f.fields(section).get(idx).cloned()?;
+                let field = f.fields_at(sec).get(idx).cloned()?;
                 let name = wizard::pin_text(f.chip, pin as u8);
                 let is_list = matches!(field.id, Id::KeyPins | Id::MatrixRows | Id::MatrixCols | Id::Sliders | Id::LedPins | Id::Enc(_));
                 let current = field.value.trim().to_string();
@@ -2308,14 +2378,14 @@ impl App {
     }
 
     fn wiz_edit(&self, section: i32, index: i32, text: &str) {
-        let Some(sec) = wizard::SECTIONS.get(section.max(0) as usize).copied() else { return };
+        let sec = section.max(0) as usize;
         self.wiz_form(|f, _| {
-            if let Some(field) = f.fields(sec).get(index.max(0) as usize) {
+            if let Some(field) = f.fields_at(sec).get(index.max(0) as usize) {
                 f.set(field.id, text);
             }
         });
         // Name edits also rename a draft's tab; everything else only needs checking.
-        if sec == wizard::Section::Device {
+        if sec == 0 {
             self.wiz_show_entries_only();
         }
         self.wiz_validate();
@@ -2337,6 +2407,19 @@ impl App {
             DeviceInfo { name: format!("{name} (draft)").into(), detail: d.chip.name().into(), selected: st.devs.len() + i == st.wiz_sel }
         }));
         b.set_wiz_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+    }
+
+    fn wiz_screen_add(&self) {
+        let added = self.wiz_form(|f, _| f.add_screen()).unwrap_or(false);
+        if !added {
+            self.toast("This board cannot drive another screen.");
+        }
+        self.wiz_show();
+    }
+
+    fn wiz_screen_remove(&self, k: i32) {
+        self.wiz_form(|f, _| f.remove_screen(k.max(0) as usize));
+        self.wiz_show();
     }
 
     fn wiz_choice(&self, kind: &str, v: i32) {
@@ -2389,6 +2472,12 @@ impl App {
                 Some(i) => f.set_screen_choice(&wizard::SCREEN_CHOICES[i]),
                 None => f.set_screen(None),
             },
+            k if k.starts_with("xscreen") => {
+                if let Ok(n) = k["xscreen".len()..].parse::<usize>() {
+                    let pick = if v <= 0 { None } else { kinds_for_screen.get(v as usize - 1).copied() };
+                    f.set_extra_choice(n, pick.map(|i| &wizard::SCREEN_CHOICES[i]));
+                }
+            }
             _ => {}
         });
         self.wiz_show();
@@ -3041,6 +3130,7 @@ fn main() {
             quiet_done: String::new(),
             sp_sel: 0,
             sp_opt: 0,
+            sp_scr: 0,
             designs: Vec::new(),
             forms: HashMap::new(),
             wiz_sel: 0,
@@ -3113,9 +3203,17 @@ fn main() {
         let a = app.clone();
         b.on_fw_update(move || a.fw_update());
         let a = app.clone();
+        b.on_wiz_screen_add(move || a.wiz_screen_add());
+        let a = app.clone();
+        b.on_wiz_screen_remove(move |k| a.wiz_screen_remove(k));
+        let a = app.clone();
         b.on_fw_new(move || a.fw_new());
         let a = app.clone();
         b.on_sp_select(move |i| a.sp_select(i));
+        let a = app.clone();
+        b.on_sp_screen(move |n| a.sp_screen(n));
+        let a = app.clone();
+        b.on_sp_mode(move |f, p| a.sp_mode(f, p));
         let a = app.clone();
         b.on_sp_option(move |d| a.sp_option(d));
         let a = app.clone();
@@ -3277,6 +3375,11 @@ fn main() {
             found.caps.rows = 8;
             found.desc.role = 2;
             found.desc.screen = Some(opendesk_device::descriptor::Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
+            // `--demo-two` gives it a second screen: a 20x4 character LCD next to the OLED.
+            if args.iter().any(|a| a == "--demo-two") {
+                found.caps.cells = vec![(16, 8), (20, 4)];
+                found.desc.more_screens = vec![opendesk_device::descriptor::Screen::CharI2c { addr: 0x27, cols: 20, rows: 4, sda: 4, scl: 5 }];
+            }
             // `--demo-lcd` makes it a 20x4 character LCD instead.
             if args.iter().any(|a| a == "--demo-lcd") {
                 found.caps.cols = 20;

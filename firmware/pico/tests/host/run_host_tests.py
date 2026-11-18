@@ -288,11 +288,69 @@ def main():
         if not ok:
             fails.append(arr)
 
+    # ---- v2.2: more than one screen (tag 9 repeated) ----
+    def has(name, blob, want, exe=exe):
+        got = parse(exe, blob)
+        ok = want in got
+        print(("  ok    " if ok else "  FAIL  ") + f"{name}: {got[-70:]}")
+        if not ok:
+            fails.append(name)
+            print(f"        wanted to contain: {want}")
+
+    kk = ("direct", [14, 15])      # keys on pins that no screen below uses
+    o3c, o3d = (1, 0x3C, 4, 5), (1, 0x3D, 4, 5)
+    has("two OLEDs on one bus at 0x3C and 0x3D", b(keys=kk, screens=[o3c, o3d]), "nscr=2 scrs=1:60:16x8:0/4/5;1:61:16x8:0/4/5")
+    has("screen 0 is the first tag (scr= fields describe it)", b(keys=kk, screens=[(2, 0x3C, 4, 5), o3d]), "scr=2:60:16x4 ")
+    expect("two OLEDs at the same address on one bus", b(keys=kk, screens=[o3c, (2, 0x3C, 4, 5)]), "ERR i2c addr")
+    has("the same address on two buses (GP4/GP5 = I2C0, GP2/GP3 = I2C1)", b(keys=("direct", [14, 15][:0] + [20, 21]), screens=[o3c, (1, 0x3C, 2, 3)]),
+        "nscr=2 scrs=1:60:16x8:0/4/5;1:60:16x8:1/2/3")
+    expect("one bus with two different pin pairs (GP4/GP5 and GP8/GP9 are both I2C0)", b(keys=kk, screens=[o3c, (1, 0x3D, 8, 9)]), "ERR i2c bus")
+    expect("one bus, same address even on different pin pairs is still a bus error", b(keys=kk, screens=[o3c, (1, 0x3C, 8, 9)]), "ERR i2c bus")
+    has("default pins twice (both GP4/GP5), different addresses", b(keys=kk, screens=[(1, 0x3C, D.NONE, D.NONE), (1, 0x3D, D.NONE, D.NONE)]),
+        "nscr=2 scrs=1:60:16x8:0/4/5;1:61:16x8:0/4/5")
+    expect("default pins twice, same address", b(keys=kk, screens=[(1, 0x3C, D.NONE, D.NONE), (1, 0x3C, 4, 5)]), "ERR i2c addr")
+    has("OLED and a 20x4 PCF8574 LCD on one bus", b(keys=kk, screens=[o3c, (4, 0x27, 20, 4, 4, 5)]), "nscr=2 scrs=1:60:16x8:0/4/5;4:39:20x4:0/4/5")
+    has("LCD address may equal an OLED's on another bus", b(keys=("direct", [20, 21]), screens=[(4, 0x3C, 20, 4, 4, 5), (1, 0x3C, 2, 3)]),
+        "nscr=2 scrs=4:60:20x4:0/4/5;1:60:16x8:1/2/3")
+    expect("second screen with a bad I2C pair", b(keys=kk, screens=[o3c, (1, 0x3D, 6, 8)]), "ERR i2c pins")
+    expect("second screen with a bad address", b(keys=kk, screens=[o3c, (1, 0x00, 4, 5)]), "ERR addr")
+    expect("second screen on a pin a key uses", b(keys=("direct", [14, 3]), screens=[o3c, (1, 0x3D, 2, 3)]), "ERR dup pin")
+    expect("bus pins of the second bus clash with an encoder", b(keys=kk, encoders=[(2, 6, D.NONE, 0)], screens=[o3c, (1, 0x3D, 2, 3)]), "ERR dup pin")
+    p1 = (5, 16, 2, 6, 7, 8, 9, 10, 11)
+    p2 = (5, 20, 4, 12, 13, 16, 17, 20, 21)
+    has("two parallel LCDs on their own pins, 16x2 and 20x4", b(keys=kk, screens=[p1, p2]), "nscr=2 scrs=5:0:16x2:0/0/0;5:0:20x4:0/0/0")
+    expect("two parallel LCDs sharing one pin", b(keys=kk, screens=[p1, (5, 20, 4, 12, 13, 16, 17, 20, 6)]), "ERR dup pin")
+    expect("a parallel LCD on a pin of the I2C screen", b(keys=kk, screens=[o3c, (5, 16, 2, 4, 7, 8, 9, 10, 11)]), "ERR dup pin")
+    t1 = (6, 240, 0, 240, 0, 17, 16, 20, 21, 0)
+    t2 = (7, 240, 0, 64, 1, 12, 13, 22, D.NONE, 0)
+    has("two TFTs share SCK/MOSI, each has its own CS/DC/RESET/backlight", b(keys=("direct", [2, 3]), screens=[t1, t2]), "nscr=2 scrs=6:0:30x30:0/0/0;7:0:30x40:0/0/0")
+    expect("two TFTs with the same CS", b(keys=("direct", [2, 3]), screens=[t1, (7, 240, 0, 64, 1, 17, 13, 22, D.NONE, 0)]), "ERR dup pin")
+    expect("two TFTs with the same DC", b(keys=("direct", [2, 3]), screens=[t1, (7, 240, 0, 64, 1, 12, 16, 22, D.NONE, 0)]), "ERR dup pin")
+    expect("a TFT after another screen needs CS", b(keys=("direct", [2, 3]), screens=[t1, (7, 240, 0, 64, 1, D.NONE, 13, 22, D.NONE, 0)]), "ERR tft pin")
+    expect("a key on GP18 clashes with the TFT pair", b(keys=("direct", [18, 3]), screens=[o3c, t1]), "ERR dup pin")
+    has("OLED, parallel LCD and a TFT: three screens", b(keys=("direct", [2, 3]), screens=[o3c, (5, 16, 2, 6, 7, 8, 9, 10, 11), t1][:2] + [(8, 128, 0, 160, 0, 12, 13, 14, 15, 0)]),
+        "nscr=3 scrs=1:60:16x8:0/4/5;5:0:16x2:0/0/0;8:0:16x20:0/0/0")
+    four = [(1, 0x3C, 4, 5), (1, 0x3D, 4, 5), (2, 0x3E, 4, 5), (3, 0x3F, 4, 5)]
+    has("four screens (the Pico's limit)", b(keys=kk, screens=four), "nscr=4 scrs=1:60:16x8:0/4/5;1:61:16x8:0/4/5;2:62:16x4:0/4/5;3:63:16x8:0/4/5")
+    has("a fifth screen is ignored, not an error", b(keys=kk, screens=four + [(1, 0x3A, 4, 5)]), "nscr=4 scrs=1:60:16x8:0/4/5;1:61:16x8:0/4/5;2:62:16x4:0/4/5;3:63:16x8:0/4/5")
+    has("a fifth screen is ignored even when it would clash", b(keys=kk, screens=four + [(1, 0x3C, 4, 5)]), "nscr=4 ")
+    has("a fifth screen's pins are not claimed", b(keys=("direct", [14, 20]), screens=four + [(1, 0x3A, 20, 21)]), "nscr=4 ")
+    has("an unknown kind between screens is not counted", b(keys=kk, screens=[o3c, (9, 1, 2, 3), o3d]), "nscr=2 scrs=1:60:16x8:0/4/5;1:61:16x8:0/4/5")
+    has("an unknown first screen leaves the OLED as screen 0", b(keys=kk, screens=[(42, 1, 2), o3c]), "scr=1:60:16x8 buz=255 i2c=0/4/5 tft=0x0/0 ledlow=0 ledfill=0 stripfill=0 buzf=0 nscr=1 scrs=1:60:16x8:0/4/5")
+    has("one screen tag: nscr=1", b(keys=kk, screen=o3c), "nscr=1 scrs=1:60:16x8:0/4/5")
+    has("no screen: nscr=0", b(keys=kk), "nscr=0 scrs=")
+    has("page indicator 'screen' with two screens", b(keys=kk, pages=2, indicator=("screen",), screens=[o3c, o3d]), "ind=3 ")
+    has("screen indicator with only unknown screens falls back to none", b(keys=kk, pages=2, indicator=("screen",), screens=[(9, 1)]), "ind=0 ")
+    expect("page indicator 'screen' with no screen tag at all", b(keys=kk, pages=2, indicator=("screen",)), "ERR no screen")
+    expect("a malformed second screen (too few params)", b(keys=kk, screens=[o3c, (1, 0x3D)]), "ERR screen")
+    expect("a malformed fifth screen is still an error", b(keys=kk, screens=four + [(1, 0x3A)]), "ERR screen")
+
     # The same parser compiled without the TFT libraries must leave kinds 6-8 out, like any unknown kind.
     exe2 = os.path.join(d, "parse_driver_notft.exe" if os.name == "nt" else "parse_driver_notft")
     if compile_driver(exe2, ["OD_NO_TFT"]):
         expect("no-TFT build ignores an ST7789", b(screen=tft), base2 + tail0, exe=exe2)
         expect("no-TFT build ignores a screen indicator on a TFT", b(indicator=("screen",), screen=tft), base2 + "enc=0 sl=0 pages=1 ind=0 scr=0:", exe=exe2)
+        has("no-TFT build: a TFT among the screens is not counted", b(keys=("direct", [2, 3]), screens=[o3c, t1]), "nscr=1 scrs=1:60:16x8:0/4/5", exe=exe2)
         expect("no-TFT build still drives an OLED", b(keys=("direct", [6, 7]), screen=(1, 0x3C, 4, 5)), base2 + "enc=0 sl=0 pages=1 ind=0 scr=1:", exe=exe2)
     else:
         fails.append("compile without TFT")

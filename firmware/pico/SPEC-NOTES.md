@@ -177,6 +177,39 @@ Everything in `docs/PROTOCOL-v2.md` "v2.1 additions" is implemented. Choices the
     notes below and to the earlier README text, which said "opening".** A `BL` command is not needed; if a host
     library cannot drop DTR, `reset_usb_boot(0, 0)` from a `BL` command is the alternative.
 
+## v2.2 (more than one screen)
+
+Implemented as in `docs/PROTOCOL-v2.md` "v2.2 additions". Descriptor rules this firmware enforces (answered with `ERR <why>`
+to `CC`; these are the ones to mirror in `Descriptor::check` for `Chip::Pico`):
+
+| Reason | Rule |
+|---|---|
+| (no error) | at most **4** screens; a fifth screen tag is **ignored**, not refused, and its pins are not claimed (a malformed fifth tag is still `ERR screen`). Screen kinds the firmware does not drive (9, unknown, or 6-8 in a `-DOD_NO_TFT` build) are ignored and not counted, so the next tag becomes the next screen number |
+| `i2c pins` | every I2C screen (kinds 1-4) names a valid pair, as before (SCL = SDA + 1, SDA on GP0/2/4/.../20/26; 0xFF/0xFF = GP4/GP5) |
+| `i2c bus` | two I2C screens on the same bus (I2C0 or I2C1, decided by the SDA pin) must name the **identical** SDA/SCL pair (one bus has one pair of pins) |
+| `i2c addr` | two I2C screens on the same bus must have different addresses. The address space is shared by kinds 1-4 (an OLED and a PCF8574 LCD collide too). The same address on different buses is fine |
+| `dup pin` | I2C pins are claimed once per bus (by the first screen on it); each parallel LCD claims its 6 pins; each TFT claims CS, DC, RESET and backlight (0xFF skipped); the fixed SPI0 pins GP18/GP19 are claimed once, by the first TFT. Any clash with another pin in the descriptor (keys, encoders, sliders, LEDs, strip, buzzer, another screen) is `dup pin` |
+| `lcd pin`, `tft pin`, `lcd size`, `tft size`, `addr`, `screen` | per screen, unchanged (checked for every tag, the ignored fifth included) |
+
+A descriptor with a single screen tag behaves exactly as before (all v2.0/v2.1 host tests pass unchanged).
+
+34. **`TS <n>`.** `ERR noscreen` when there is no screen, `ERR range` for `n` at or above the screen count, `ERR format`
+    for a missing or non numeric argument. The selection is a RAM variable: 0 after power up and after `CC` (the board
+    reboots anyway). It applies to `TC`, `TW`, `TB`, `TL`; `TN`, `BZ`, `BS`, `PS` do not use it. `TW`/`TB` range checks use
+    the selected screen's `cols` x `rows`.
+35. **Role 1 and screen 0.** The page indicator and "the firmware owns the screen until the host sends `TC`" apply to screen 0
+    only: with `TS 1` a role 1 host can draw at once, and a `TC` on screen 1 does not take screen 0 over. `TL` still sets the
+    strip brightness and also goes to the selected screen.
+36. **Boot logo, message and the role 2 timer** run on every screen together: one 2 second logo hold for all screens (a screen
+    that did not answer at boot is skipped), the message is drawn on all screens, and it is removed from all of them by DTR,
+    by a host drawing command, or by a page redraw (then screen 0 shows the page and the others are blank).
+37. **Hello:** `nscr=<n>` always, `scr=` (`COLSxROWS` per screen, screen 0 first) only when `n > 0` (no empty `scr=`). `cols`/`rows`
+    are screen 0's, `boot=1` whenever `n > 0`. The longest possible hello line is about 225 bytes (reply buffer: 255).
+38. **I2C clock:** each bus is started once with the pins of its screens; 400 kHz, or 100 kHz when a PCF8574 LCD is on it.
+    A screen that does not answer at boot (no ACK) is left alone for the session; the others keep working.
+39. **Not verified on hardware:** two screens on one board. Core 1 switches a per-screen context before every operation; it is
+    plain software and compiles, but only the descriptor rules and the protocol model are tested on a PC.
+
 ## Things in the spec that cannot be done on the Pico as written
 
 - **"CDC serial at 115200 baud (ignored on Pico)"** is true, with one trap: the TinyUSB stack reboots the Pico into
@@ -191,7 +224,7 @@ Everything in `docs/PROTOCOL-v2.md` "v2.1 additions" is implemented. Choices the
 ## Not verified without hardware
 
 **v2.0** ran on a real Pico (flashed, `tests/test_protocol.py COM8` 95 checks, 129 with `--reconfigure`, action persistence
-over a reboot; no screen, encoder, slider, buzzer or strip was attached then). **The v2.1 firmware has not been flashed
+over a reboot; no screen, encoder, slider, buzzer or strip was attached then). **The v2.1 and v2.2 firmware have not been flashed
 or run**; it compiles (arduino-cli, arduino-pico 6.3.2, Adafruit GFX 1.13.0, ST7735 and ST7789 1.12.0, ILI9341 1.7.0, no warnings
 from this code) and is tested on a PC only. Specifically unverified:
 
@@ -208,10 +241,10 @@ from this code) and is tested on a PC only. Specifically unverified:
 - NKRO typing on a host, the encoder decoder on real encoders, matrix scanning with real diodes, ADC noise, a zero key
   device with real encoders.
 
-What was verified: the sketch compiles with and without `-DOD_NO_TFT` (113,780 B flash / 33,496 B RAM and 101,336 B / 33,044 B);
-`config.h` and `layout.h` are compiled on a PC and checked against the bytes the Rust crate produces and 150 checks
-(`tests/host/run_host_tests.py`: good and bad descriptors including fill flags and keyless displays, the Pico pin set, I2C pairs,
+What was verified: the sketch compiles with and without `-DOD_NO_TFT` (114,884 B flash / 33,764 B RAM and 102,336 B / 33,296 B);
+`config.h` and `layout.h` are compiled on a PC and checked against the bytes the Rust crate produces and 187 checks
+(`tests/host/run_host_tests.py`: good and bad descriptors, up to 4 screens with the bus, address and pin rules, including fill flags and keyless displays, the Pico pin set, I2C pairs,
 TFT pins, the 256 action limit, HD44780 row addresses 16x2 / 20x4 / 16x4, text clipping and bars on a 20x4 grid, the "App not found"
 layouts, the logo bitmaps against an independent transposition, and that the logo header copy matches `firmware/common`);
-`tests/test_protocol.py --selftest` and `--mock --reconfigure` run green (171 checks against a software model of the protocol,
-now including `BS`, fill modes and a keyless 20x4 media display).
+`tests/test_protocol.py --selftest` and `--mock --reconfigure` run green (197 checks against a software model of the protocol,
+now including `BS`, fill modes, a keyless 20x4 media display and two screens with `TS`).

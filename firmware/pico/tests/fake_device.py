@@ -13,7 +13,8 @@ SLOTS = 256
 LEGAL = set(range(0, 23)) | {26, 27, 28}
 ANALOG = (26, 27, 28)
 SCREENS = "1,2,3,4,5,6,7,8"
-FW = "pico-2.1.0"
+FW = "pico-2.2.0"
+MAX_SCREENS = 4
 
 
 def i2c_bus(sda, scl):
@@ -33,6 +34,8 @@ class FakeSerial:
         self.id = "5E1F00A7"
         self.stage = bytearray(MAX_LEN)
         self.page = 0
+        self.sel = 0          # TS
+        self.cells = {}       # (screen, row, col) -> character: what the model has drawn (tests inspect it)
         self._rx = deque()
         self._buf = b""
         self.is_open = True
@@ -74,6 +77,10 @@ class FakeSerial:
             return min(w // 8, 60), min(h // 8, 60)
         return 0, 0
 
+    def _screens(self, cfg):
+        """The screens the firmware drives: tags 9 of kinds it knows (1-8), at most MAX_SCREENS, in order."""
+        return [sc for sc in cfg["screens"] if sc and 1 <= sc[0] <= 8][:MAX_SCREENS]
+
     def _reply(self, line):
         self._rx.append((line + "\n").encode())
 
@@ -88,6 +95,7 @@ class FakeSerial:
             return "length"
         body, i, used = blob[4:], 0, []
         pages, leds, sliders, nkeys, nenc, role, ngrid = 1, None, [], 0, 0, 1, 0
+        screens_raw = []
         while i + 2 <= len(body):
             tag, n = body[i], body[i + 1]
             if i + 2 + n > len(body):
@@ -114,12 +122,7 @@ class FakeSerial:
             elif tag == 10 and len(v) >= 2:
                 used.append(v[0])
             elif tag == 9 and len(v) >= 1:
-                if v[0] in (1, 2, 3) and len(v) >= 4:
-                    if i2c_bus(v[2], v[3]) is None:
-                        return "i2c pins"
-                    used += [v[2], v[3]]
-                elif v[0] in (6, 7, 8) and len(v) >= 10:
-                    used += [18, 19] + list(v[5:9])
+                screens_raw.append(tuple(v))
             elif tag == 8:
                 pages = v[0]
                 if not 1 <= pages <= 8:
@@ -133,6 +136,37 @@ class FakeSerial:
                     if len(v) < 4 or not pages <= v[3] <= 64:
                         return "strip"
                     used.append(v[2])
+        # v2.2: screens. Kinds the firmware does not know are not counted; a fifth screen is ignored.
+        buses, spi = {}, False
+        for v in [x for x in screens_raw if 1 <= x[0] <= 8][:MAX_SCREENS]:
+            if v[0] in (1, 2, 3):
+                sda, scl, addr = v[2], v[3], v[1]
+            elif v[0] == 4:
+                sda, scl, addr = v[4], v[5], v[1]
+            else:
+                sda = None
+            if sda is not None:
+                if sda == 0xFF and scl == 0xFF:
+                    sda, scl = 4, 5
+                bus = i2c_bus(sda, scl)
+                if bus is None:
+                    return "i2c pins"
+                if bus in buses:
+                    if buses[bus][0] != (sda, scl):
+                        return "i2c bus"
+                    if addr in buses[bus][1]:
+                        return "i2c addr"
+                    buses[bus][1].append(addr)
+                else:
+                    buses[bus] = ((sda, scl), [addr])
+                    used += [sda, scl]
+            elif v[0] == 5:
+                used += list(v[3:9])
+            elif v[0] in (6, 7, 8) and len(v) >= 10:
+                if not spi:
+                    used += [18, 19]
+                    spi = True
+                used += list(v[5:9])
         # v2.1: no grid keys is for a media display (role exactly 2) with an encoder, nothing else
         if ngrid == 0 and (role != 2 or nenc < 1):
             return "keys"
@@ -158,12 +192,14 @@ class FakeSerial:
         ipp = cfg["keys"] + 2 * len(cfg["encoders"])
         if c == "H":
             name = cfg["name"].replace(" ", "_")
-            cols, rows = self._grid(cfg["screen"])
+            scr = [self._grid(sc) for sc in self._screens(cfg)]
+            cols, rows = scr[0] if scr else (0, 0)
             self._reply(
                 f"OK OPENDESK 2 id={self.id} name={name} fw={FW} keys={cfg['keys']} pages={cfg['pages']} "
                 f"enc={len(cfg['encoders'])} sliders={cfg['sliders']} slot={SLOT} slots={SLOTS} role={cfg['role']} "
                 f"cols={cols} rows={rows} screens={SCREENS} chip=rp2040"
-                + (" sounds=1" if cfg["buzzer"] else "") + (" boot=1" if cols else ""))
+                + (" sounds=1" if cfg["buzzer"] else "") + (" boot=1" if scr else "")
+                + f" nscr={len(scr)}" + (" scr=" + ",".join(f"{c_}x{r_}" for c_, r_ in scr) if scr else ""))
         elif c == "R" and len(t) == 2:
             if not t[1].isdigit() or int(t[1]) >= SLOTS:
                 return self._reply("ERR index")
@@ -212,18 +248,34 @@ class FakeSerial:
                 return self._reply("ERR " + why)
             self.desc = blob
             self.page = 0
+            self.sel = 0
+            self.cells = {}
             self._reply("OK")
             self._reboot_at = time.time() + 0.3
         elif c == "CZ":
             self.desc = None
             self.page = 0
+            self.sel = 0
+            self.cells = {}
             self._reply("OK")
             self._reboot_at = time.time() + 0.3
-        elif c in ("TC", "TW", "TB", "TL"):
-            cols, rows = self._grid(cfg["screen"])
-            if rows == 0:
+        elif c == "TS":
+            scr = self._screens(cfg)
+            if not scr:
                 return self._reply("ERR noscreen")
+            if len(t) != 2 or not t[1].isdigit():
+                return self._reply("ERR format")
+            if int(t[1]) >= len(scr):
+                return self._reply("ERR range")
+            self.sel = int(t[1])
+            self._reply("OK")
+        elif c in ("TC", "TW", "TB", "TL"):
+            scr = self._screens(cfg)
+            if not scr:
+                return self._reply("ERR noscreen")
+            cols, rows = self._grid(scr[self.sel])
             if c == "TC":
+                self.cells = {k: v for k, v in self.cells.items() if k[0] != self.sel}
                 return self._reply("OK")
             nums = [x for x in t[1:3 if c == "TW" else 5 if c == "TB" else 2]]
             need = {"TW": 2, "TB": 4, "TL": 1}[c]
@@ -231,6 +283,10 @@ class FakeSerial:
                 return self._reply("ERR format")
             if c in ("TW", "TB") and (int(nums[0]) >= rows or int(nums[1]) >= cols):
                 return self._reply("ERR range")
+            if c == "TW":
+                for i, ch in enumerate(" ".join(t[3:])[:40]):
+                    if int(nums[1]) + i < cols:
+                        self.cells[(self.sel, int(nums[0]), int(nums[1]) + i)] = ch
             self._reply("OK")
         elif c == "TN":
             self._reply("OK" if len(t) >= 2 and t[1].isdigit() and int(t[1]) < cfg["pages"] else "ERR range")

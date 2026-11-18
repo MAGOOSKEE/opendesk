@@ -167,6 +167,16 @@ def test_descriptor_read(link, h):
           f"boot={h.get('boot')} rows={h['rows']}")
     check(("sounds" in h) == (d["buzzer"] is not None), "sounds=1 is advertised exactly when a buzzer is configured",
           f"sounds={h.get('sounds')} buzzer={d['buzzer']}")
+    shown = D.known_screens(d["screens"])
+    check(h.get("nscr") == str(len(shown)), "nscr equals the number of screens the descriptor drives",
+          f"nscr={h.get('nscr')} screens={len(shown)}")
+    if shown:
+        want = ",".join(f"{c}x{r}" for c, r in map(D.screen_size, shown))
+        check(h.get("scr") == want, "scr lists the text cells of every screen, screen 0 first", f"{h.get('scr')} vs {want}")
+        check(h.get("scr", "").split("x")[0] == h["cols"] and h["scr"].split(",")[0] == f"{h['cols']}x{h['rows']}",
+              "the first scr entry equals cols and rows")
+    else:
+        check("scr" not in h, "no screen: no scr token")
     if d["grid_keys"] == 0:
         check(d["role"] == 2 and len(d["encoders"]) >= 1, "no grid keys only on a role 2 device with an encoder")
     r = link.ask("CR 0 64", "C 0 ")
@@ -286,7 +296,13 @@ def test_errors(link, h):
     nokeys3 = D.build(name="NoKeys3", role=3, grid=(0, 0), keys=None, encoders=[(4, 5, 6, 0)])
     nokeys_noenc = D.build(name="NoEnc", role=2, grid=(0, 0), keys=None)
     longstrip = D.build(name="Strip", pages=2, indicator=("strip", 6, 17))
-    for name, blob in [("no keys on a deck (role 1)", nokeys1), ("no keys on role 3 (exactly 2 only)", nokeys3),
+    dupaddr = D.build(name="Dup", screens=[(1, 0x3C, 2, 3), (2, 0x3C, 2, 3)])
+    i2cdup = D.build(name="I2cdup", screens=[(1, 0x3C, 2, 3), (4, 0x3C, 20, 4, 2, 3)])
+    pin2 = D.build(name="Pin2", keys=("direct", [2, 5]), screens=[(1, 0x3C, 2, 3), (2, 0x3D, 2, 3)])
+    parclash = D.build(name="Par", keys=("direct", [4, 5]), screens=[(5, 20, 4, 8, 9, 10, 14, 15, 16), (5, 16, 2, 4, 9, 10, 14, 15, 16)])
+    for name, blob in [("two screens on one I2C address", dupaddr), ("an OLED and an LCD on one I2C address", i2cdup),
+                       ("two I2C screens and a key on pin 2", pin2), ("two parallel LCDs that share pins", parclash),
+                       ("no keys on a deck (role 1)", nokeys1), ("no keys on role 3 (exactly 2 only)", nokeys3),
                        ("no keys and no encoder", nokeys_noenc), ("a 17 pixel strip", longstrip),("duplicate pin", dup), ("a pin that does not exist", illegal), ("9 pages", badpage),
                        ("more actions than slots", toomany), ("a slider on a digital pin", adc),
                        ("one LED for two pages", leds)]:
@@ -330,6 +346,31 @@ def test_screen_commands(link, h):
             r = link.ask(cmd, "")
             check(r is not None and r.startswith("ERR"), f"20x4 grid: '{cmd}' is outside the grid and gives ERR", r)
     test_sounds(link, h)
+    test_screen_select(link, h)
+
+
+def test_screen_select(link, h):
+    print("screen selection (TS)")
+    n = int(h.get("nscr", "0"))
+    sizes = [tuple(map(int, x.split("x"))) for x in h["scr"].split(",")] if n else []
+    for k in range(n):
+        r = link.ask(f"TS {k}", "")
+        check(r == "OK", f"TS {k} is acknowledged", r)
+        cols, rows = sizes[k]
+        for cmd in (f"TW {rows - 1} {cols - 1} x", f"TB {rows - 1} 0 {cols} 50", "TC", "TL 100"):
+            r = link.ask(cmd, "")
+            check(r == "OK", f"screen {k}: '{cmd}' is acknowledged", r)
+        for cmd in (f"TW {rows} 0 x", f"TW 0 {cols} x"):
+            r = link.ask(cmd, "")
+            check(r is not None and r.startswith("ERR"), f"screen {k}: '{cmd}' is outside its {cols}x{rows} grid", r)
+    for cmd in (f"TS {n}", "TS 9", "TS -1", "TS x", "TS", "TS 0 1"):
+        r = link.ask(cmd, "")
+        check(r is not None and r.startswith("ERR"), f"'{cmd}' gives ERR ({n} screen(s))", r)
+    if n:
+        r = link.ask("TS 0", "")
+        check(r == "OK", "back to screen 0", r)
+    r = link.ask("TN 0 Main", "")
+    check(r == "OK", "TN does not depend on the selected screen", r)
 
 
 def test_sounds(link, h):
@@ -463,6 +504,29 @@ def test_reconfigure(link, h0):
             blob = read_descriptor(link)
             check(blob == renamed and D.parse(blob)["name"] == "Renamed Pad 2", "v2.1: CR returns the new name")
             check(h.get("id") == h0.get("id"), "v2.1: the id is unchanged by a rename")
+
+    # v2.2: two screens (an OLED 128x64 at 0x3C and an OLED 128x32 at 0x3D, both on pins 2 and 3).
+    dual = D.build(name="Dual Rig", role=2, grid=(0, 0), keys=None, encoders=[(4, 5, 6, 0)],
+                   screens=[(1, 0x3C, 2, 3), (2, 0x3D, 2, 3)], buzzer=(21, 3))
+    r = write_descriptor(link, dual)
+    check(r == "OK", "v2.2: a descriptor with two screens is accepted", r)
+    r = reconnect(link)
+    if check(r is not None, "v2.2: the board comes back"):
+        h = hello_fields(r)
+        check((h.get("nscr"), h.get("scr"), h.get("cols"), h.get("rows")) == ("2", "16x8,16x4", "16", "8"),
+              "v2.2: nscr=2 scr=16x8,16x4 and cols/rows of screen 0", f"{h.get('nscr')} {h.get('scr')} {h.get('cols')}x{h.get('rows')}")
+        check(h.get("boot") == "1", "v2.2: boot=1", h.get("boot"))
+        check(read_descriptor(link) == dual, "v2.2: CR reads back both screen tags")
+        test_screen_select(link, h)
+        r = link.ask("TS 1", "")
+        check(r == "OK", "v2.2: TS 1 selects the second screen", r)
+        r = link.ask("TW 4 0 x", "")
+        check(r is not None and r.startswith("ERR"), "v2.2: row 4 does not exist on the 128x32 screen (screen 1)", r)
+        r = link.ask("TW 7 0 x", "")
+        check(r is not None and r.startswith("ERR"), "v2.2: ... and row 7 neither", r)
+        r = link.ask("TS 0", "")
+        r = link.ask("TW 7 0 x", "")
+        check(r == "OK", "v2.2: row 7 exists on screen 0", r)
 
     # Restore.
     if was_factory:

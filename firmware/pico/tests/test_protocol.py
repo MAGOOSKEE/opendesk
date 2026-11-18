@@ -28,6 +28,7 @@ EVENT = re.compile(r"^(K \d+ [01]|R \d+ -?\d+|A \d+ \d+)$")  # `P n` is both an 
 
 passed = 0
 failed = []
+MOCK = None   # the software model when run with --mock (it exposes what was drawn on each screen)
 
 
 def check(cond, what, detail=""):
@@ -165,6 +166,12 @@ def test_descriptor_read(link, h):
     check(d["name"].replace(" ", "_") == h["name"], "descriptor name equals hello name", f"{d['name']!r} {h['name']}")
     check(h.get("sounds") == ("1" if d["buzzer"] else None), "hello says sounds=1 exactly when a buzzer is configured",
           f"{h.get('sounds')} {d['buzzer']}")
+    n_known = len([x for x in d["screens"] if x and str(x[0]) in h.get("screens", "").split(",")][:4])
+    check(h.get("nscr") == str(n_known), "hello nscr equals the number of screens in the descriptor (known kinds, at most 4)",
+          f"{h.get('nscr')} vs {n_known}")
+    check(("scr" in h) == (n_known > 0) and (n_known == 0 or h["scr"].split(",")[0] == f"{h['cols']}x{h['rows']}"),
+          "hello scr lists the screens and its first entry equals cols x rows", f"{h.get('scr')} {h.get('cols')}x{h.get('rows')}")
+    check(n_known == 0 or len(h["scr"].split(",")) == n_known, "hello scr has one entry per screen", h.get("scr"))
     shown = d["screen"] is not None and d["screen"][0] in (1, 2, 3, 4, 5, 6, 7, 8) and str(d["screen"][0]) in h.get("screens", "").split(",")
     check(h.get("boot") == ("1" if shown else None), "hello says boot=1 exactly when a screen is configured",
           f"{h.get('boot')} {d['screen']}")
@@ -288,7 +295,18 @@ def test_errors(link, h):
     nokeys1 = D.build(name="NoKeys1", role=1, grid=(0, 0), keys=None, encoders=[(9, 10, 14, 0)])
     nokeys3 = D.build(name="NoKeys3", role=3, grid=(0, 0), keys=None, encoders=[(9, 10, 14, 0)])
     nokeysE = D.build(name="NoKeysE", role=2, grid=(0, 0), keys=None)
-    for name, blob in [("duplicate pin", dup), ("no keys on a deck (role 1)", nokeys1),
+    # v2.2: two screens
+    oled_a, oled_b = (1, 0x3C, 4, 5), (1, 0x3D, 4, 5)
+    same_addr = D.build(name="SameAddr", keys=("direct", [14, 15]), screens=[oled_a, (2, 0x3C, 4, 5)])
+    two_pairs = D.build(name="TwoPairs", keys=("direct", [14, 15]), screens=[oled_a, (1, 0x3D, 8, 9)])
+    par = (5, 16, 2, 6, 7, 8, 9, 10, 11)
+    par_clash = D.build(name="ParClash", keys=("direct", [14, 15]), screens=[par, (5, 20, 4, 6, 7, 8, 9, 10, 12)])
+    i2c_key = D.build(name="I2cKey", keys=("direct", [14, 5]), screens=[oled_a, (1, 0x3D, 2, 3)])
+    for name, blob in [("two screens at the same I2C address on one bus", same_addr),
+                       ("two screens on one I2C block but different pin pairs", two_pairs),
+                       ("two parallel LCDs sharing a pin", par_clash),
+                       ("a second screen on a pin a key uses", i2c_key),
+                       ("duplicate pin", dup), ("no keys on a deck (role 1)", nokeys1),
                        ("no keys on a deck + media display (role 3)", nokeys3),
                        ("no keys and no encoder on a media display", nokeysE), ("a pin that does not exist", illegal), ("9 pages", badpage),
                        ("more actions than slots", toomany), ("a slider on a digital pin", adc),
@@ -320,6 +338,18 @@ def test_screen_commands(link, h):
         for cmd in (f"TW {rows} 0 x", f"TW 0 {cols} x", "TW 0 x y", "TB 0 0 4", "TL x"):
             r = link.ask(cmd, "")
             check(r is not None and r.startswith("ERR"), f"'{cmd}' gives ERR", r)
+    nscr = int(h.get("nscr", "1" if rows else "0"))
+    if nscr == 0:
+        r = link.ask("TS 0", "")
+        check(r is not None and r.startswith("ERR"), "TS 0 without a screen gives ERR", r)
+    else:
+        for n in range(nscr):
+            r = link.ask(f"TS {n}", "")
+            check(r == "OK", f"TS {n} selects screen {n}", r)
+        for cmd in (f"TS {nscr}", "TS 9", "TS x", "TS", "TS -1"):
+            r = link.ask(cmd, "")
+            check(r is not None and r.startswith("ERR"), f"'{cmd}' gives ERR", r)
+        link.ask("TS 0", "")
     r = link.ask("TN 0 Main", "")
     check(r == "OK", "TN names page 0", r)
     r = link.ask(f"TN {h['pages']} Nope", "")
@@ -458,6 +488,39 @@ def test_reconfigure(link, h0):
             check(r == f"P {n}", f"PS {n} works with 3 pages", r)
         link.ask("PS 0", "P ")
 
+    # Fourth stage (v2.2): two screens, an SSD1306 on I2C0 (GP4/GP5) and a 20x4 PCF8574 LCD at the same address 0x3C on I2C1
+    # (GP2/GP3), on a keyless media display. Nothing needs to be attached.
+    two = D.build(name="Two Screens", role=2, grid=(0, 0), keys=None, encoders=[(9, 10, 14, 0)],
+                  screens=[(1, 0x3C, 4, 5), (4, 0x3C, 20, 4, 2, 3)])
+    r = write_descriptor(link, two)
+    check(r == "OK", "a descriptor with two screens (same address on different I2C buses) is accepted", r)
+    r = reconnect(link)
+    if check(r is not None, "the board comes back with two screens"):
+        h = hello_fields(r)
+        check((h.get("nscr"), h.get("scr"), h.get("cols"), h.get("rows"), h.get("boot")) == ("2", "16x8,20x4", "16", "8", "1"),
+              "nscr=2 scr=16x8,20x4 cols=16 rows=8 boot=1", f"{h.get('nscr')} {h.get('scr')} {h.get('cols')} {h.get('rows')} {h.get('boot')}")
+        check(read_descriptor(link) == two, "CR reads back the two screen descriptor")
+        # screen 0 is selected after a reboot: 16x8 accepts column 15 and row 7, refuses column 19
+        for cmd, want in [("TW 7 15 a", "OK"), ("TW 3 19 b", "ERR"), ("TS 1", "OK"), ("TW 3 19 c", "OK"), ("TW 7 0 d", "ERR"),
+                          ("TB 3 0 20 100", "OK"), ("TL 100", "OK"), ("TC", "OK"), ("TS 2", "ERR"), ("TS 0", "OK"), ("TW 7 0 e", "OK")]:
+            r = link.ask(cmd, "")
+            check(r is not None and r.startswith(want), f"'{cmd}' answers {want}", r)
+        link.ask("TS 1", "")
+        link.ask("TW 3 19 c", "")
+        link.ask("TS 0", "")
+        link.ask("TW 0 0 zero", "")
+        link.ask("TS 1", "")
+        link.ask("TW 1 0 one", "")
+        if MOCK is not None:   # the model keeps what was drawn on each screen
+            c = MOCK.cells
+            check(c.get((0, 0, 0)) == "z" and c.get((1, 1, 0)) == "o" and (1, 0, 0) not in c and (0, 1, 0) not in c,
+                  "text drawn after TS lands on the selected screen only (model)", str(sorted(c)[:6]))
+            check(c.get((1, 3, 19)) == "c" and (0, 3, 19) not in c, "TW 3 19 reached screen 1 and not screen 0 (model)", str(c))
+            link.ask("TS 0", "")
+            link.ask("TC", "")
+            check((0, 0, 0) not in MOCK.cells and (1, 1, 0) in MOCK.cells, "TC clears the selected screen only (model)")
+        link.ask("TS 0", "")
+
     # Restore.
     if was_factory:
         r = link.ask("CZ", "OK", timeout=5.0)
@@ -515,8 +578,10 @@ def main():
         return selftest()
 
     if a.mock:
+        global MOCK
         from fake_device import FakeSerial
         dev = FakeSerial()
+        MOCK = dev
 
         def opener():
             dev._rx.clear()

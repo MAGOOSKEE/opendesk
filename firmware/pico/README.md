@@ -27,8 +27,20 @@ Protocol v2.1 additions (`docs/PROTOCOL-v2.md`, "v2.1 additions"):
 - **Media displays without keys**: role exactly 2, grid `0, 0`, no keys tag, at least one encoder.
 - **20x4 HD44780** (WH2004A): kinds 4 and 5 with 20 columns and 4 rows use the row addresses 0x00, 0x40, 0x14, 0x54.
 
+Protocol v2.2 addition: **up to 4 screens**. The descriptor's screen tag (9) may repeat; hello adds `nscr=<n>` and
+`scr=COLSxROWS,...`; `TS <n>` chooses the screen that `TC`/`TW`/`TB`/`TL` address (screen 0 after power up). The boot
+logo and "App not found" appear on every screen; the page indicator "screen" stays on screen 0.
+
+- I2C screens on one bus (I2C0 = pairs GP0/1, 4/5, 8/9, 12/13, 16/17, 20/21; I2C1 = GP2/3, 6/7, 10/11, 14/15, 18/19, 26/27)
+  share the bus's two pins, so they must name the **same** pin pair and **different** addresses. Two screens on different
+  buses may have the same address (for example two 0x3C OLEDs, one per bus). Screens of one bus run at 400 kHz, or at 100 kHz
+  when a PCF8574 LCD backpack is among them.
+- Parallel LCDs need six pins of their own. TFTs all use the fixed SPI0 pins GP18/GP19 (shared) plus their own CS, DC,
+  RESET and backlight pins.
+- A fifth screen tag is ignored, as is a kind this build cannot drive (it is not counted).
+
 **Status:** protocol v2.0 was flashed and tested on a real Pico (95 checks read only, 129 with `--reconfigure`,
-and action persistence over a reboot). The v2.1 additions compile and are tested on a PC only; see "Not verified
+and action persistence over a reboot). The v2.1 and v2.2 additions compile and are tested on a PC only; see "Not verified
 without hardware" in `SPEC-NOTES.md`.
 
 ## Pins
@@ -63,7 +75,7 @@ arduino-cli compile --fqbn rp2040:rp2040:rpipico:usbstack=tinyusb --output-dir b
 `usbstack=tinyusb` (Adafruit TinyUSB) is required: it gives one USB device with a HID keyboard, HID consumer control
 and CDC serial. The result is `build/pico.ino.uf2` (and `.bin`/`.elf`).
 
-Size: **113,780 bytes of the 2 MB flash** (5 %), **33,496 bytes of the 264 KB RAM** (12 %).
+Size: **114,884 bytes of the 2 MB flash** (5 %), **33,764 bytes of the 264 KB RAM** (12 %).
 
 The boot logo comes from `firmware/common/opendesk_logo.h` (generated from the brand icon). arduino-cli builds a
 copy of the sketch folder, so a `../common` include cannot work: the sketch includes its **own copy,
@@ -78,7 +90,7 @@ arduino-cli compile --fqbn rp2040:rp2040:rpipico:usbstack=tinyusb \
   --build-property "compiler.cpp.extra_flags=-DOD_NO_TFT" --output-dir build firmware/pico
 ```
 
-(12 KB smaller, 101,336 bytes, `screens=1,2,3,4,5`. Arduino's library finder cannot detect a missing library by itself, hence the switch.)
+(12 KB smaller, 102,336 bytes, `screens=1,2,3,4,5`. Arduino's library finder cannot detect a missing library by itself, hence the switch.)
 
 ## USB identity
 
@@ -156,7 +168,7 @@ what you have: a key between any pin and GND, an encoder A/B/button between thre
 ```bash
 python firmware/pico/tests/test_protocol.py --selftest   # descriptor encoder == Rust's bytes
 python firmware/pico/tests/test_protocol.py --mock       # the test script against a software model of the protocol
-python firmware/pico/tests/host/run_host_tests.py        # compiles config.h and layout.h on the PC: descriptor parser, 20x4 LCD addresses, logo bitmaps (150 checks)
+python firmware/pico/tests/host/run_host_tests.py        # compiles config.h and layout.h on the PC: descriptor parser (including several screens), 20x4 LCD addresses, logo bitmaps (187 checks)
 ```
 
 (the host tests need g++, clang++ or Visual Studio Build Tools; the CI job installs g++.)
@@ -172,9 +184,9 @@ python firmware/pico/tests/test_protocol.py COM7 --reconfigure
 
 It checks the hello line, descriptor round trip with CRC, action read/write at the reported size, `PS`/`PG`, the
 `ERR` replies for bad input (bad CRC, duplicate or illegal pins, too many actions, bad hex, 640 byte lines), and with
-`--reconfigure` writes three test descriptors (a matrix with 2 encoders, 2 sliders and fill mode LEDs on GP0/GP1/GP21; an
+`--reconfigure` writes four test descriptors (a matrix with 2 encoders, 2 sliders and fill mode LEDs on GP0/GP1/GP21; an
 OLED on GP4/GP5 with a buzzer on GP15; a keyless media display with 2 encoders, a 20x4 LCD on GP4/GP5, a buzzer with UI sounds
-on GP17 and a fill mode strip on GP22), checks them after the reboot, and puts your original descriptor back. It reconfigures
+on GP17 and a fill mode strip on GP22; two screens, an OLED on I2C0 GP4/GP5 and a 20x4 LCD at the same address 0x3C on I2C1 GP2/GP3, with `TS`), checks them after the reboot, and puts your original descriptor back. It reconfigures
 the board for a few seconds: run it only on a port you named and only when the board's attached hardware may flicker and beep.
 
 ## How it is built

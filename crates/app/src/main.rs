@@ -2073,9 +2073,9 @@ impl App {
                 let text = if d.caps.protocol < 2 {
                     "Original firmware (version 1). Update to name the deck, set up pages, encoders, sliders, screens and lights from this window. Key assignments on the board are reset to the defaults."
                 } else if !current {
-                    "OpenDesk firmware 2. A newer version adds menu sounds, light fill modes, a boot logo and screens without keys."
+                    "An older OpenDesk firmware 2. The version bundled with this app adds more than one screen, menu sounds, light fill modes, a boot logo and screens without keys."
                 } else {
-                    "OpenDesk firmware 2.1, the version bundled with this app."
+                    "The OpenDesk firmware bundled with this app."
                 };
                 b.set_fw_text(format!("{text} Installing restarts the deck and takes about ten seconds.").into());
                 b.set_fw_can(d.caps.chip_kind().is_some());

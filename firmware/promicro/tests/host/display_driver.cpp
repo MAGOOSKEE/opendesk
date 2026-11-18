@@ -12,60 +12,7 @@
 #include "../../display.h"
 #include "../../splash.h"
 
-// ---- simulated HD44780 ----
-struct Lcd {
-  int cols = 0, rows = 0;
-  uint8_t ddram[128];
-  uint8_t cgramAddr = 0;
-  bool cgMode = false, fourBit = false, haveHigh = false;
-  uint8_t high = 0, addr = 0;
-  uint8_t phys[4] = {0, 0x40, 0, 0};
-  bool seenDisplayOn = false;
-  void setGeometry(int c, int r) {
-    cols = c;
-    rows = r;
-    fourBit = haveHigh = cgMode = false;
-    memset(ddram, ' ', sizeof(ddram));
-    // Physical row start addresses of real modules (datasheet, WH2004A): they do not depend on the firmware.
-    if (r == 4 && c == 20) { phys[2] = 0x14; phys[3] = 0x54; }
-    else if (r == 4 && c == 16) { phys[2] = 0x10; phys[3] = 0x50; }
-  }
-  void exec(int rs, uint8_t v) {
-    if (!rs) {
-      if (v == 0x01) { memset(ddram, ' ', sizeof(ddram)); addr = 0; cgMode = false; }
-      else if (v == 0x02) { addr = 0; cgMode = false; }
-      else if (v == 0x0C) seenDisplayOn = true;
-      else if ((v & 0xC0) == 0x40) { cgMode = true; cgramAddr = v & 0x3F; }
-      else if (v & 0x80) { cgMode = false; addr = v & 0x7F; }
-    } else if (cgMode) {
-      cgramAddr = (cgramAddr + 1) & 0x3F;
-    } else {
-      ddram[addr & 0x7F] = v;
-      addr = (addr + 1) & 0x7F;
-    }
-  }
-  void latch(int rs, uint8_t nib) {
-    if (!fourBit) { if (nib == 2) fourBit = true; return; }  // 3,3,3 = 8 bit function sets, 2 = switch to 4 bit
-    if (!haveHigh) { high = nib; haveHigh = true; return; }
-    haveHigh = false;
-    exec(rs, (high << 4) | nib);
-  }
-  std::string row(int r) const {
-    std::string s;
-    for (int c = 0; c < cols; c++) {
-      uint8_t ch = ddram[(phys[r] + c) & 0x7F];
-      s += ch == 0 ? '#' : (char)ch;
-    }
-    return s;
-  }
-};
-
-// ---- simulated SSD1306 / SH1106 ----
-struct Oled {
-  uint8_t fb[8][132];
-  uint8_t page = 0, col = 0;
-  Oled() { memset(fb, 0, sizeof(fb)); }
-};
+#include "hw_models.h"
 
 static Lcd lcd;
 static Oled oled;
@@ -139,10 +86,10 @@ void host_twcr_write(uint8_t v) {
   }
 }
 
-static Cfg cfg;
+static Scr cfg;
 
 static void dumpOled() {
-  int h = cfg.scrRows * 8, off = (cfg.scrKind == SCR_SH1106) ? 2 : 0;
+  int h = cfg.rows * 8, off = (cfg.kind == SCR_SH1106) ? 2 : 0;
   for (int y = 0; y < h; y++) {
     std::string s;
     for (int x = 0; x < 128; x++) s += ((oled.fb[y / 8][x + off] >> (y % 8)) & 1) ? '#' : '.';
@@ -160,29 +107,29 @@ int main() {
       int kind, cols, rows;
       in >> kind >> cols >> rows;
       memset(&cfg, 0, sizeof(cfg));
-      cfg.scrKind = kind;
-      cfg.scrCols = cols;
-      cfg.scrRows = rows;
-      cfg.scrAddr = 0x27;
-      memcpy(cfg.scrPin, PAR_PINS, 6);
+      cfg.kind = kind;
+      cfg.cols = cols;
+      cfg.rows = rows;
+      cfg.addr = 0x27;
+      memcpy(cfg.pin, PAR_PINS, 6);
       lcd.setGeometry(cols, rows);
       attached = kind == SCR_LCD_PAR ? 1 : 2;
       devAddr = 0x27;
       scrBegin(cfg);
-      std::cout << (scrOk ? "begun" : "NOT begun") << (lcd.seenDisplayOn ? " display-on" : " display-off") << "\n";
+      std::cout << (cfg.ok ? "begun" : "NOT begun") << (lcd.seenDisplayOn ? " display-on" : " display-off") << "\n";
     } else if (cmd == "oled") {
       int kind;
       in >> kind;
       memset(&cfg, 0, sizeof(cfg));
-      cfg.scrKind = kind;
-      cfg.scrCols = 16;
-      cfg.scrRows = kind == SCR_SSD1306_32 ? 4 : 8;
-      cfg.scrAddr = 0x3C;
+      cfg.kind = kind;
+      cfg.cols = 16;
+      cfg.rows = kind == SCR_SSD1306_32 ? 4 : 8;
+      cfg.addr = 0x3C;
       oled = Oled();
       attached = 3;
       devAddr = 0x3C;
       scrBegin(cfg);
-      std::cout << (scrOk ? "begun" : "NOT begun") << "\n";
+      std::cout << (cfg.ok ? "begun" : "NOT begun") << "\n";
     } else if (cmd == "text") {
       int r, c;
       in >> r >> c;

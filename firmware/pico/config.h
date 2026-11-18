@@ -4,7 +4,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_NAME "pico-2.1.0"
+#define FW_NAME "pico-2.2.0"
 #define CHIP_NAME "rp2040"
 #define SLOT_SIZE 32      // bytes per stored action
 #define SLOT_COUNT 256    // stored actions (8 KB of flash, see pico.ino)
@@ -14,6 +14,7 @@
 #define MAX_ENC 4
 #define MAX_SLIDERS 4
 #define MAX_PAGES 8
+#define MAX_SCREENS 4     // v2.2: the Pico drives up to 4 screens (a fifth screen tag is ignored)
 #define NONE 0xFF
 
 // GPIOs a descriptor may use: 0-22 and 26-28 (23-25 are wired to the board's power/LED functions, 29 to VSYS sense).
@@ -91,6 +92,17 @@ static inline bool kindSupported(uint8_t kind) {
   return false;
 }
 
+// One screen (v2.2: a descriptor may have several, tag 9 repeated).
+struct Scr {
+  uint8_t kind;            // SCR_*; 0 never occurs in Cfg::scr (unknown kinds are not counted)
+  uint8_t addr;            // I2C screens
+  uint8_t cols, rows;      // text cells
+  uint8_t pin[6];          // parallel LCD: rs, en, d4..d7
+  uint8_t sda, scl, bus;   // I2C screens: pins and the I2C block (0 or 1) they belong to
+  uint16_t tftW, tftH;     // TFTs: native panel size
+  uint8_t cs, dc, rst, bl, rot;   // TFTs
+};
+
 struct Cfg {
   uint8_t role;
   uint8_t gridRows, gridCols;
@@ -113,13 +125,8 @@ struct Cfg {
   uint8_t ledFill;         // v2.1: plain LEDs light pages 0..current instead of only the current page
   uint8_t stripPin, stripCount;
   uint8_t stripFill;       // v2.1: same for the WS2812 strip
-  uint8_t scrKind;         // 0 when there is no screen (or one this firmware does not know)
-  uint8_t scrAddr;
-  uint8_t scrCols, scrRows;
-  uint8_t scrPin[6];       // parallel LCD: rs, en, d4..d7
-  uint8_t scrSda, scrScl, scrBus;   // I2C screens: pins and the I2C block (0 or 1) they belong to
-  uint16_t tftW, tftH;     // TFTs: native panel size
-  uint8_t tftCs, tftDc, tftRst, tftBl, tftRot;
+  uint8_t nScr;            // screens this firmware drives (0..MAX_SCREENS), in descriptor order; screen 0 is the first
+  Scr scr[MAX_SCREENS];
   uint8_t buzPin, buzFlags;  // flags: bit0 click on page change, bit1 UI sounds (BS)
   char name[21];
 };
@@ -170,13 +177,13 @@ static int i2cBus(uint8_t sda, uint8_t scl) {
 }
 
 // Reads the I2C pins of a screen (`p` points at sda, scl). 0xFF 0xFF means the board's default Wire pins.
-static const char *i2cPins(Cfg &c, uint8_t sda, uint8_t scl) {
+static const char *i2cPins(Scr &c, uint8_t sda, uint8_t scl) {
   if (sda == NONE && scl == NONE) { sda = DEFAULT_SDA; scl = DEFAULT_SCL; }
   int bus = i2cBus(sda, scl);
   if (bus < 0) return "i2c pins";
-  c.scrSda = sda;
-  c.scrScl = scl;
-  c.scrBus = bus;
+  c.sda = sda;
+  c.scl = scl;
+  c.bus = bus;
   return NULL;
 }
 
@@ -187,7 +194,6 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
   c.role = 1;
   c.pages = 1;
   c.stripPin = c.buzPin = NONE;
-  c.tftCs = c.tftDc = c.tftRst = c.tftBl = NONE;
   for (uint8_t i = 0; i < MAX_ENC; i++) c.encBtn[i] = NONE;
   strcpy(c.name, "OpenDesk");
 
@@ -289,54 +295,53 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
         }
         break;
       }
-      case 9: {  // screen
+      case 9: {  // screen; may repeat (v2.2): screen 0, 1, ... in the order they appear
         haveScreenTag = true;
-        c.scrKind = SCR_NONE;
         if (n < 1) break;
         uint8_t kind = v[0];
         const uint8_t *p = v + 1;
         uint8_t pn = n - 1;
-        if (!kindSupported(kind)) break;  // unknown, or its library is not compiled in: ignored, not advertised
+        if (!kindSupported(kind)) break;  // unknown, or its library is not compiled in: ignored, not counted
+        Scr t;
+        memset(&t, 0, sizeof(t));
+        t.kind = kind;
         if (kind >= SCR_SSD1306_64 && kind <= SCR_SH1106) {
           if (pn < 3) return "screen";
           if (p[0] < 0x08 || p[0] > 0x77) return "addr";
-          TRY(i2cPins(c, p[1], p[2]));
-          c.scrKind = kind;
-          c.scrAddr = p[0];
-          c.scrCols = 16;
-          c.scrRows = (kind == SCR_SSD1306_32) ? 4 : 8;
+          TRY(i2cPins(t, p[1], p[2]));
+          t.addr = p[0];
+          t.cols = 16;
+          t.rows = (kind == SCR_SSD1306_32) ? 4 : 8;
         } else if (kind == SCR_LCD_I2C) {
           if (pn < 5) return "screen";
           if (p[0] < 0x08 || p[0] > 0x77) return "addr";
           if (p[1] < 8 || p[1] > 40 || p[2] < 1 || p[2] > 4) return "lcd size";
-          TRY(i2cPins(c, p[3], p[4]));
-          c.scrKind = kind;
-          c.scrAddr = p[0];
-          c.scrCols = p[1];
-          c.scrRows = p[2];
+          TRY(i2cPins(t, p[3], p[4]));
+          t.addr = p[0];
+          t.cols = p[1];
+          t.rows = p[2];
         } else if (kind == SCR_LCD_PAR) {
           if (pn < 8) return "screen";
           if (p[0] < 8 || p[0] > 40 || p[1] < 1 || p[1] > 4) return "lcd size";
-          c.scrKind = kind;
-          c.scrCols = p[0];
-          c.scrRows = p[1];
-          memcpy(c.scrPin, p + 2, 6);
+          t.cols = p[0];
+          t.rows = p[1];
+          memcpy(t.pin, p + 2, 6);
         } else {  // TFTs: width16, height16, cs, dc, rst, backlight, rotation
           if (pn < 9) return "screen";
           uint16_t w = p[0] | (p[1] << 8), h = p[2] | (p[3] << 8);
           if (w < 64 || h < 64 || w > 480 || h > 480) return "tft size";
-          c.tftW = w;
-          c.tftH = h;
-          c.tftCs = p[4];
-          c.tftDc = p[5];
-          c.tftRst = p[6];
-          c.tftBl = p[7];
-          c.tftRot = p[8] & 3;
-          uint16_t cw = (c.tftRot & 1) ? h : w, ch = (c.tftRot & 1) ? w : h;  // size after rotation
-          c.scrKind = kind;
-          c.scrCols = cw / 8 > 60 ? 60 : cw / 8;
-          c.scrRows = ch / 8 > 60 ? 60 : ch / 8;
+          t.tftW = w;
+          t.tftH = h;
+          t.cs = p[4];
+          t.dc = p[5];
+          t.rst = p[6];
+          t.bl = p[7];
+          t.rot = p[8] & 3;
+          uint16_t cw = (t.rot & 1) ? h : w, ch = (t.rot & 1) ? w : h;  // size after rotation
+          t.cols = cw / 8 > 60 ? 60 : cw / 8;
+          t.rows = ch / 8 > 60 ? 60 : ch / 8;
         }
+        if (c.nScr < MAX_SCREENS) c.scr[c.nScr++] = t;   // no room for another: ignored, as the spec asks
         break;
       }
       case 10:  // buzzer
@@ -367,7 +372,7 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
   if ((uint16_t)c.pages * inputsPerPage(c) > SLOT_COUNT) return "slots";
   if (c.indicator == IND_SCREEN) {
     if (!haveScreenTag) return "no screen";
-    if (c.scrKind == SCR_NONE) c.indicator = IND_NONE;  // screen kind we cannot drive
+    if (c.nScr == 0) c.indicator = IND_NONE;  // no screen kind we can drive
   }
 
   // Pins: all legal, none twice.
@@ -392,22 +397,42 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
     if (c.stripPin == NONE) return "strip";
     TRY(claim(used, c.stripPin));
   }
-  if (c.scrKind >= SCR_SSD1306_64 && c.scrKind <= SCR_LCD_I2C) {
-    TRY(claim(used, c.scrSda));
-    TRY(claim(used, c.scrScl));
-  } else if (c.scrKind == SCR_LCD_PAR) {
-    for (uint8_t k = 0; k < 6; k++) {
-      if (c.scrPin[k] == NONE) return "lcd pin";
-      TRY(claim(used, c.scrPin[k]));
+  // Screens (v2.2). I2C screens of one bus (I2C0 or I2C1) share its two pins, so they must name the same pair and
+  // different addresses; screens on different buses may even share an address. Parallel LCDs and TFTs need pins of
+  // their own. All TFTs share the fixed SPI0 SCK/MOSI pins (claimed once), each needs its own CS, DC, RESET, backlight.
+  bool spiClaimed = false;
+  for (uint8_t s = 0; s < c.nScr; s++) {
+    const Scr &t = c.scr[s];
+    if (t.kind >= SCR_SSD1306_64 && t.kind <= SCR_LCD_I2C) {
+      bool busUsed = false;
+      for (uint8_t j = 0; j < s; j++) {
+        const Scr &o = c.scr[j];
+        if (o.kind < SCR_SSD1306_64 || o.kind > SCR_LCD_I2C || o.bus != t.bus) continue;
+        if (o.sda != t.sda || o.scl != t.scl) return "i2c bus";   // one bus has one pair of pins
+        if (o.addr == t.addr) return "i2c addr";
+        busUsed = true;
+      }
+      if (!busUsed) {
+        TRY(claim(used, t.sda));
+        TRY(claim(used, t.scl));
+      }
+    } else if (t.kind == SCR_LCD_PAR) {
+      for (uint8_t k = 0; k < 6; k++) {
+        if (t.pin[k] == NONE) return "lcd pin";
+        TRY(claim(used, t.pin[k]));
+      }
+    } else if (t.kind >= SCR_ST7789 && t.kind <= SCR_ST7735) {
+      if (t.cs == NONE || t.dc == NONE) return "tft pin";
+      if (!spiClaimed) {
+        TRY(claim(used, SPI_SCK_PIN));
+        TRY(claim(used, SPI_MOSI_PIN));
+        spiClaimed = true;
+      }
+      TRY(claim(used, t.cs));
+      TRY(claim(used, t.dc));
+      TRY(claim(used, t.rst));
+      TRY(claim(used, t.bl));
     }
-  } else if (c.scrKind >= SCR_ST7789 && c.scrKind <= SCR_ST7735) {
-    if (c.tftCs == NONE || c.tftDc == NONE) return "tft pin";
-    TRY(claim(used, SPI_SCK_PIN));
-    TRY(claim(used, SPI_MOSI_PIN));
-    TRY(claim(used, c.tftCs));
-    TRY(claim(used, c.tftDc));
-    TRY(claim(used, c.tftRst));
-    TRY(claim(used, c.tftBl));
   }
   TRY(claim(used, c.buzPin));
   return NULL;

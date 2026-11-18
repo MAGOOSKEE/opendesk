@@ -1,6 +1,6 @@
 # Notes on `docs/PROTOCOL-v2.md` from the Pro Micro firmware
 
-(Items 1-25: protocol v2.0. Items 26-41 and the section before "Not verified": the v2.1 additions.)
+(Items 1-25: protocol v2.0. Items 26-41: the v2.1 additions. Items 42-49: v2.2, more than one screen.)
 
 Deviations, interpretations and open questions found while implementing the spec for the ATmega32U4
 (28 KB flash, 2.5 KB RAM, 1 KB EEPROM). Nothing in the spec file was changed. Items 1-3 deserve a decision.
@@ -177,6 +177,77 @@ firmware job already runs the host tests and compiles the folder).
 - The 16 column grid of the OLEDs cannot show the 17 character `Start OpenDesk on`; allow the two line variant (37).
 - A 64 pixel OLED has no room for text under a 64x64 logo; the spec's "when there is room" may as well say "never on OLED".
 
+## v2.2 additions: more than one screen (firmware `promicro-2.2.0`)
+
+Flash **25,436 of 28,672 bytes (88 %)**, static RAM **1,030 of 2,560 bytes (40 %)**: +1,200 B flash and +14 B RAM over
+v2.1 (24,236 / 1,016), 3,236 B of flash left. Compiles with `-Wall` without warnings from this code.
+
+How: `Cfg` now holds `Scr scr[2]` (kind, address, size, parallel pins and the little state each screen keeps: answered
+at boot, backlight, logo/message/normal mode) instead of one set of fields; the drivers in `display.h` and `splash.h`
+take a `Scr &`, so there is one copy of the code and no swapping. `TS` only sets which entry TC/TW/TB/TL use.
+
+### Validation rules the firmware enforces (mirror these in `descriptor.rs`)
+
+1. **Count.** At most **2** screens. Only kinds the firmware can drive count (1 SSD1306 128x64, 2 SSD1306 128x32,
+   3 SH1106, 4 HD44780 I2C, 5 HD44780 parallel). Kinds 6-9 (TFTs, custom) are skipped and **not counted**, as the spec
+   says, so a TFT before an OLED leaves the OLED as screen 0. A third drivable screen is **ignored, not refused** (the
+   spec: "has no room for another... ignores that tag"); `nscr=2` in the hello then tells the app. A third tag is still
+   checked like any other first, so a malformed one is an error. The wizard should refuse more than 2 for this chip.
+2. **I2C addresses.** All I2C screens (kinds 1-4) share the one bus on pins 2 (SDA) and 3 (SCL), so two of them on the
+   same address are `ERR dup addr`, whatever their kinds (an OLED and an LCD backpack at 0x3C clash too). Address range
+   0x08-0x77 as before (`ERR addr`).
+3. **Pins.** Pins 2 and 3 are claimed **once** when there is at least one I2C screen (so two I2C screens do not clash
+   with each other); keys, encoders, LEDs and so on on 2 or 3 are `ERR dup pin`. A parallel LCD claims its six pins
+   (rs, en, d4..d7); each must be a legal pin (`ERR pin`), not `0xFF` (`ERR lcd pin`) and not used by anything else,
+   including the other screen's pins and pins 2 and 3 when an I2C screen is present (`ERR dup pin`). Two parallel LCDs
+   are therefore possible when 12 pins are free.
+4. **Per screen**, unchanged: LCD 8-40 columns and 1-4 rows (`ERR lcd size`), short parameter lists (`ERR screen`).
+5. **Page indicator 3 (screen)** is screen 0 only. It is `ERR no screen` when the descriptor has no screen tag at all
+   and falls back to "none" when there is a tag but nothing drivable.
+6. The `sda`/`scl` parameters are still ignored (fixed pins).
+
+### Interpretations (implemented, please confirm)
+
+42. **Hello.** `nscr=<n>` is sent always (`nscr=0` without a screen); `scr=COLSxROWS,...` only when n >= 1. `cols` and
+    `rows` are screen 0's (0 and 0 without one). `boot=1` as before whenever there is a screen. A one screen descriptor
+    behaves as before, with these two extra tokens at the end of the hello line.
+43. **`TS <n>`**: `OK` and the selection is kept until the next `TS`; `ERR range` for a missing screen, a non number, no
+    argument or extra arguments. With no screen at all even `TS 0` is `ERR range` (there is no screen 0). The selection
+    is a RAM variable: 0 after power up and after `CC`/`CZ` (they reboot). `TN`, `BZ`, `BS`, `PS` do not use it.
+44. **Per screen rules.** `TW`/`TB` range checks use the selected screen's grid. `TC` clears the selected screen only.
+    `TL` sets the selected screen's contrast or backlight; the LED strip brightness follows `TL` only while screen 0 is
+    selected (the strip belongs to screen 0).
+45. **Role 1 ownership.** "The firmware owns the screen until the host sends TC" now concerns screen 0, the only screen
+    that can show the page indicator. `TC`/`TW`/`TB` on screen 1 never change that, and on screen 1 (nothing of the
+    firmware's own is drawn there) they always draw. A page change with screen 1 selected still redraws the indicator
+    on screen 0 and leaves screen 1 alone.
+46. **Logo and message per screen.** Each screen has its own mode. Both logos go up at power up, both leave after the same
+    2 s (one timer), both show the message and both drop it when DTR is high; the role bit 2 rule (message again after
+    3 s without DTR) applies to each. A host that draws on one screen (`TC`/`TW`/`TB` with that screen selected) cuts only
+    that screen's logo or message short; the other keeps its own until its time is up or DTR goes high.
+47. **Screens that do not answer.** A screen that does not acknowledge at boot is dark for the session (its drawing
+    calls do nothing) but still counts: the hello, `TS` and the range checks follow the descriptor, not what answered.
+48. **I2C speed.** OLEDs run at 400 kHz and the PCF8574 backpack at 100 kHz; the speed is set before every screen
+    operation, so an OLED and an LCD can share the bus. Each operation on the slower device takes as long as before.
+49. **Draw cost** (computed, not measured): two screens double the boot drawing (about 40 ms for an OLED logo plus an LCD
+    clear and text) and a page change redraws screen 0 only. Key scanning pauses for that time, as in v2.1.
+
+### What was added to the tests
+
+`tests/host/firmware_driver.cpp` compiles the **whole sketch** (`promicro.ino`) for the PC against simulated hardware (a
+serial port with DTR, EEPROM kept in a file across the sketch's own reboots, pins, a fake clock, OLEDs and HD44780
+backpacks on I2C addresses) and `run_host_tests.py` drives it: hello tokens, `TS`, drawing isolation between two screens,
+logo and message on every screen, the role 1 and role 2 message rules, the page indicator on screen 0 only, a one screen
+descriptor, and (for the first time through the real sketch) LED fill, the strip flag, the boot sound, `BS` and a keyless
+media display's key events. Two guards were needed in the sketch for this: `#ifdef __AVR__` around the early watchdog
+function and around the WS2812 assembly. The PC build was compiled with MSVC only (no g++ on this machine).
+
+### Proposals for the spec (not edited)
+
+- Say that a firmware may ignore a screen beyond its limit (as written) but that the wizard should not offer it.
+- Say that `TS` on a device without screens is `ERR`, and that the choice is per power up.
+- Say whether a host's first drawing on one screen may end the boot logo of the others (the firmware: it does not).
+
 ## Not verified without hardware
 
 Compiled and unit tested on a PC only (see below); never run on a board. Specifically unverified:
@@ -187,6 +258,8 @@ Compiled and unit tested on a PC only (see below); never run on a board. Specifi
   starting the sketch after a watchdog reset (true for the SparkFun Pro Micro and Arduino Leonardo bootloaders).
 - EEPROM timing (a full `Z` or a 192 byte `CC` is a few hundred milliseconds), first boot id generation, v1
   conversion.
+- v2.2: two I2C devices on one bus on real hardware (pull ups, address jumpers, an OLED and a PCF8574 backpack sharing
+  the bus at different speeds), and the time two screens take at boot.
 - v2.1: the whole screen side (boot logo and message on real OLEDs and LCDs, 20x4 row addresses on a real WH2004A, the
   cost of a redraw), the buzzer (tone() and the Timer1/Timer3 PWM on a real piezo, how quiet the confirm note is, the
   length of the 4 and 6 ms notes under load), WS2812 fill mode on a strip, and a zero key media display with real

@@ -1,4 +1,4 @@
-# OpenDesk firmware for the Pro Micro (protocol v2.1)
+# OpenDesk firmware for the Pro Micro (protocol v2.2)
 
 One generic firmware for Pro Micro / Leonardo style boards (ATmega32U4). You flash it once; the pins, key layout,
 encoders, sliders, pages, screen and buzzer are then written from the OpenDesk setup wizard as a *device
@@ -26,6 +26,14 @@ Added in protocol v2.1 (firmware `promicro-2.1.0`):
   when a screen is configured.
 - **20x4 HD44780** with the right row addresses (0x00, 0x40, 0x14, 0x54).
 
+Added in protocol v2.2 (firmware `promicro-2.2.0`):
+
+- **Two screens**: the screen tag may repeat (at most 2 here). I2C screens share pins 2 and 3 and need different
+  addresses (two OLEDs at 0x3C and 0x3D, or an OLED and a 20x4 LCD backpack); a parallel LCD needs its own six pins.
+  `TS <n>` chooses the screen that `TC`, `TW`, `TB` and `TL` address (screen 0 after power up). The boot logo and the
+  "App not found" message appear on every screen; the page indicator stays on screen 0. Hello adds `nscr=` and
+  `scr=16x8,20x4`.
+
 Pins a descriptor may use: 0-10, 14, 15, 16 and A0-A3 (18-21). Sliders need A0-A3. I2C screens always use the
 board's fixed I2C pins, 2 (SDA) and 3 (SCL), so nothing else may use those two.
 
@@ -49,7 +57,7 @@ arduino-cli compile --fqbn arduino:avr:leonardo \
 The USB ids (`1B4F:9206`) and product name `OpenDesk` are how the desktop app recognises the board.
 In PowerShell write the last property as `--build-property "build.usb_product=\"OpenDesk\""`.
 
-Size on the Pro Micro: 24.2 KB of the 28 KB flash (84 %) and about 1 KB of the 2.5 KB RAM, which leaves room for
+Size on the Pro Micro: 25.4 KB of the 28 KB flash (88 %) and about 1 KB of the 2.5 KB RAM, which leaves room for
 the stack. No external screen library is used: the OLED and LCD drivers, the 5x7 font and the WS2812 driver are
 in this folder (`display.h`, `font.h`, `ws2812.h`).
 
@@ -119,4 +127,4 @@ python firmware/promicro/tests/host/run_host_tests.py        # compiles the firm
 | `splash.h`, `opendesk_logo.h` | boot logo and "App not found" screens, the logo bitmap (copy of `firmware/common/`) |
 | `sounds.h` | non blocking buzzer sequencer (`BS`, `BZ`, page click) |
 | `tests/` | serial test script, descriptor encoder, software model |
-| `tests/host/` | PC tests of the firmware's own code: descriptor parser, sound sequencer on a fake clock, screen drivers against a simulated HD44780 and SSD1306 (16x2, 20x4, 16x4) |
+| `tests/host/` | PC tests: descriptor parser, sound sequencer on a fake clock, screen drivers against a simulated HD44780 and SSD1306 (16x2, 20x4, 16x4), and the **whole sketch** (`firmware_driver.cpp`) running against simulated serial, EEPROM, pins, clock and up to two I2C screens |

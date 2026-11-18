@@ -66,9 +66,14 @@ int main() {
       printf("ERR %s\n", why);
       continue;
     }
-    printf("OK name=%s role=%u keys=%u grid=%ux%u matrix=%u diode=%u nGrid=%u nX=%u enc=%u sl=%u pages=%u ind=%u scr=%u:%u:%ux%u buz=%u i2c=%u/%u/%u tft=%ux%u/%u ledlow=%u ledfill=%u stripfill=%u buzf=%u\n",
+    // scr=, i2c= and tft= describe screen 0 (zeros when there is none); nscr= and scrs= list every screen
+    const Scr &s0 = c.scr[0];
+    printf("OK name=%s role=%u keys=%u grid=%ux%u matrix=%u diode=%u nGrid=%u nX=%u enc=%u sl=%u pages=%u ind=%u scr=%u:%u:%ux%u buz=%u i2c=%u/%u/%u tft=%ux%u/%u ledlow=%u ledfill=%u stripfill=%u buzf=%u nscr=%u scrs=",
            c.name, c.role, c.nKeys, c.gridRows, c.gridCols, c.matrix, c.diode, c.nGrid, c.nX, c.nEnc, c.nSl, c.pages,
-           c.indicator, c.scrKind, c.scrAddr, c.scrCols, c.scrRows, c.buzPin, c.scrBus, c.scrSda, c.scrScl, c.tftW, c.tftH, c.tftRot,
-           c.ledLow, c.ledFill, c.stripFill, c.buzFlags);
+           c.indicator, s0.kind, s0.addr, s0.cols, s0.rows, c.buzPin, s0.bus, s0.sda, s0.scl, s0.tftW, s0.tftH, s0.rot,
+           c.ledLow, c.ledFill, c.stripFill, c.buzFlags, c.nScr);
+    for (uint8_t i = 0; i < c.nScr; i++)
+      printf("%s%u:%u:%ux%u:%u/%u/%u", i ? ";" : "", c.scr[i].kind, c.scr[i].addr, c.scr[i].cols, c.scr[i].rows, c.scr[i].bus, c.scr[i].sda, c.scr[i].scl);
+    printf("\n");
   }
 }

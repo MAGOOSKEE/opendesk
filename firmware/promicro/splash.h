@@ -19,35 +19,35 @@ static const uint8_t PROGMEM WARN_SIGN[32] = {
 };
 
 // Centres a flash string in text row `row`, inside the columns from .. from+width-1 (clipped to the screen).
-static void centerP(const Cfg &cfg, uint8_t row, const char *s, uint8_t from, uint8_t width) {
+static void centerP(Scr &cfg, uint8_t row, const char *s, uint8_t from, uint8_t width) {
   char t[41];
-  if (from >= cfg.scrCols) return;
-  if (width > cfg.scrCols - from) width = cfg.scrCols - from;
+  if (from >= cfg.cols) return;
+  if (width > cfg.cols - from) width = cfg.cols - from;
   uint8_t n = strlen_P(s);
   if (n > width) n = width;
   memcpy_P(t, s, n);
   scrText(cfg, row, from + (width - n) / 2, t, n);
 }
 
-static void splashLogo(const Cfg &cfg) {
+static void splashLogo(Scr &cfg) {
   scrClear(cfg);
-  if (!scrOk) return;
-  if (cfg.scrKind <= SCR_SH1106) {
-    bool small = cfg.scrKind == SCR_SSD1306_32;  // 32x32 on a 32 pixel high screen, else 64x64; no room for text
+  if (!cfg.ok) return;
+  if (cfg.kind <= SCR_SH1106) {
+    bool small = cfg.kind == SCR_SSD1306_32;  // 32x32 on a 32 pixel high screen, else 64x64; no room for text
     scrBitmap(cfg, small ? OD_LOGO_32 : OD_LOGO_64, small ? 32 : 64, small ? 32 : 64, small ? 48 : 32, 0);
   } else {
     centerP(cfg, 0, S_OPEN, 0, 255);
-    if (cfg.scrRows > 1) centerP(cfg, 1, S_FW, 0, 255);
+    if (cfg.rows > 1) centerP(cfg, 1, S_FW, 0, 255);
   }
 }
 
-static void splashNotFound(const Cfg &cfg) {
+static void splashNotFound(Scr &cfg) {
   scrClear(cfg);
-  if (!scrOk) return;
-  bool wide = cfg.scrCols >= 17;
+  if (!cfg.ok) return;
+  bool wide = cfg.cols >= 17;
   const char *start = wide ? S_START_A : S_START_B, *your = wide ? S_YOUR_A : S_YOUR_B;
-  if (cfg.scrKind <= SCR_SH1106) {
-    if (cfg.scrRows >= 8) {   // 128x64: sign on top, four lines below
+  if (cfg.kind <= SCR_SH1106) {
+    if (cfg.rows >= 8) {   // 128x64: sign on top, four lines below
       scrBitmap(cfg, WARN_SIGN, 16, 16, 56, 0);
       centerP(cfg, 3, S_OPEN, 0, 255); centerP(cfg, 4, S_NOAPP, 0, 255); centerP(cfg, 5, start, 0, 255); centerP(cfg, 6, your, 0, 255);
     } else {                  // 128x32: sign top left, two lines beside it, two below
@@ -55,11 +55,11 @@ static void splashNotFound(const Cfg &cfg) {
       centerP(cfg, 0, S_OPEN, 3, 13); centerP(cfg, 1, S_NOAPP, 3, 13);
       centerP(cfg, 2, start, 0, 255); centerP(cfg, 3, your, 0, 255);
     }
-  } else if (cfg.scrRows == 1) {
+  } else if (cfg.rows == 1) {
     centerP(cfg, 0, S_NOAPP, 0, 255);
   } else {
     centerP(cfg, 0, S_OPEN, 0, 255); centerP(cfg, 1, S_NOAPP, 0, 255);
-    if (cfg.scrRows >= 4) { centerP(cfg, 2, start, 0, 255); centerP(cfg, 3, your, 0, 255); }
+    if (cfg.rows >= 4) { centerP(cfg, 2, start, 0, 255); centerP(cfg, 3, your, 0, 255); }
   }
 }
 

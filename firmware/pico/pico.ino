@@ -241,20 +241,21 @@ static void bootConfig() {
 
 // ---- screen as page indicator ----
 
-static bool autoDraw() { return (cfg.role & 1) && cfg.indicator == IND_SCREEN && cfg.scrKind != SCR_NONE; }
+// The page indicator "screen" lives on screen 0 only (v2.2).
+static bool autoDraw() { return (cfg.role & 1) && cfg.indicator == IND_SCREEN && cfg.nScr > 0; }
 
 static void drawPage() {
   char t[41];
-  uint8_t cols = cfg.scrCols > 40 ? 40 : cfg.scrCols;
+  uint8_t cols = cfg.scr[0].cols > 40 ? 40 : cfg.scr[0].cols;
   memset(t, ' ', cols);
   memcpy(t, "PAGE ", 5);
   t[5] = '1' + page;
   t[6] = '/';
   t[7] = '0' + cfg.pages;
-  dqText(0, 0, t, cols);
+  dqText(0, 0, 0, t, cols);
   memset(t, ' ', cols);
   for (uint8_t k = 0; k < NAME_LEN && k < cols && pageName[page][k]; k++) t[k] = pageName[page][k];
-  dqText(1, 0, t, cols);
+  dqText(0, 1, 0, t, cols);
 }
 
 // The page indicator. `fill` (v2.1) lights pages 0..current like a progress bar, otherwise only the current page.
@@ -272,7 +273,7 @@ static void showIndicator() {
     case IND_SCREEN:
       if (autoDraw() && bootPhase != 1) {   // while the logo is up, the end of the logo draws it
         msgShown = false;
-        dqClear();
+        dqClear(0);
         drawPage();
       }
       break;
@@ -621,7 +622,7 @@ static void showNoApp() {
 static void hideNoApp() {
   if (!msgShown) return;
   msgShown = false;
-  dqClear();
+  dqClearAll();     // the message is on every screen
   showIndicator();
 }
 
@@ -715,12 +716,23 @@ static void cmdHello() {
   os(" role=");
   onum(cfg.role);
   os(" cols=");
-  onum(cfg.scrCols);
+  onum(cfg.nScr ? cfg.scr[0].cols : 0);
   os(" rows=");
-  onum(cfg.scrRows);
+  onum(cfg.nScr ? cfg.scr[0].rows : 0);
   os(" screens=" SCREENS_TOKEN " chip=" CHIP_NAME);
   if (cfg.buzPin != NONE) os(" sounds=1");
-  if (cfg.scrKind != SCR_NONE) os(" boot=1");
+  if (cfg.nScr) os(" boot=1");
+  os(" nscr=");
+  onum(cfg.nScr);
+  if (cfg.nScr) {
+    os(" scr=");
+    for (uint8_t i = 0; i < cfg.nScr; i++) {
+      if (i) oc(',');
+      onum(cfg.scr[i].cols);
+      oc('x');
+      onum(cfg.scr[i].rows);
+    }
+  }
   oeol();
 }
 
@@ -793,47 +805,55 @@ static void cmdDescCommit(char *p) {
   reboot();
 }
 
+static uint8_t selScr = 0;   // TS: the screen TC, TW, TB and TL address (0 after power up and after CC, which reboots)
+
 static bool needScreen() {
-  if (cfg.scrKind == SCR_NONE) { err("noscreen"); return false; }
+  if (cfg.nScr == 0) { err("noscreen"); return false; }
   return true;
 }
 
-// Role 1: the firmware owns the screen until the host sends TC.
-static bool screenIsHostsToDraw() { return !autoDraw() || hostOwnsScreen; }
+// Role 1: the firmware owns screen 0 (the page indicator) until the host sends TC for it. Other screens are the host's.
+static bool screenIsHostsToDraw() { return selScr != 0 || !autoDraw() || hostOwnsScreen; }
 
-// A host command that draws is proof the host is there, whatever DTR says: "App not found" goes, and the role 2
-// "host away" timer starts again.
+// A host command that draws is proof the host is there, whatever DTR says: "App not found" goes (from every screen),
+// and the role 2 "host away" timer starts again.
 static void hostDrew() {
   dtrLowAt = millis();
-  if (msgShown) { msgShown = false; dqClear(); }
+  if (msgShown) { msgShown = false; dqClearAll(); }
 }
 
 static void cmdText(char *cmd, char *p) {
   uint16_t a, b, c, d;
   switch (cmd[1]) {
+    case 'S':   // TS <n>: choose the screen for the commands that follow (v2.2)
+      if (!needScreen()) return;
+      if (!parseU(nextTok(p), a)) { err("format"); return; }
+      if (a >= cfg.nScr) { err("range"); return; }
+      selScr = a;
+      ok();
+      return;
     case 'C':
       if (!needScreen()) return;
-      msgShown = false;
-      dtrLowAt = millis();
-      dqClear();
-      hostOwnsScreen = true;
+      hostDrew();
+      dqClear(selScr);
+      if (selScr == 0) hostOwnsScreen = true;
       ok();
       return;
     case 'W': {
       if (!needScreen()) return;
       if (!parseU(nextTok(p), a) || !parseU(nextTok(p), b)) { err("format"); return; }
-      if (a >= cfg.scrRows || b >= cfg.scrCols) { err("range"); return; }
+      if (a >= cfg.scr[selScr].rows || b >= cfg.scr[selScr].cols) { err("range"); return; }
       size_t n = strlen(p);
       if (n > 40) n = 40;
-      if (screenIsHostsToDraw()) { hostDrew(); dqText(a, b, p, n); }
+      if (screenIsHostsToDraw()) { hostDrew(); dqText(selScr, a, b, p, n); }
       ok();
       return;
     }
     case 'B':
       if (!needScreen()) return;
       if (!parseU(nextTok(p), a) || !parseU(nextTok(p), b) || !parseU(nextTok(p), c) || !parseU(nextTok(p), d)) { err("format"); return; }
-      if (a >= cfg.scrRows || b >= cfg.scrCols) { err("range"); return; }
-      if (screenIsHostsToDraw()) { hostDrew(); dqBar(a, b, c > 255 ? 255 : c, d > 100 ? 100 : d); }
+      if (a >= cfg.scr[selScr].rows || b >= cfg.scr[selScr].cols) { err("range"); return; }
+      if (screenIsHostsToDraw()) { hostDrew(); dqBar(selScr, a, b, c > 255 ? 255 : c, d > 100 ? 100 : d); }
       ok();
       return;
     case 'N': {
@@ -847,10 +867,10 @@ static void cmdText(char *cmd, char *p) {
     }
     case 'L':
       if (!parseU(nextTok(p), a) || a > 255) { err("format"); return; }
-      if (cfg.scrKind == SCR_NONE && cfg.indicator != IND_STRIP) { err("noscreen"); return; }
+      if (cfg.nScr == 0 && cfg.indicator != IND_STRIP) { err("noscreen"); return; }
       stripLevel = a;
       if (cfg.indicator == IND_STRIP) showIndicator();
-      if (cfg.scrKind != SCR_NONE) dqLevel(a);
+      if (cfg.nScr) dqLevel(selScr, a);
       ok();
       return;
   }
@@ -983,7 +1003,7 @@ void setup() {
   Serial.begin(115200);         // the baud rate is ignored; the core already started USB
   usbBegin();
   dtrLowAt = bootAt = millis();
-  if (cfg.scrKind != SCR_NONE) {
+  if (cfg.nScr) {
     bootPhase = 1;                // the logo (drawn by core 1 as soon as the screen is up), then the page or the message
     if (cfg.buzFlags & 2) playSound(6);
   }
@@ -1015,10 +1035,9 @@ static uint32_t logoUntil = 0;
 
 void setup1() {
   while (!cfgReady) delay(1);
-  if (cfg.scrKind != SCR_NONE) {
+  if (cfg.nScr) {
     scrBegin(cfg);
-    if (scrOk) {
-      scrLogo(cfg);
+    if (scrLogoAll(cfg)) {     // the logo on every screen that answered
       logoUntil = millis() + LOGO_MS;
       logoUp = true;
     }
@@ -1037,7 +1056,9 @@ void loop1() {
       return;
     }
     logoUp = false;
-    scrClear(cfg);
+    DispOp clr;
+    clr.op = OP_CLEARALL;
+    dispRun(cfg, clr);
   }
   DispOp o;
   if (dqPop(o)) dispRun(cfg, o);

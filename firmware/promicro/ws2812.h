@@ -5,6 +5,7 @@
 #pragma once
 #include <Arduino.h>
 
+#ifdef __AVR__
 static inline void ws2812Byte(volatile uint8_t *port, uint8_t hi, uint8_t lo, uint8_t b) {
   uint8_t cnt = 8;
   asm volatile(
@@ -46,3 +47,8 @@ static void ws2812Show(uint8_t pin, uint8_t count, uint8_t page, bool fill, uint
   SREG = sreg;
   // The strip latches after 50+ us of low; the caller never sends frames back to back.
 }
+#else
+// Host tests (tests/host/firmware_driver.cpp): the frame is reported, not sent.
+void host_ws2812(uint8_t pin, uint8_t count, uint8_t page, bool fill, uint8_t level);
+static void ws2812Show(uint8_t pin, uint8_t count, uint8_t page, bool fill, uint8_t level) { host_ws2812(pin, count, page, fill, level); }
+#endif

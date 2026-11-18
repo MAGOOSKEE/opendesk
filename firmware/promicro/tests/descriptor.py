@@ -20,11 +20,12 @@ def tlv(tag: int, value: bytes) -> bytes:
 
 
 def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=(), sliders=(),
-          pages=1, indicator=("none",), screen=None, buzzer=None, extra=b"") -> bytes:
+          pages=1, indicator=("none",), screen=None, buzzer=None, extra=b"", screens=None) -> bytes:
     """keys: ("direct", [pins]) or ("matrix", diode, [row pins], [col pins]);
     encoders: (a, b, button, flags); sliders: (pin, flags);
     indicator: ("none",) / ("leds", [pins], active_low) / ("strip", pin, count) / ("screen",);
-    screen: (kind, *params) raw bytes after the tag; buzzer: (pin, flags)."""
+    screen: (kind, *params) raw bytes after the tag; screens: a list of such tuples, one tag 9 each (v2.2, instead
+    of `screen`); buzzer: (pin, flags)."""
     body = tlv(1, name.encode()) + tlv(2, bytes([role])) + (tlv(3, bytes(grid)) if grid is not None else b"")
     if keys is None:
         pass
@@ -47,8 +48,8 @@ def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=()
     else:
         p = bytes([pages, 3])
     body += tlv(8, p)
-    if screen is not None:
-        body += tlv(9, bytes(screen))
+    for sc in ([screen] if screen is not None else []) + list(screens or []):
+        body += tlv(9, bytes(sc))
     if buzzer is not None:
         body += tlv(10, bytes(buzzer))
     body += extra
@@ -59,7 +60,7 @@ def parse(blob: bytes) -> dict:
     """Minimal decoder: counts the things the hello line reports."""
     assert blob[:2] == b"OD" and blob[2] == 1, "not a descriptor"
     body = blob[4:4 + blob[3]]
-    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None,
+    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None, "screens": [],
            "buzzer": None, "indicator": 0, "slider_pins": [], "led_pins": [], "strip": None, "grid": None,
            "key_pins": [], "has_keys": False}
     i = 0
@@ -96,11 +97,35 @@ def parse(blob: bytes) -> dict:
                 out["strip"] = (v[2], v[3], v[4] if len(v) > 4 else 0)
                 out["fill"] = bool(len(v) > 4 and v[4] & 2)
         elif tag == 9:
-            out["screen"] = tuple(v)
+            out["screen"] = out["screen"] or tuple(v)
+            out["screens"].append(tuple(v))
         elif tag == 10:
             out["buzzer"] = (v[0], v[1])
     out["keys"] = out["grid_keys"] + sum(1 for e in out["encoders"] if e[2] != NONE)
     return out
+
+
+def screen_size(screen):
+    """(cols, rows) of the screen tuple of a descriptor (kind, params...), (0, 0) for none or unknown kinds."""
+    if not screen:
+        return 0, 0
+    kind = screen[0]
+    if kind in (1, 3):
+        return 16, 8
+    if kind == 2:
+        return 16, 4
+    if kind == 4:
+        return screen[2], screen[3]
+    if kind == 5:
+        return screen[1], screen[2]
+    return 0, 0
+
+
+def known_screens(screens):
+    """The screens the firmware drives (v2.2): kinds 1-5 in descriptor order, at most 2; others are not counted."""
+    out = [sc for sc in screens if sc and 1 <= sc[0] <= 5]
+    return out[:2]
+
 
 
 FACTORY = build(name="OpenDesk", grid=(3, 5), keys=("direct", [2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 14, 15, 18, 19, 20]))

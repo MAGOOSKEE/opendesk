@@ -5,8 +5,6 @@
 #include "config.h"
 #include "font.h"
 
-static bool scrOk = false;        // the screen answered at boot
-static uint8_t lcdBacklight = 0x08;  // PCF8574 bit 3
 
 // ---- TWI (SDA = pin 2, SCL = pin 3) ----
 
@@ -69,17 +67,17 @@ static const uint8_t PROGMEM OLED_INIT_64[] = {0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD
 static const uint8_t PROGMEM OLED_INIT_32[] = {0xAE, 0xD5, 0x80, 0xA8, 0x1F, 0xD3, 0x00, 0x40, 0x8D, 0x14, 0x20, 0x02, 0xA1, 0xC8, 0xDA, 0x02, 0x81, 0x8F, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF};
 static const uint8_t PROGMEM OLED_INIT_SH[] = {0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40, 0xAD, 0x8B, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF};
 
-static void oledCmd(const Cfg &c, uint8_t a, int16_t b = -1) {
-  if (!twiStart(c.scrAddr)) return;
+static void oledCmd(Scr &c, uint8_t a, int16_t b = -1) {
+  if (!twiStart(c.addr)) return;
   twiPut(0x00);
   twiPut(a);
   if (b >= 0) twiPut((uint8_t)b);
   twiStop();
 }
 
-static void oledPos(const Cfg &c, uint8_t page, uint8_t col) {
-  if (c.scrKind == SCR_SH1106) col += 2;  // the SH1106 RAM is 132 wide, the panel shows columns 2..129
-  if (!twiStart(c.scrAddr)) return;
+static void oledPos(Scr &c, uint8_t page, uint8_t col) {
+  if (c.kind == SCR_SH1106) col += 2;  // the SH1106 RAM is 132 wide, the panel shows columns 2..129
+  if (!twiStart(c.addr)) return;
   twiPut(0x00);
   twiPut(0xB0 | page);
   twiPut(col & 0x0F);
@@ -87,29 +85,29 @@ static void oledPos(const Cfg &c, uint8_t page, uint8_t col) {
   twiStop();
 }
 
-static void oledBegin(const Cfg &c) {
-  const uint8_t *seq = c.scrKind == SCR_SSD1306_32 ? OLED_INIT_32 : c.scrKind == SCR_SH1106 ? OLED_INIT_SH : OLED_INIT_64;
-  uint8_t n = c.scrKind == SCR_SSD1306_32 ? sizeof(OLED_INIT_32) : c.scrKind == SCR_SH1106 ? sizeof(OLED_INIT_SH) : sizeof(OLED_INIT_64);
-  if (!twiStart(c.scrAddr)) { scrOk = false; return; }
-  scrOk = true;
+static void oledBegin(Scr &c) {
+  const uint8_t *seq = c.kind == SCR_SSD1306_32 ? OLED_INIT_32 : c.kind == SCR_SH1106 ? OLED_INIT_SH : OLED_INIT_64;
+  uint8_t n = c.kind == SCR_SSD1306_32 ? sizeof(OLED_INIT_32) : c.kind == SCR_SH1106 ? sizeof(OLED_INIT_SH) : sizeof(OLED_INIT_64);
+  if (!twiStart(c.addr)) { c.ok = false; return; }
+  c.ok = true;
   twiPut(0x00);
   while (n--) twiPut(pgm_read_byte(seq++));
   twiStop();
 }
 
-static void oledClear(const Cfg &c) {
-  for (uint8_t p = 0; p < c.scrRows; p++) {
+static void oledClear(Scr &c) {
+  for (uint8_t p = 0; p < c.rows; p++) {
     oledPos(c, p, 0);
-    if (!twiStart(c.scrAddr)) return;
+    if (!twiStart(c.addr)) return;
     twiPut(0x40);
     for (uint8_t x = 0; x < 128; x++) twiPut(0);
     twiStop();
   }
 }
 
-static void oledText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
+static void oledText(Scr &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
   oledPos(c, row, col * 8);
-  if (!twiStart(c.scrAddr)) return;
+  if (!twiStart(c.addr)) return;
   twiPut(0x40);
   while (n--) {
     uint8_t ch = (uint8_t)*s++;
@@ -125,11 +123,11 @@ static void oledText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint
 
 // Draws a 1 bit bitmap (row by row, 8 pixels per byte, leftmost pixel in the top bit; `w` a multiple of 8, `h` a
 // multiple of 8) with its top left corner at pixel column x0 and text row `row0`. Streams one page at a time.
-static void oledBitmap(const Cfg &c, const uint8_t *bmp, uint8_t w, uint8_t h, uint8_t x0, uint8_t row0) {
+static void oledBitmap(Scr &c, const uint8_t *bmp, uint8_t w, uint8_t h, uint8_t x0, uint8_t row0) {
   uint8_t stride = w >> 3;
   for (uint8_t p = 0; p < (h >> 3); p++) {
     oledPos(c, row0 + p, x0);
-    if (!twiStart(c.scrAddr)) return;
+    if (!twiStart(c.addr)) return;
     twiPut(0x40);
     for (uint8_t x = 0; x < w; x++) {
       uint8_t col = 0;
@@ -142,9 +140,9 @@ static void oledBitmap(const Cfg &c, const uint8_t *bmp, uint8_t w, uint8_t h, u
   }
 }
 
-static void oledBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
+static void oledBar(Scr &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
   oledPos(c, row, col * 8);
-  if (!twiStart(c.scrAddr)) return;
+  if (!twiStart(c.addr)) return;
   twiPut(0x40);
   uint16_t total = (uint16_t)w * 8;
   uint16_t filled = (uint16_t)((uint32_t)total * pct / 100);
@@ -155,46 +153,46 @@ static void oledBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t p
 // ---- HD44780 character LCD ----
 // I2C backpack: the common PCF8574 wiring, P0 RS, P1 RW (low), P2 EN, P3 backlight, P4..P7 D4..D7.
 
-static void lcdNibble(const Cfg &c, uint8_t nib, uint8_t rs) {
-  if (c.scrKind == SCR_LCD_I2C) {
-    uint8_t b = (nib << 4) | (rs ? 1 : 0) | lcdBacklight;
+static void lcdNibble(Scr &c, uint8_t nib, uint8_t rs) {
+  if (c.kind == SCR_LCD_I2C) {
+    uint8_t b = (nib << 4) | (rs ? 1 : 0) | (c.dark ? 0 : 0x08);
     twiPut(b | 4);
     twiPut(b);
   } else {
-    digitalWrite(c.scrPin[0], rs);
-    for (uint8_t k = 0; k < 4; k++) digitalWrite(c.scrPin[2 + k], (nib >> k) & 1);
-    digitalWrite(c.scrPin[1], HIGH);
+    digitalWrite(c.pin[0], rs);
+    for (uint8_t k = 0; k < 4; k++) digitalWrite(c.pin[2 + k], (nib >> k) & 1);
+    digitalWrite(c.pin[1], HIGH);
     delayMicroseconds(1);
-    digitalWrite(c.scrPin[1], LOW);
+    digitalWrite(c.pin[1], LOW);
     delayMicroseconds(50);
   }
 }
 
-static void lcdByte(const Cfg &c, uint8_t v, uint8_t rs) {
+static void lcdByte(Scr &c, uint8_t v, uint8_t rs) {
   lcdNibble(c, v >> 4, rs);
   lcdNibble(c, v & 15, rs);
 }
 
-static bool lcdOpen(const Cfg &c) { return c.scrKind != SCR_LCD_I2C || twiStart(c.scrAddr); }
-static void lcdClose(const Cfg &c) { if (c.scrKind == SCR_LCD_I2C) twiStop(); }
+static bool lcdOpen(Scr &c) { return c.kind != SCR_LCD_I2C || twiStart(c.addr); }
+static void lcdClose(Scr &c) { if (c.kind == SCR_LCD_I2C) twiStop(); }
 
-static void lcdCmd(const Cfg &c, uint8_t v) {
+static void lcdCmd(Scr &c, uint8_t v) {
   if (!lcdOpen(c)) return;
   lcdByte(c, v, 0);
   lcdClose(c);
   if (v <= 3) delay(2);  // clear and home are slow
 }
 
-static void lcdBegin(const Cfg &c) {
-  if (c.scrKind == SCR_LCD_I2C) {
+static void lcdBegin(Scr &c) {
+  if (c.kind == SCR_LCD_I2C) {
     twiInit(false);
-    if (!twiStart(c.scrAddr)) { scrOk = false; return; }
-    twiPut(lcdBacklight);
+    if (!twiStart(c.addr)) { c.ok = false; return; }
+    twiPut(c.dark ? 0 : 0x08);
     twiStop();
   } else {
-    for (uint8_t k = 0; k < 6; k++) { pinMode(c.scrPin[k], OUTPUT); digitalWrite(c.scrPin[k], LOW); }
+    for (uint8_t k = 0; k < 6; k++) { pinMode(c.pin[k], OUTPUT); digitalWrite(c.pin[k], LOW); }
   }
-  scrOk = true;
+  c.ok = true;
   delay(50);
   // Reset into 4 bit mode: 3, 3, 3, 2 with the timings of the datasheet.
   static const uint8_t PROGMEM seq[] = {3, 3, 3, 2};
@@ -202,7 +200,7 @@ static void lcdBegin(const Cfg &c) {
     if (lcdOpen(c)) { lcdNibble(c, pgm_read_byte(&seq[k]), 0); lcdClose(c); }
     delay(5);
   }
-  lcdCmd(c, c.scrRows > 1 ? 0x28 : 0x20);  // 4 bit, 2 lines (or 1), 5x8 font
+  lcdCmd(c, c.rows > 1 ? 0x28 : 0x20);  // 4 bit, 2 lines (or 1), 5x8 font
   lcdCmd(c, 0x0C);                          // display on, no cursor
   lcdCmd(c, 0x06);                          // entry mode: left to right
   lcdCmd(c, 0x01);                          // clear
@@ -214,10 +212,10 @@ static void lcdBegin(const Cfg &c) {
   }
 }
 
-static uint8_t lcdRowBase(const Cfg &c, uint8_t row) { return lcdRowAddr(c.scrCols, row); }
+static uint8_t lcdRowBase(Scr &c, uint8_t row) { return lcdRowAddr(c.cols, row); }
 
 // Writes n characters at (row, col); `s` may be NULL with `fill` for a repeated character.
-static void lcdText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
+static void lcdText(Scr &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
   if (!lcdOpen(c)) return;
   lcdByte(c, 0x80 | (lcdRowBase(c, row) + col), 0);
   while (n--) {
@@ -227,7 +225,7 @@ static void lcdText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8
   lcdClose(c);
 }
 
-static void lcdBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
+static void lcdBar(Scr &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
   if (!lcdOpen(c)) return;
   lcdByte(c, 0x80 | (lcdRowBase(c, row) + col), 0);
   uint8_t filled = (uint8_t)(((uint16_t)w * pct + 50) / 100);
@@ -237,9 +235,14 @@ static void lcdBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pc
 
 // ---- common text API (character cells) ----
 
-static void scrBegin(const Cfg &c) {
-  scrOk = false;
-  switch (c.scrKind) {
+// Two screens can share the bus at different speeds (OLED 400 kHz, PCF8574 backpack 100 kHz): set it per operation.
+static void twiSpeed(const Scr &c) {
+  if (c.kind <= SCR_LCD_I2C) TWBR = c.kind <= SCR_SH1106 ? 12 : 72;
+}
+
+static void scrBegin(Scr &c) {
+  c.ok = false;
+  switch (c.kind) {
     case SCR_SSD1306_64:
     case SCR_SSD1306_32:
     case SCR_SH1106:
@@ -253,37 +256,43 @@ static void scrBegin(const Cfg &c) {
   }
 }
 
-static void scrClear(const Cfg &c) {
-  if (!scrOk) return;
-  if (c.scrKind <= SCR_SH1106) oledClear(c); else lcdCmd(c, 0x01);
+static void scrClear(Scr &c) {
+  if (!c.ok) return;
+  twiSpeed(c);
+  if (c.kind <= SCR_SH1106) oledClear(c); else lcdCmd(c, 0x01);
 }
 
 // Text at (row, col), clipped to the screen.
-static void scrText(const Cfg &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
-  if (!scrOk || row >= c.scrRows || col >= c.scrCols) return;
-  if (n > c.scrCols - col) n = c.scrCols - col;
-  if (c.scrKind <= SCR_SH1106) oledText(c, row, col, s, n); else lcdText(c, row, col, s, n);
+static void scrText(Scr &c, uint8_t row, uint8_t col, const char *s, uint8_t n) {
+  if (!c.ok || row >= c.rows || col >= c.cols) return;
+  if (n > c.cols - col) n = c.cols - col;
+  twiSpeed(c);
+  if (c.kind <= SCR_SH1106) oledText(c, row, col, s, n); else lcdText(c, row, col, s, n);
 }
 
-static void scrBar(const Cfg &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
-  if (!scrOk || row >= c.scrRows || col >= c.scrCols) return;
-  if (w > c.scrCols - col) w = c.scrCols - col;
+static void scrBar(Scr &c, uint8_t row, uint8_t col, uint8_t w, uint8_t pct) {
+  if (!c.ok || row >= c.rows || col >= c.cols) return;
+  if (w > c.cols - col) w = c.cols - col;
   if (pct > 100) pct = 100;
-  if (c.scrKind <= SCR_SH1106) oledBar(c, row, col, w, pct); else lcdBar(c, row, col, w, pct);
+  twiSpeed(c);
+  if (c.kind <= SCR_SH1106) oledBar(c, row, col, w, pct); else lcdBar(c, row, col, w, pct);
 }
 
 // Bitmap on a graphic screen (no-op on character LCDs).
-static void scrBitmap(const Cfg &c, const uint8_t *bmp, uint8_t w, uint8_t h, uint8_t x0, uint8_t row0) {
-  if (scrOk && c.scrKind <= SCR_SH1106) oledBitmap(c, bmp, w, h, x0, row0);
+static void scrBitmap(Scr &c, const uint8_t *bmp, uint8_t w, uint8_t h, uint8_t x0, uint8_t row0) {
+  if (!c.ok || c.kind > SCR_SH1106) return;
+  twiSpeed(c);
+  oledBitmap(c, bmp, w, h, x0, row0);
 }
 
 // Brightness: OLED contrast, or the backlight of an I2C LCD (any non zero level turns it on).
-static void scrLevel(const Cfg &c, uint8_t v) {
-  if (!scrOk) return;
-  if (c.scrKind <= SCR_SH1106) {
+static void scrLevel(Scr &c, uint8_t v) {
+  if (!c.ok) return;
+  twiSpeed(c);
+  if (c.kind <= SCR_SH1106) {
     oledCmd(c, 0x81, v);
-  } else if (c.scrKind == SCR_LCD_I2C) {
-    lcdBacklight = v ? 0x08 : 0;
-    if (twiStart(c.scrAddr)) { twiPut(lcdBacklight); twiStop(); }
+  } else if (c.kind == SCR_LCD_I2C) {
+    c.dark = v == 0;
+    if (twiStart(c.addr)) { twiPut(c.dark ? 0 : 0x08); twiStop(); }
   }
 }

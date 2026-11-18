@@ -6,7 +6,7 @@ import threading
 import time
 from collections import deque
 
-from descriptor import FACTORY, MAX_LEN, crc8, parse
+from descriptor import FACTORY, MAX_LEN, crc8, known_screens, parse, screen_size
 
 SLOT = 24
 SLOTS = 34
@@ -15,20 +15,12 @@ STRIP_MAX = 16
 FW = "promicro-2.1.0"
 
 
-def screen_size(screen):
-    """(cols, rows) of the screen tuple of a descriptor (kind, params...), (0, 0) for none or unknown kinds."""
-    if not screen:
-        return 0, 0
-    kind = screen[0]
-    if kind in (1, 3):
-        return 16, 8
-    if kind == 2:
-        return 16, 4
-    if kind == 4:
-        return screen[2], screen[3]
-    if kind == 5:
-        return screen[1], screen[2]
-    return 0, 0
+def tags_seen(blob):
+    out, i, body = set(), 0, blob[4:]
+    while i + 2 <= len(body):
+        out.add(str(body[i]))
+        i += 2 + body[i + 1]
+    return out
 
 
 class FakeSerial:
@@ -45,7 +37,8 @@ class FakeSerial:
         self.is_open = True
         self._reboot_at = 0.0
         self._lock = threading.Lock()
-        self.screen_grid = None   # list of rows of characters, for tests that look at what was drawn
+        self.grids = None         # one grid (rows of characters) per screen, for tests that look at what was drawn
+        self.sel = 0              # screen chosen with TS
         self.played = []          # sound ids / tones the buzzer was asked for
         self._factory_slots()
 
@@ -76,7 +69,7 @@ class FakeSerial:
             return "length"
         body, i, used = blob[4:], 0, []
         pages, sliders, ngrid, nenc, nbtn, role = 1, [], 0, 0, 0, 1
-        grid, indicator, screen = None, 0, None
+        grid, indicator, screens, i2c_addr = None, 0, [], []
         while i + 2 <= len(body):
             tag, n = body[i], body[i + 1]
             if i + 2 + n > len(body):
@@ -116,14 +109,24 @@ class FakeSerial:
                         return "strip"
                     used.append(v[2])
             elif tag == 9:
-                screen = tuple(v)
+                sc = tuple(v)
+                if sc and 1 <= sc[0] <= 5 and len(screens) < 2:
+                    if sc[0] <= 4:
+                        if sc[1] in i2c_addr:
+                            return "dup addr"
+                        i2c_addr.append(sc[1])
+                    else:
+                        used += list(sc[3:9])
+                    screens.append(sc)
             elif tag == 10 and n >= 2:
                 used.append(v[0])
         if ngrid == 0 and not (role == 2 and nenc >= 1):
             return "keys"
         if ngrid == 0 and grid not in (None, (0, 0)):
             return "grid"
-        if indicator == 3 and screen is None:
+        if i2c_addr:
+            used += [2, 3]
+        if indicator == 3 and "9" not in tags_seen(blob):
             return "no screen"
         for p in used:
             if p == 0xFF:
@@ -139,18 +142,20 @@ class FakeSerial:
         return None
 
     def _draw(self, row, col, text):
+        grid = self.grids[self.sel]
         for i, ch in enumerate(text):
-            if col + i < len(self.screen_grid[row]):
-                self.screen_grid[row][col + i] = ch
+            if col + i < len(grid[row]):
+                grid[row][col + i] = ch
 
     def _handle(self, line):
         t = line.split(" ")
         c = t[0]
         cfg = self._cfg()
-        cols, rows = screen_size(cfg["screen"])
-        ipp = cfg["keys"] + 2 * len(cfg["encoders"])
-        if self.screen_grid is None or len(self.screen_grid) != rows or (rows and len(self.screen_grid[0]) != cols):
-            self.screen_grid = [[" "] * cols for _ in range(rows)]
+        screens = known_screens(cfg["screens"])
+        sizes = [screen_size(sc) for sc in screens]
+        cols, rows = sizes[0] if sizes else (0, 0)
+        if self.grids is None:
+            self.grids = [[[" "] * c for _ in range(r)] for c, r in sizes]
         if c == "H":
             name = cfg["name"].replace(" ", "_")
             extra = ""
@@ -158,6 +163,9 @@ class FakeSerial:
                 extra += " sounds=1"
             if rows:
                 extra += " boot=1"
+            extra += f" nscr={len(sizes)}"
+            if sizes:
+                extra += " scr=" + ",".join(f"{c}x{r}" for c, r in sizes)
             self._reply(
                 f"OK OPENDESK 2 id={self.id} name={name} fw={FW} keys={cfg['keys']} pages={cfg['pages']} "
                 f"enc={len(cfg['encoders'])} sliders={cfg['sliders']} slot={SLOT} slots={SLOTS} role={cfg['role']} "
@@ -210,21 +218,29 @@ class FakeSerial:
                 return self._reply("ERR " + why)
             self.desc = blob
             self.page = 0
-            self.screen_grid = None
+            self.grids = None
+            self.sel = 0
             self._reply("OK")
             self._reboot_at = time.time() + 0.3
         elif c == "CZ":
             self.desc = None
             self.page = 0
-            self.screen_grid = None
+            self.grids = None
+            self.sel = 0
             self._reply("OK")
             self._reboot_at = time.time() + 0.3
+        elif c == "TS":
+            if len(t) != 2 or not t[1].isdigit() or int(t[1]) >= len(sizes):
+                return self._reply("ERR range")
+            self.sel = int(t[1])
+            self._reply("OK")
         elif c in ("TC", "TW", "TB", "TL"):
-            if not rows:
+            if not sizes:
                 return self._reply("ERR noscreen")
+            cols, rows = sizes[self.sel]
             try:
                 if c == "TC":
-                    self.screen_grid = [[" "] * cols for _ in range(rows)]
+                    self.grids[self.sel] = [[" "] * cols for _ in range(rows)]
                 elif c == "TW":
                     r, k = int(t[1]), int(t[2])
                     if r >= rows or k >= cols:

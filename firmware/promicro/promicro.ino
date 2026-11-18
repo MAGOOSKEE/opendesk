@@ -24,11 +24,13 @@
 #define NAME_LEN 12
 
 // Disable the watchdog as early as possible: we use it to reboot, and it stays armed across the reset.
+#ifdef __AVR__
 void wdtEarly(void) __attribute__((naked, used, section(".init3")));
 void wdtEarly(void) {
   MCUSR = 0;
   wdt_disable();
 }
+#endif
 
 struct Slot {
   uint8_t type;      // 0 none, 1 key combo, 2 media key, 3 type text, 4 PC action, 5 page
@@ -49,9 +51,8 @@ static bool descStored;           // false: the built in default is active
 static uint32_t devId;
 
 static uint8_t page = 0;
-static bool hostOwnsScreen = false;     // role 1: the host sent TC since the last page change
-enum { SM_NORMAL, SM_LOGO, SM_MSG };    // what the screen shows: normal content, the boot logo, "App not found"
-static uint8_t scrMode = SM_NORMAL;
+static bool hostOwnsScreen = false;     // role 1: the host sent TC on screen 0 since the last page change
+static uint8_t selScr = 0;              // v2.2: the screen TC / TW / TB / TL address (TS); 0 after power up
 static uint16_t splashT0;               // millis() when the boot logo went up
 static uint16_t dtrLowT0;               // millis() when DTR was last seen high (or at boot)
 static bool hostSeen = false;           // DTR has been high at least once since power up
@@ -231,20 +232,22 @@ static void bootConfig() {
 
 // ---- screen as page indicator ----
 
-static bool autoDraw() { return (cfg.role & 1) && cfg.indicator == IND_SCREEN && cfg.scrKind != SCR_NONE; }
+// The page indicator "screen" is always screen 0.
+static bool autoDraw() { return (cfg.role & 1) && cfg.indicator == IND_SCREEN && cfg.nScr; }
 
 static void drawPage() {
   char t[41];
-  uint8_t cols = cfg.scrCols;
+  Scr &S = cfg.scr[0];
+  uint8_t cols = S.cols;
   memset(t, ' ', cols);
   memcpy_P(t, PSTR("PAGE "), 5);
   t[5] = '1' + page;
   t[6] = '/';
   t[7] = '0' + cfg.pages;
-  scrText(cfg, 0, 0, t, cols);
+  scrText(S, 0, 0, t, cols);
   memset(t, ' ', cols);
   for (uint8_t k = 0; k < NAME_LEN && k < cols && pageName[page][k]; k++) t[k] = pageName[page][k];
-  scrText(cfg, 1, 0, t, cols);
+  scrText(S, 1, 0, t, cols);
 }
 
 static void showIndicator() {
@@ -256,8 +259,8 @@ static void showIndicator() {
       ws2812Show(cfg.stripPin, cfg.stripCount, page, cfg.fill, stripLevel);
       break;
     case IND_SCREEN:
-      if (autoDraw() && scrMode == SM_NORMAL) {  // while the logo or the message is up, the page is drawn when it leaves
-        scrClear(cfg);
+      if (autoDraw() && cfg.scr[0].mode == SM_NORMAL) {  // while the logo or the message is up, the page is drawn when it leaves
+        scrClear(cfg.scr[0]);
         drawPage();
       }
       break;
@@ -270,33 +273,40 @@ static void showIndicator() {
 // (role bit 2) also shows it whenever DTR has been low for more than 3 s, and drops it when the host returns.
 // The message and the logo give way the moment the host draws something (TC, TW, TB) or DTR goes high.
 
-static void enterNormal() {
-  scrMode = SM_NORMAL;
-  hostOwnsScreen = false;
-  scrClear(cfg);
-  if (autoDraw()) drawPage();
+static void enterNormal(uint8_t n) {
+  Scr &S = cfg.scr[n];
+  S.mode = SM_NORMAL;
+  scrClear(S);
+  if (n == 0) {
+    hostOwnsScreen = false;
+    if (autoDraw()) drawPage();
+  }
 }
 
-static void leaveSplash() { if (scrMode != SM_NORMAL) enterNormal(); }
+static void leaveSplash(uint8_t n) { if (cfg.scr[n].mode != SM_NORMAL) enterNormal(n); }
 
+// Every screen follows the same rules (v2.2), each with its own state.
 static void splashPoll(bool dtr) {
   uint16_t now = (uint16_t)millis();
   if (dtr) { hostSeen = true; dtrLowT0 = now; }
-  switch (scrMode) {
-    case SM_LOGO:
-      if ((uint16_t)(now - splashT0) >= 2000) {
-        if (dtr || hostSeen) enterNormal();
-        else { scrMode = SM_MSG; splashNotFound(cfg); }
-      }
-      break;
-    case SM_MSG:
-      if (dtr) enterNormal();
-      break;
-    default:
-      if (scrOk && (cfg.role & 2) && cfg.scrKind != SCR_NONE && !dtr && (uint16_t)(now - dtrLowT0) > 3000) {
-        scrMode = SM_MSG;
-        splashNotFound(cfg);
-      }
+  for (uint8_t n = 0; n < cfg.nScr; n++) {
+    Scr &S = cfg.scr[n];
+    switch (S.mode) {
+      case SM_LOGO:
+        if ((uint16_t)(now - splashT0) >= 2000) {
+          if (dtr || hostSeen) enterNormal(n);
+          else { S.mode = SM_MSG; splashNotFound(S); }
+        }
+        break;
+      case SM_MSG:
+        if (dtr) enterNormal(n);
+        break;
+      default:
+        if (S.ok && (cfg.role & 2) && !dtr && (uint16_t)(now - dtrLowT0) > 3000) {
+          S.mode = SM_MSG;
+          splashNotFound(S);
+        }
+    }
   }
 }
 
@@ -625,12 +635,20 @@ static void cmdHello() {
   osP(PSTR(" role="));
   onum(cfg.role);
   osP(PSTR(" cols="));
-  onum(cfg.scrCols);
+  onum(cfg.nScr ? cfg.scr[0].cols : 0);
   osP(PSTR(" rows="));
-  onum(cfg.scrRows);
+  onum(cfg.nScr ? cfg.scr[0].rows : 0);
   osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4"));
   if (cfg.buzPin != NONE) osP(PSTR(" sounds=1"));      // BS is understood
-  if (cfg.scrKind != SCR_NONE) osP(PSTR(" boot=1"));   // logo and "App not found"
+  if (cfg.nScr) osP(PSTR(" boot=1"));   // logo and "App not found"
+  osP(PSTR(" nscr="));                  // v2.2: how many screens, and the size of each
+  onum(cfg.nScr);
+  for (uint8_t k = 0; k < cfg.nScr; k++) {
+    osP(k ? PSTR(",") : PSTR(" scr="));
+    onum(cfg.scr[k].cols);
+    oc('x');
+    onum(cfg.scr[k].rows);
+  }
   oeol();
 }
 
@@ -704,40 +722,46 @@ static void cmdDescCommit(char *p) {
 }
 
 static bool needScreen() {
-  if (cfg.scrKind == SCR_NONE) { err(PSTR("noscreen")); return false; }
+  if (cfg.scr[selScr].kind == SCR_NONE) { err(PSTR("noscreen")); return false; }
   return true;
 }
 
 // Role 1: the firmware owns the screen until the host sends TC.
-static bool screenIsHostsToDraw() { return !autoDraw() || hostOwnsScreen; }
+static bool screenIsHostsToDraw() { return selScr != 0 || !autoDraw() || hostOwnsScreen; }
 
 static void cmdText(char *cmd, char *p) {
   uint16_t a, b, c, d;
+  Scr &S = cfg.scr[selScr];
   switch (cmd[1]) {
+    case 'S':  // v2.2: choose the screen that TC, TW, TB and TL address
+      if (!parseU(nextTok(p), a) || a >= cfg.nScr) { err(PSTR("range")); return; }
+      selScr = a;
+      ok();
+      return;
     case 'C':
       if (!needScreen()) return;
-      leaveSplash();
-      scrClear(cfg);
-      hostOwnsScreen = true;
+      leaveSplash(selScr);
+      scrClear(S);
+      if (selScr == 0) hostOwnsScreen = true;
       ok();
       return;
     case 'W': {
       if (!needScreen()) return;
       if (!parseU(nextTok(p), a) || !parseU(nextTok(p), b)) { err(PSTR("format")); return; }
-      if (a >= cfg.scrRows || b >= cfg.scrCols) { err(PSTR("range")); return; }
+      if (a >= S.rows || b >= S.cols) { err(PSTR("range")); return; }
       uint8_t n = strlen(p);
       if (n > 40) n = 40;
-      leaveSplash();
-      if (screenIsHostsToDraw()) scrText(cfg, a, b, p, n);
+      leaveSplash(selScr);
+      if (screenIsHostsToDraw()) scrText(S, a, b, p, n);
       ok();
       return;
     }
     case 'B':
       if (!needScreen()) return;
       if (!parseU(nextTok(p), a) || !parseU(nextTok(p), b) || !parseU(nextTok(p), c) || !parseU(nextTok(p), d)) { err(PSTR("format")); return; }
-      if (a >= cfg.scrRows || b >= cfg.scrCols) { err(PSTR("range")); return; }
-      leaveSplash();
-      if (screenIsHostsToDraw()) scrBar(cfg, a, b, c > 255 ? 255 : c, d > 100 ? 100 : d);
+      if (a >= S.rows || b >= S.cols) { err(PSTR("range")); return; }
+      leaveSplash(selScr);
+      if (screenIsHostsToDraw()) scrBar(S, a, b, c > 255 ? 255 : c, d > 100 ? 100 : d);
       ok();
       return;
     case 'N': {
@@ -745,16 +769,18 @@ static void cmdText(char *cmd, char *p) {
       memset(pageName[a], 0, NAME_LEN);
       for (uint8_t k = 0, o = 0; p[k] && o < NAME_LEN; k++)
         if ((uint8_t)p[k] >= 0x20 && (uint8_t)p[k] < 0x7F) pageName[a][o++] = p[k];
-      if (a == page && autoDraw() && !hostOwnsScreen && scrMode == SM_NORMAL) drawPage();
+      if (a == page && autoDraw() && !hostOwnsScreen && cfg.scr[0].mode == SM_NORMAL) drawPage();
       ok();
       return;
     }
     case 'L':
       if (!parseU(nextTok(p), a) || a > 255) { err(PSTR("format")); return; }
-      if (cfg.scrKind == SCR_NONE && cfg.indicator != IND_STRIP) { err(PSTR("noscreen")); return; }
-      stripLevel = a;
-      if (cfg.indicator == IND_STRIP) showIndicator();
-      scrLevel(cfg, a);
+      if (S.kind == SCR_NONE && !(selScr == 0 && cfg.indicator == IND_STRIP)) { err(PSTR("noscreen")); return; }
+      if (selScr == 0) {  // the strip belongs to screen 0
+        stripLevel = a;
+        if (cfg.indicator == IND_STRIP) showIndicator();
+      }
+      scrLevel(S, a);
       ok();
       return;
   }
@@ -882,14 +908,19 @@ void setup() {
   Consumer.begin();
 
   dtrLowT0 = (uint16_t)millis();
-  if (cfg.scrKind != SCR_NONE) {
-    scrBegin(cfg);
-    if (scrOk) {
-      splashLogo(cfg);
-      scrMode = SM_LOGO;
-      splashT0 = (uint16_t)millis();
-      if (cfg.buzFlags & 2) soundPlay(6);  // boot sound with the logo
+  bool logo = false;
+  for (uint8_t n = 0; n < cfg.nScr; n++) {
+    Scr &S = cfg.scr[n];
+    scrBegin(S);
+    if (S.ok) {
+      splashLogo(S);
+      S.mode = SM_LOGO;
+      logo = true;
     }
+  }
+  if (logo) {
+    splashT0 = (uint16_t)millis();
+    if (cfg.buzFlags & 2) soundPlay(6);  // boot sound with the logo
   }
   showIndicator();
 

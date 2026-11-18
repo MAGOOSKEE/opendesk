@@ -94,8 +94,9 @@ def main():
     exe = os.path.join(d, "parse_driver" + ext)
     dexe = os.path.join(d, "display_driver" + ext)
     sexe = os.path.join(d, "sound_driver" + ext)
+    fexe = os.path.join(d, "firmware_driver" + ext)
     if not (compile_driver("parse_driver.cpp", exe) and compile_driver("display_driver.cpp", dexe)
-            and compile_driver("sound_driver.cpp", sexe)):
+            and compile_driver("sound_driver.cpp", sexe) and compile_driver("firmware_driver.cpp", fexe)):
         return 2
     fails = []
 
@@ -234,6 +235,49 @@ def main():
     print("v2.1: names")
     for nm in ["A", "Desk", "Wheel Pad", "Under_score", "x" * 20, "With  two  spaces", "Sym!@#$%^&*()"]:
         expect(f"name {nm!r}", b(name=nm), f"OK name={nm} role=1")
+
+    print("v2.2: more than one screen (descriptor rules)")
+
+    def has(name, blob, *parts):
+        got = parse(exe, blob)
+        verdict(name, all(p in got for p in parts), got)
+
+    oled0 = (1, 0x3C, 2, 3)
+    oled1 = (1, 0x3D, 2, 3)
+    oled32 = (2, 0x3D, 2, 3)
+    sh = (3, 0x3D, 2, 3)
+    lcd_i2c = (4, 0x27, 20, 4, 2, 3)
+    par = lambda cols, rows, pins_: (5, cols, rows) + tuple(pins_)  # noqa: E731
+    has("two OLEDs at 0x3C and 0x3D", b(screens=[oled0, oled1]), "OK", "scr=1:60:16x8", "nscr=2 scr1=1:61:16x8")
+    has("an OLED 128x32 as the second screen", b(screens=[oled0, oled32]), "nscr=2 scr1=2:61:16x4")
+    has("an OLED and an SH1106", b(screens=[oled0, sh]), "nscr=2 scr1=3:61:16x8")
+    has("an OLED and a 20x4 I2C LCD", b(screens=[oled0, lcd_i2c]), "scr=1:60:16x8", "nscr=2 scr1=4:39:20x4")
+    has("a 20x4 LCD first, an OLED second: screen 0 is the first tag", b(screens=[lcd_i2c, oled0]), "scr=4:39:20x4", "nscr=2 scr1=1:60:16x8")
+    has("an I2C OLED and a parallel LCD on its own pins", b(screens=[oled0, par(20, 4, [6, 7, 8, 9, 10, 14])]),
+        "nscr=2 scr1=5:0:20x4")
+    has("two parallel 16x2 LCDs on 12 different pins", b(keys=("direct", [0, 1]), screens=[par(16, 2, [4, 5, 6, 7, 8, 9]), par(16, 2, [10, 14, 15, 16, 18, 19])]),
+        "nscr=2 scr1=5:0:16x2")
+    has("a single screen: one screen, scr1 empty", b(screen=oled0), "nscr=1 scr1=0:0:0x0")
+    has("no screen: nscr=0", b(), "nscr=0")
+    has("two screens: the page indicator 'screen' is allowed (it shows on screen 0)", b(pages=2, indicator=("screen",), screens=[oled0, oled1]), "OK", "ind=3", "nscr=2")
+    has("a TFT first is ignored and not counted: the OLED is screen 0", b(screens=[tft, oled0]), "scr=1:60:16x8", "nscr=1")
+    has("a TFT between two OLEDs is ignored too", b(screens=[oled0, tft, oled1]), "nscr=2 scr1=1:61:16x8")
+    has("a third screen has no room and is ignored, not an error", b(screens=[oled0, oled1, lcd_i2c]), "OK", "nscr=2 scr1=1:61:16x8")
+    has("a third screen is ignored even when it would clash", b(screens=[oled0, oled1, oled0]), "OK", "nscr=2")
+    has("a screen indicator on a descriptor whose only screen is a TFT falls back to none", b(pages=2, indicator=("screen",), screens=[tft]), "ind=0", "nscr=0")
+    expect("two screens on the same address", b(screens=[oled0, oled0]), "ERR dup addr")
+    expect("an OLED and an I2C LCD on the same address", b(screens=[oled0, (4, 0x3C, 20, 4, 2, 3)]), "ERR dup addr")
+    expect("an OLED and an SH1106 on the same address", b(screens=[oled0, (3, 0x3C, 2, 3)]), "ERR dup addr")
+    expect("a key on pin 2 with two I2C screens", b(keys=("direct", [2, 5]), screens=[oled0, oled1]), "ERR dup pin")
+    expect("a key on pin 3 with one I2C screen and a parallel LCD", b(keys=("direct", [3, 5]), screens=[oled0, par(16, 2, [6, 7, 8, 9, 10, 14])]), "ERR dup pin")
+    expect("a parallel LCD on the I2C pins", b(screens=[oled0, par(16, 2, [2, 5, 6, 7, 8, 9])]), "ERR dup pin")
+    expect("a parallel LCD that clashes with a key", b(keys=("direct", [4, 5]), screens=[oled0, par(16, 2, [4, 6, 7, 8, 9, 10])]), "ERR dup pin")
+    expect("two parallel LCDs that share a pin", b(keys=("direct", [0, 1]), screens=[par(16, 2, [4, 5, 6, 7, 8, 9]), par(16, 2, [9, 10, 14, 15, 16, 18])]), "ERR dup pin")
+    expect("a parallel LCD with a pin that does not exist", b(screens=[par(16, 2, [6, 7, 8, 9, 10, 11])]), "ERR pin")
+    expect("a parallel LCD with an unconnected pin", b(screens=[par(16, 2, [6, 7, 8, 9, 10, D.NONE])]), "ERR lcd pin")
+    expect("a malformed second screen is still an error", b(screens=[oled0, (4, 0x27, 20)]), "ERR screen")
+    expect("a second screen with a bad address", b(screens=[oled0, (1, 0x00, 2, 3)]), "ERR addr")
+    expect("a second LCD with a bad size", b(screens=[oled0, (4, 0x27, 20, 5, 2, 3)]), "ERR lcd size")
 
     print("v2.1: UI sounds table")
     sounds = subprocess.run([exe, "sounds"], capture_output=True, text=True).stdout.strip().splitlines()
@@ -417,6 +461,189 @@ def main():
           [(0, "pwm ch1 2200 10"), (5, "off")])
     sound("no buzzer: nothing plays", ["play 1", "tone 1000 50", "run 100"], [])
     sound("an out of range id is ignored", on + ["play 7", "run 20"], [])
+
+    print("the whole sketch on the PC (promicro.ino compiled for the PC, simulated screens, EEPROM and clock)")
+    fdir = tempfile.mkdtemp()
+
+    def fw_run(eeprom, devs, script):
+        p = subprocess.run([fexe, eeprom] + devs, input="\n".join(script) + "\n", capture_output=True, text=True)
+        out, blocks, cur, buf, rest = p.stdout.splitlines(), {}, None, [], []
+        for line in out:
+            if line.startswith("##"):
+                cur, buf = line[2:].strip(), []
+            elif line == "end" and cur is not None:
+                blocks[cur] = buf
+                cur = None
+            elif cur is not None:
+                buf.append(line)
+            else:
+                rest.append(line)
+        return rest, blocks
+
+    def program(name, blob, label):
+        path = os.path.join(fdir, name + ".bin")
+        script = [f"tx CW {off} {blob[off:off + 32].hex().upper()}" for off in range(0, len(blob), 32)]
+        script += [f"tx CC {len(blob)} {D.crc8(blob)}", "run 5"]
+        rest, _ = fw_run(path, [], script)
+        verdict(f"{label}: CC is accepted and the sketch reboots", rest.count("< OK") == len(script) - 1 and "REBOOT" in rest,
+                f"{rest}")
+        return path
+
+    def replies(rest):
+        return [r for r in rest if r.startswith("< ") and not r.startswith("< P ")]
+
+    OLED64, OLED32, LCD = "3C:oled:64", "3D:oled:32", "27:lcd:20:4"
+
+    def lcd_lines(texts):
+        g = blank(20, 4)
+        for r, (col, t) in texts.items():
+            put(g, r, col, t)
+        return lines_of(g)
+
+    def lcd_msg(rows_texts):
+        g = blank(20, 4)
+        for r, t in enumerate(rows_texts):
+            col, s = centered(t, 20)
+            put(g, r, col, s)
+        return lines_of(g)
+
+    def oled_msg64():
+        f = Frame(64)
+        f.bitmap(warn, 16, 16, 56, 0)
+        for r, t in zip((3, 4, 5, 6), ["OpenDesk", "App not found", "Start OpenDesk", "on your computer"]):
+            col, s = centered(t, 16)
+            f.text(r, col, s, font)
+        return f.lines()
+
+    def oled_logo64():
+        f = Frame(64)
+        f.bitmap(logo64, 64, 64, 32, 0)
+        return f.lines()
+
+    def oled_text(*items):
+        f = Frame(64)
+        for r, c, t in items:
+            f.text(r, c, t, font)
+        return f.lines()
+
+    LCD_MSG = lcd_msg(["OpenDesk", "App not found", "Start OpenDesk on", "your computer"])
+    LCD_BLANK = lcd_lines({})
+
+    # One screen: everything as before, plus the two new hello tokens.
+    d1 = D.build(name="One", role=1, pages=3, indicator=("screen",), screen=(1, 0x3C, 2, 3))
+    e1 = program("one", d1, "one screen")
+    rest, bl = fw_run(e1, [OLED64], ["tx H", "run 100", "mark logo", "dump 3C", "run 2100", "mark msg", "dump 3C", "dtr 1", "run 5",
+                                      "mark host", "dump 3C", "tx TS 0", "tx TS 1", "tx TS 2", "run 5"])
+    rp = replies(rest)
+    verdict("one screen: hello keeps its tokens and adds nscr=1 scr=16x8",
+            rp[0].startswith("< OK OPENDESK 2 id=") and " name=One " in rp[0] and
+            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 boot=1 nscr=1 scr=16x8"), rp[0])
+    verdict("one screen: TS 0 is OK, TS 1 and TS 2 are ERR", rp[1:] == ["< OK", "< ERR range", "< ERR range"], f"{rp}")
+    verdict("one screen: boot logo", bl["logo"] == oled_logo64())
+    verdict("one screen: App not found after 2 s without a host", bl["msg"] == oled_msg64())
+    verdict("one screen: the host arrives, the page indicator takes over", bl["host"] == oled_text((0, 0, "PAGE 1/3")))
+
+    # Two screens on a media display (role 2): an OLED at 0x3C and a 20x4 LCD at 0x27.
+    d2 = D.build(name="Two", role=2, grid=(1, 2), keys=("direct", [4, 5]), screens=[(1, 0x3C, 2, 3), (4, 0x27, 20, 4, 2, 3)])
+    e2 = program("two", d2, "two screens")
+    script = ["tx H", "run 100", "mark logo0", "dump 3C", "mark logo1", "dump 27",
+              "run 2100", "mark msg0", "dump 3C", "mark msg1", "dump 27",
+              "dtr 1", "run 5", "mark clear0", "dump 3C", "mark clear1", "dump 27",
+              "tx TS 1", "tx TW 1 2 Hello", "run 5", "mark s1a", "dump 3C", "mark s1b", "dump 27",
+              "tx TS 0", "tx TW 0 0 Hi", "run 5", "mark s0a", "dump 3C", "mark s0b", "dump 27",
+              "tx TS 1", "tx TC", "run 5", "mark tca", "dump 3C", "mark tcb", "dump 27",
+              "tx TS 2", "tx TS 1", "tx TW 4 0 x", "tx TW 3 19 x", "tx TB 2 0 20 50", "tx TN 0 Main", "tx TL 100",
+              "tx TS 0", "tx TW 0 16 x", "tx TW 7 15 y", "run 5", "mark rng0", "dump 3C", "mark rng1", "dump 27",
+              "dtr 0", "run 2900", "mark still", "dump 3C", "run 200", "mark again0", "dump 3C", "mark again1", "dump 27",
+              "dtr 1", "run 5", "mark back0", "dump 3C", "mark back1", "dump 27"]
+    rest, bl = fw_run(e2, [OLED64, LCD], script)
+    rp = replies(rest)
+    verdict("two screens: hello says nscr=2 scr=16x8,20x4 and cols/rows of screen 0",
+            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 boot=1 nscr=2 scr=16x8,20x4"), rp[0])
+    verdict("two screens: boot logo on every screen", bl["logo0"] == oled_logo64() and bl["logo1"] == lcd_lines({0: (6, "OpenDesk"), 1: (3, fw)}),
+            f"{bl['logo1']}")
+    verdict("two screens: App not found on every screen", bl["msg0"] == oled_msg64() and bl["msg1"] == LCD_MSG, f"{bl['msg1']}")
+    verdict("two screens: both clear when the host arrives (role 2 draws nothing itself)",
+            bl["clear0"] == oled_text() and bl["clear1"] == LCD_BLANK)
+    verdict("two screens: TS 1 then TW draws on screen 1 only", bl["s1a"] == oled_text() and bl["s1b"] == lcd_lines({1: (2, "Hello")}))
+    verdict("two screens: TS 0 then TW draws on screen 0 only", bl["s0a"] == oled_text((0, 0, "Hi")) and bl["s0b"] == lcd_lines({1: (2, "Hello")}))
+    verdict("two screens: TC clears the selected screen only", bl["tca"] == oled_text((0, 0, "Hi")) and bl["tcb"] == LCD_BLANK)
+    verdict("two screens: replies, ERR for a missing screen and for coordinates outside the selected one",
+            rp[1:] == ["< OK", "< OK", "< OK", "< OK", "< OK", "< OK", "< ERR range", "< OK", "< ERR range", "< OK", "< OK", "< OK", "< OK",
+                       "< OK", "< ERR range", "< OK"], f"{rp[1:]}")
+    verdict("two screens: bars and edge cells on the 20x4 LCD, the OLED still has its own text",
+            bl["rng1"] == lcd_lines({2: (0, "#" * 10 + "-" * 10), 3: (19, "x")}) and
+            bl["rng0"] == oled_text((0, 0, "Hi"), (7, 15, "y")), f"{bl['rng1']}")
+    verdict("two screens: a host gone for less than 3 s changes nothing", bl["still"] == oled_text((0, 0, "Hi"), (7, 15, "y")))
+    verdict("two screens (role 2): the message returns on every screen after 3 s without a host",
+            bl["again0"] == oled_msg64() and bl["again1"] == LCD_MSG)
+    verdict("two screens: and goes away on both when the host returns", bl["back0"] == oled_text() and bl["back1"] == LCD_BLANK)
+
+    # A fresh power up addresses screen 0.
+    rest, bl = fw_run(e2, [OLED64, LCD], ["dtr 1", "run 5", "tx TW 0 0 Z", "run 2100", "mark a", "dump 3C", "mark b", "dump 27"])
+    verdict("two screens: TS defaults to screen 0 after power up (and after CC)",
+            bl["a"] == oled_text((0, 0, "Z")) and bl["b"] == LCD_BLANK)
+
+    # A deck (role 1) with the page indicator "screen": the indicator stays on screen 0, the message only at power up.
+    d3 = D.build(name="Deck2", role=1, pages=3, indicator=("screen",), screens=[(1, 0x3C, 2, 3), (4, 0x27, 20, 4, 2, 3)])
+    e3 = program("deck2", d3, "deck with two screens")
+    rest, bl = fw_run(e3, [OLED64, LCD], [
+        "run 2100", "mark msg0", "dump 3C", "mark msg1", "dump 27", "dtr 1", "run 5", "mark n0", "dump 3C", "mark n1", "dump 27",
+        "tx TS 1", "tx TW 0 0 note", "tx PS 1", "run 5", "mark p0", "dump 3C", "mark p1", "dump 27",
+        "tx TC", "tx PS 2", "run 5", "mark q0", "dump 3C", "mark q1", "dump 27",
+        "dtr 0", "run 5000", "mark gone0", "dump 3C", "mark gone1", "dump 27"])
+    verdict("deck: App not found on both screens at power up", bl["msg0"] == oled_msg64() and bl["msg1"] == LCD_MSG)
+    verdict("deck: the page indicator is on screen 0 only", bl["n0"] == oled_text((0, 0, "PAGE 1/3")) and bl["n1"] == LCD_BLANK)
+    verdict("deck: a page change with screen 1 selected still draws on screen 0, and leaves screen 1's text",
+            bl["p0"] == oled_text((0, 0, "PAGE 2/3")) and bl["p1"] == lcd_lines({0: (0, "note")}))
+    verdict("deck: TC on screen 1 does not hand screen 0 to the host", bl["q0"] == oled_text((0, 0, "PAGE 3/3")) and bl["q1"] == LCD_BLANK)
+    verdict("deck: no message when the host goes away again (role 1: only at power up)",
+            bl["gone0"] == oled_text((0, 0, "PAGE 3/3")) and bl["gone1"] == LCD_BLANK)
+
+    # Two OLEDs on 0x3C and 0x3D (128x64 and 128x32).
+    d4 = D.build(name="Oleds", role=2, grid=(1, 1), keys=("direct", [4]), screens=[(1, 0x3C, 2, 3), (2, 0x3D, 2, 3)])
+    e4 = program("oleds", d4, "two OLEDs")
+    rest, bl = fw_run(e4, [OLED64, OLED32], ["tx H", "run 100", "mark l0", "dump 3C", "mark l1", "dump 3D", "dtr 1", "run 5",
+                                              "tx TS 1", "tx TW 3 0 low", "tx TW 4 0 no", "run 5", "mark t0", "dump 3C", "mark t1", "dump 3D"])
+    rp = replies(rest)
+    f32 = Frame(32)
+    f32.bitmap(logo32, 32, 32, 48, 0)
+    t32 = Frame(32)
+    t32.text(3, 0, "low", font)
+    verdict("two OLEDs: hello scr=16x8,16x4", rp[0].endswith(" nscr=2 scr=16x8,16x4"), rp[0])
+    verdict("two OLEDs: each shows its own logo", bl["l0"] == oled_logo64() and bl["l1"] == f32.lines())
+    verdict("two OLEDs: TW on the 128x32 screen (row 4 refused) cuts only that screen's logo short", bl["t0"] == oled_logo64() and bl["t1"] == t32.lines() and rp[-1] == "< ERR range", f"{rp[-2:]}")
+
+    print("the sketch on the PC: v2.1 behaviour")
+    d5 = D.build(name="Leds", pages=3, indicator=("leds", [6, 7, 8], False, True), keys=("direct", [4, 5]))
+    e5 = program("fill", d5, "LED fill")
+    rest, bl = fw_run(e5, [], ["dtr 1", "run 5", "pins 6 7 8", "tx PS 1", "run 5", "pins 6 7 8", "tx PS 2", "run 5", "pins 6 7 8"])
+    pins = [r for r in rest if r.startswith("PINS")]
+    verdict("LED fill mode lights every LED up to the current page", pins == ["PINS 6=1 7=0 8=0", "PINS 6=1 7=1 8=0", "PINS 6=1 7=1 8=1"], f"{pins}")
+    d5 = D.build(name="Leds", pages=3, indicator=("leds", [6, 7, 8], True, False), keys=("direct", [4, 5]))
+    e5 = program("single", d5, "LED single, active low")
+    rest, bl = fw_run(e5, [], ["dtr 1", "run 5", "pins 6 7 8", "tx PS 1", "run 5", "pins 6 7 8"])
+    pins = [r for r in rest if r.startswith("PINS")]
+    verdict("single mode, active low: only the current page's LED is on (low)", pins == ["PINS 6=0 7=1 8=1", "PINS 6=1 7=0 8=1"], f"{pins}")
+    d5 = D.build(name="Strip", pages=4, indicator=("strip", 6, 8, 2), keys=("direct", [4, 5]))
+    e5 = program("strip", d5, "WS2812 fill")
+    rest, bl = fw_run(e5, [], ["dtr 1", "run 5", "tx PS 2", "run 5"])
+    strips = [r for r in rest if r.startswith("STRIP")]
+    verdict("strip fill flag reaches the driver", strips[-1] == "STRIP pin=6 count=8 page=2 fill=1 level=255", f"{strips}")
+    d6 = D.build(name="Sound", keys=("direct", [4, 5]), screens=[(1, 0x3C, 2, 3)], buzzer=(21, 3))
+    e6 = program("sound", d6, "buzzer with a screen")
+    rest, bl = fw_run(e6, [OLED64], ["tx H", "run 200", "tx BS 3", "run 40", "tx BS 7", "tx BS 0", "run 5"])
+    rp = replies(rest)
+    buz = [r for r in rest if r.startswith("BUZ")]
+    verdict("boot sound with the logo, then BS 3 (confirm, shortened on a pin without PWM)",
+            buz[:4] == ["BUZ off", "BUZ tone 1200", "BUZ off", "BUZ tone 1800"] and buz[-3:] == ["BUZ tone 2200", "BUZ off", "BUZ off"], f"{buz}")
+    verdict("buzzer: hello sounds=1, BS 7 is ERR, BS 0 is OK", rp[0].endswith(" chip=atmega32u4 sounds=1 boot=1 nscr=1 scr=16x8") and rp[1:] == ["< OK", "< ERR range", "< OK"], f"{rp}")
+    d7 = D.build(name="Media", role=2, grid=(0, 0), keys=None, encoders=[(4, 5, 6, 0)], screens=[(4, 0x27, 20, 4, 2, 3)])
+    e7 = program("media", d7, "keyless media display")
+    rest, bl = fw_run(e7, [LCD], ["dtr 1", "tx H", "run 10", "in 6 0", "run 10", "in 6 1", "run 10"])
+    rp = [r for r in rest if r.startswith("< ")]
+    verdict("keyless media display: keys=1 (the encoder button only) and its press and release arrive as key 0",
+            " keys=1 pages=1 enc=1 " in rp[0] and "< K 0 1" in rp and "< K 0 0" in rp, f"{rp}")
 
     print(f"\n{len(fails)} failed")
     return 1 if fails else 0

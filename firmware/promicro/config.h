@@ -5,7 +5,7 @@
 #include <avr/eeprom.h>
 #include <avr/pgmspace.h>
 
-#define FW_NAME "promicro-2.1.0"
+#define FW_NAME "promicro-2.2.0"
 #define PROTO_VERSION 2
 #define SLOT_SIZE 24      // bytes per stored action
 #define DESC_MAX 192      // descriptor blob limit
@@ -58,6 +58,20 @@
 #define SCR_LCD_PAR 5
 #define SCREENS_TOKEN "1,2,3,4,5"
 
+#define MAX_SCR 2         // v2.2: screens driven at once (one I2C bus, so two I2C screens need different addresses)
+enum { SM_NORMAL, SM_LOGO, SM_MSG };  // what a screen shows: normal content, the boot logo, "App not found"
+
+// One screen: its configuration and the little state the drivers keep for it.
+struct Scr {
+  uint8_t kind;      // SCR_*; SCR_NONE for an unused slot
+  uint8_t addr;      // I2C address (I2C screens)
+  uint8_t cols, rows;
+  uint8_t pin[6];    // parallel LCD: rs, en, d4..d7
+  bool ok;           // answered at boot
+  bool dark;         // I2C LCD: backlight off
+  uint8_t mode;      // SM_*
+};
+
 struct Cfg {
   uint8_t role;
   uint8_t gridRows, gridCols;
@@ -79,10 +93,8 @@ struct Cfg {
   uint8_t ledLow;
   uint8_t fill;            // v2.1: light every LED / pixel up to the current page instead of only its own
   uint8_t stripPin, stripCount;
-  uint8_t scrKind;         // 0 when there is no screen (or one this firmware does not know)
-  uint8_t scrAddr;
-  uint8_t scrCols, scrRows;
-  uint8_t scrPin[6];       // parallel LCD: rs, en, d4..d7
+  uint8_t nScr;            // screens we can drive, in descriptor order (screen 0 first)
+  Scr scr[MAX_SCR];
   uint8_t buzPin, buzFlags;
   char name[21];
 };
@@ -256,37 +268,43 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
         }
         break;
       }
-      case 9: {  // screen
+      case 9: {  // screen (v2.2: the tag may repeat; screen 0 is the first one we can drive)
         haveScreenTag = true;
-        c.scrKind = SCR_NONE;
         if (n < 1) break;
+        Scr sc;
+        memset(&sc, 0, sizeof(sc));
         uint8_t kind = v[0];
         const uint8_t *p = v + 1;
         uint8_t pn = n - 1;
         if (kind >= 1 && kind <= 3) {
           if (pn < 3) return PSTR("screen");
           if (p[0] < 0x08 || p[0] > 0x77) return PSTR("addr");
-          c.scrKind = kind;
-          c.scrAddr = p[0];
-          c.scrCols = 16;
-          c.scrRows = (kind == SCR_SSD1306_32) ? 4 : 8;
+          sc.kind = kind;
+          sc.addr = p[0];
+          sc.cols = 16;
+          sc.rows = (kind == SCR_SSD1306_32) ? 4 : 8;
         } else if (kind == SCR_LCD_I2C) {
           if (pn < 5) return PSTR("screen");
           if (p[0] < 0x08 || p[0] > 0x77) return PSTR("addr");
           if (p[1] < 8 || p[1] > 40 || p[2] < 1 || p[2] > 4) return PSTR("lcd size");
-          c.scrKind = kind;
-          c.scrAddr = p[0];
-          c.scrCols = p[1];
-          c.scrRows = p[2];
+          sc.kind = kind;
+          sc.addr = p[0];
+          sc.cols = p[1];
+          sc.rows = p[2];
         } else if (kind == SCR_LCD_PAR) {
           if (pn < 8) return PSTR("screen");
           if (p[0] < 8 || p[0] > 40 || p[1] < 1 || p[1] > 4) return PSTR("lcd size");
-          c.scrKind = kind;
-          c.scrCols = p[0];
-          c.scrRows = p[1];
-          memcpy(c.scrPin, p + 2, 6);
+          sc.kind = kind;
+          sc.cols = p[0];
+          sc.rows = p[1];
+          memcpy(sc.pin, p + 2, 6);
         }
-        // anything else (TFTs, custom): ignored, not advertised in `screens=`
+        // anything else (TFTs, custom) is ignored and not counted; so is a screen beyond MAX_SCR
+        if (sc.kind == SCR_NONE || c.nScr >= MAX_SCR) break;
+        if (sc.kind <= SCR_LCD_I2C)  // the one I2C bus: no two devices on the same address
+          for (uint8_t k = 0; k < c.nScr; k++)
+            if (c.scr[k].kind <= SCR_LCD_I2C && c.scr[k].addr == sc.addr) return PSTR("dup addr");
+        c.scr[c.nScr++] = sc;
         break;
       }
       case 10:  // buzzer
@@ -317,7 +335,7 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
   if ((uint16_t)c.pages * inputsPerPage(c) > SLOT_COUNT) return PSTR("slots");
   if (c.indicator == IND_SCREEN) {
     if (!haveScreenTag) return PSTR("no screen");
-    if (c.scrKind == SCR_NONE) c.indicator = IND_NONE;  // screen kind we cannot drive
+    if (c.nScr == 0) c.indicator = IND_NONE;  // screen kind we cannot drive
   }
 
   // Pins: all legal, none twice. The I2C screens use the fixed pins 2 (SDA) and 3 (SCL).
@@ -342,14 +360,20 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
     if (c.stripPin == NONE) return PSTR("strip");
     TRY(claim(used, c.stripPin));
   }
-  if (c.scrKind <= SCR_LCD_I2C && c.scrKind != SCR_NONE) {
+  bool i2c = false;
+  for (uint8_t k = 0; k < c.nScr; k++) {
+    if (c.scr[k].kind <= SCR_LCD_I2C) {
+      i2c = true;
+    } else {
+      for (uint8_t j = 0; j < 6; j++) {
+        if (c.scr[k].pin[j] == NONE) return PSTR("lcd pin");
+        TRY(claim(used, c.scr[k].pin[j]));
+      }
+    }
+  }
+  if (i2c) {  // every I2C screen shares pins 2 (SDA) and 3 (SCL)
     TRY(claim(used, 2));
     TRY(claim(used, 3));
-  } else if (c.scrKind == SCR_LCD_PAR) {
-    for (uint8_t k = 0; k < 6; k++) {
-      if (c.scrPin[k] == NONE) return PSTR("lcd pin");
-      TRY(claim(used, c.scrPin[k]));
-    }
   }
   TRY(claim(used, c.buzPin));
   return NULL;

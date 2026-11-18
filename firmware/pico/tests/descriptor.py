@@ -20,12 +20,13 @@ def tlv(tag: int, value: bytes) -> bytes:
 
 
 def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=(), sliders=(),
-          pages=1, indicator=("none",), screen=None, buzzer=None, extra=b"") -> bytes:
+          pages=1, indicator=("none",), screen=None, buzzer=None, extra=b"", screens=None) -> bytes:
     """keys: ("direct", [pins]) or ("matrix", diode, [row pins], [col pins]), or None for no keys tag at all;
     encoders: (a, b, button, flags); sliders: (pin, flags);
     indicator: ("none",) / ("leds", [pins], active_low[, fill]) / ("strip", pin, count[, fill]) / ("screen",)
     (fill, v2.1: the LEDs or pixels 0..current are lit; a strip without the fill argument has no flags byte);
-    screen: (kind, *params) raw bytes after the tag; buzzer: (pin, flags: bit0 click, bit1 UI sounds)."""
+    screen: (kind, *params) raw bytes after the tag; screens (v2.2): a list of such tuples, one tag 9 each, screen 0 first;
+    buzzer: (pin, flags: bit0 click, bit1 UI sounds)."""
     body = tlv(1, name.encode()) + tlv(2, bytes([role])) + tlv(3, bytes(grid))
     if keys is None:
         pass
@@ -52,6 +53,8 @@ def build(name="Test", role=1, grid=(1, 2), keys=("direct", [4, 5]), encoders=()
     body += tlv(8, p)
     if screen is not None:
         body += tlv(9, bytes(screen))
+    for sc in screens or ():
+        body += tlv(9, bytes(sc))
     if buzzer is not None:
         body += tlv(10, bytes(buzzer))
     body += extra
@@ -62,7 +65,7 @@ def parse(blob: bytes) -> dict:
     """Minimal decoder: counts the things the hello line reports."""
     assert blob[:2] == b"OD" and blob[2] == 1, "not a descriptor"
     body = blob[4:4 + blob[3]]
-    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None, "buzzer": None,
+    out = {"name": "", "role": 1, "grid_keys": 0, "encoders": [], "sliders": 0, "pages": 1, "screen": None, "screens": [], "buzzer": None,
            "indicator": 0}
     i = 0
     while i + 2 <= len(body):
@@ -85,7 +88,9 @@ def parse(blob: bytes) -> dict:
             out["pages"] = v[0]
             out["indicator"] = v[1] if len(v) > 1 else 0
         elif tag == 9:
-            out["screen"] = tuple(v)
+            out["screens"].append(tuple(v))
+            if out["screen"] is None:
+                out["screen"] = tuple(v)
         elif tag == 10:
             out["buzzer"] = tuple(v)
     out["keys"] = out["grid_keys"] + sum(1 for e in out["encoders"] if e[2] != NONE)

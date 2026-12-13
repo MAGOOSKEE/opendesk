@@ -42,7 +42,7 @@ macOS and Linux builds come from CI and are **untested on real hardware**.
 
 | Platform | Download | Notes |
 |---|---|---|
-| Windows | `OpenDesk-<version>-windows-x86_64.zip` | Tested. |
+| Windows | `OpenDesk-<version>-windows-x86_64-setup.exe` or `.zip` | Tested. The installer is per user (no administrator prompt) and not signed. |
 | Linux x86_64 | `OpenDesk-<version>-linux-x86_64.tar.gz` | Copy `70-opendesk.rules` to `/etc/udev/rules.d/` so you can open the serial port. The tray icon needs GTK 3 and AppIndicator. |
 | macOS | `OpenDesk-<version>-macos-universal.zip` | Not signed: right click, Open the first time. |
 
@@ -112,6 +112,12 @@ Needs Rust (stable). On Linux install `libxkbcommon-dev libwayland-dev libfontco
 cargo run -p opendesk
 ```
 
+The Windows installer needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer and Python; it lands in `dist`:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+```
+
 The device protocol is in [`docs/PROTOCOL-v2.md`](docs/PROTOCOL-v2.md) (v1, `docs/PROTOCOL.md`, is still supported). Firmware is in `firmware/promicro` and `firmware/pico`.
 
 Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: see `assets/icons/README.md`. Logo and app icons are in `assets/brand`; `python scripts/gen_icons.py` regenerates the raster icons from the SVG (needs Pillow).
@@ -121,7 +127,7 @@ Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: se
 - Hold-to-repeat and acceleration for encoder volume, and named profiles with per-app switching.
 - More Media Display pages (now playing, per-app volume).
 - More Discord controls (push to talk, voice channel and volume), Spotify, Twitch, multi-actions.
-- Installer and signed builds.
+- Signed builds.
 
 ## License
 

@@ -1,5 +1,6 @@
 target/
 target-dev/
 build/
+dist/
 __pycache__/
 *.pyc

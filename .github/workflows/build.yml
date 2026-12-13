@@ -22,13 +22,17 @@ jobs:
         run: cargo test --workspace
       - name: Build
         run: cargo build --release -p opendesk
+      - name: List third-party libraries
+        run: python scripts/gen_notices.py x86_64-pc-windows-msvc
       - name: Package
         shell: pwsh
         run: |
           $version = (Select-String -Path crates/app/Cargo.toml -Pattern '^version' | Select-Object -First 1).Line.Split('"')[1]
           $name = "OpenDesk-$version-windows-x86_64"
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item target/release/opendesk.exe, LICENSE, README.md "dist/$name"
+          Copy-Item target/release/opendesk.exe, LICENSE, README.md, THIRD-PARTY-NOTICES.md "dist/$name"
+          New-Item -ItemType Directory -Force "dist/$name/licenses" | Out-Null
+          Copy-Item assets/icons/LICENSE-APACHE-2.0.txt, assets/fonts/OFL.txt "dist/$name/licenses"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse "dist/$name"
       - uses: actions/upload-artifact@v4
@@ -56,12 +60,16 @@ jobs:
         run: cargo test -p opendesk real -- --nocapture
       - name: Build
         run: cargo build --release -p opendesk
+      - name: List third-party libraries
+        run: python3 scripts/gen_notices.py x86_64-unknown-linux-gnu
       - name: Package
         run: |
           version=$(grep -m1 '^version' crates/app/Cargo.toml | cut -d'"' -f2)
           name="OpenDesk-${version}-linux-x86_64"
           mkdir -p "dist/${name}"
-          cp target/release/opendesk LICENSE README.md "dist/${name}/"
+          cp target/release/opendesk LICENSE README.md THIRD-PARTY-NOTICES.md "dist/${name}/"
+          mkdir -p "dist/${name}/licenses"
+          cp assets/icons/LICENSE-APACHE-2.0.txt assets/fonts/OFL.txt "dist/${name}/licenses/"
           cp packaging/linux/70-opendesk.rules "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -rf "dist/${name}"
@@ -88,6 +96,8 @@ jobs:
         run: |
           cargo build --release -p opendesk --target aarch64-apple-darwin
           cargo build --release -p opendesk --target x86_64-apple-darwin
+      - name: List third-party libraries
+        run: python3 scripts/gen_notices.py aarch64-apple-darwin x86_64-apple-darwin
       - name: Make the app bundle
         run: ./scripts/make-macos-app.sh
       - uses: actions/upload-artifact@v4

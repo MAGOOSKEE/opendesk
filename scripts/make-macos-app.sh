@@ -42,5 +42,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 
 cp LICENSE "$app/Contents/Resources/LICENSE"
+cp THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Resources/licenses"
+cp assets/icons/LICENSE-APACHE-2.0.txt assets/fonts/OFL.txt "$app/Contents/Resources/licenses/"
 ditto -c -k --keepParent "$app" "dist/OpenDesk-${version}-macos-universal.zip"
 rm -rf "$app"

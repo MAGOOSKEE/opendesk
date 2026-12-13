@@ -1,6 +1,6 @@
 // OpenDesk main window. Sidebar on the left, one page on the right: Keys, Integrations, Settings.
 
-import { ComboBox, LineEdit, ScrollView, Slider, Switch } from "std-widgets.slint";
+import { AboutSlint, ComboBox, LineEdit, ScrollView, Slider, Switch } from "std-widgets.slint";
 // Lexend, bundled so the look is the same on every system (SIL Open Font License).
 import "../../../assets/fonts/Lexend-VariableFont_wght.ttf";
 
@@ -2269,6 +2269,10 @@ export component MainWindow inherits Window {
                                 font-size: 11px;
                                 wrap: word-wrap;
                             }
+                            HorizontalLayout {
+                                alignment: start;
+                                AboutSlint { width: 200px; height: 80px; }
+                            }
                         }
                     }
 
@@ -2280,12 +2284,12 @@ export component MainWindow inherits Window {
                             alignment: start;
                             Caption { text: "CREDITS"; }
                             Text { text: "Icons: Material Symbols by Google, Apache License 2.0."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
-                            Text { text: "Typeface: Lexend by Bonnie Shaw, Thomas Jockin, Santiago Orozco and Hector Gomez, SIL Open Font License 1.1."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                            Text { text: "Typeface: Lexend, copyright 2019 The Lexend Project Authors, SIL Open Font License 1.1."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
                             Text { text: "Interface: Slint (slint.dev). Written in Rust."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
                             Text { text: "Libraries: serialport, tungstenite, ureq, sysinfo, tray-icon, auto-launch, rfd and others, each under its own license."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
                             Text { text: "Firmware: Arduino core for AVR, arduino-pico, Adafruit TinyUSB and HID-Project."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
                             Text {
-                                text: "OBS Studio, Discord, Elgato, Philips Hue and Home Assistant are trademarks of their owners. OpenDesk is an independent project and is not affiliated with or endorsed by any of them.";
+                                text: "The full list of libraries and licences is in THIRD-PARTY-NOTICES.md, next to the app.\n\nOBS Studio, Discord, Elgato, Philips Hue and Home Assistant are trademarks of their owners. OpenDesk is an independent project and is not affiliated with or endorsed by any of them.";
                                 color: Theme.dim;
                                 font-size: 11px;
                                 wrap: word-wrap;

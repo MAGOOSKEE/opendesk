@@ -35,8 +35,9 @@ and set every key from a desktop app. No cloud, no account.
 ## Status
 
 Early. Everything here was built and tested on **Windows 10/11 with a Pro Micro (ATmega32U4) deck of 15 keys** and a
-Raspberry Pi Pico with an OLED. The Key Light, Home Assistant and Hue integrations are tested against mock servers
-only, and firmware flashing against a fake bootloader.
+Raspberry Pi Pico with a screen; firmware updates from the app have been run on both boards. The Key Light, Home
+Assistant and Hue integrations are tested against mock servers only, and more than one screen has not been tried on
+real hardware.
 macOS and Linux builds come from CI and are **untested on real hardware**.
 
 | Platform | Download | Notes |
@@ -120,8 +121,10 @@ Key icons are Google's Material Symbols (Apache-2.0), embedded at build time: se
 - Hold-to-repeat and acceleration for encoder volume, and named profiles with per-app switching.
 - More Media Display pages (now playing, per-app volume).
 - More Discord controls (push to talk, voice channel and volume), Spotify, Twitch, multi-actions.
-- Installer and signed builds. Firmware flashing has only been tried against a fake bootloader so far.
+- Installer and signed builds.
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE). Free for personal and other non-commercial use.
+[PolyForm Noncommercial 1.0.0](LICENSE). Free for personal and other non-commercial use. What OpenDesk includes from
+others, and their licences, is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The interface is made with
+[Slint](https://slint.dev).

@@ -203,7 +203,8 @@ pub fn valid_hex(s: &str) -> bool {
 pub fn default_for(action: &Action, pc: &PcAction, discord: &discord::State) -> Option<IconSpec> {
     let i = |n: &str| Some(IconSpec::new(n, "FFFFFF"));
     match action {
-        Action::None | Action::Key { .. } => None,
+        Action::None => None,
+        Action::Key { .. } => i("keycap"),
         Action::Text(_) => i("text_fields"),
         Action::Media(c) => match *c {
             0x00CD => i("play_arrow"),

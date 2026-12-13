@@ -131,8 +131,8 @@ pub fn shortcut_text(table: &[(String, u8)], mods: u8, code: u8) -> String {
 pub fn summary(table: &[(String, u8)], a: &Action, pc: &PcAction) -> (String, &'static str, i32) {
     match a {
         Action::None => ("Unassigned".into(), "NONE", 0),
-        Action::Key { mods, code } => (shortcut_text(table, *mods, *code), "SHORTCUT", 1),
-        Action::Media(c) => (media_name(*c), "MEDIA", 2),
+        Action::Key { mods, code } => (format!("Keyboard:\n{}", shortcut_text(table, *mods, *code)), "", 1),
+        Action::Media(c) => (format!("Media:\n{}", media_name(*c)), "", 2),
         Action::Text(t) => (format!("\"{t}\""), "TEXT", 3),
         Action::App => {
             let title = if pc.kind.is_empty() { "Not set".to_string() } else { integrations::describe(&pc.kind, &pc.arg) };

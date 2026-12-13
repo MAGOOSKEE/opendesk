@@ -16,6 +16,7 @@ mod icons;
 mod integrations;
 mod keys;
 mod obs;
+mod printsheet;
 mod tray;
 #[cfg(test)]
 mod testhttp;
@@ -65,6 +66,8 @@ struct Dev {
     page: usize,
     down: Vec<bool>,
     sliders: Vec<u16>,
+    /// How far each encoder has been turned since it connected, for the input test.
+    turned: Vec<i32>,
     /// Media Display state: where the user is, what is on the screen now, and whether it must be redrawn.
     nav: display::Nav,
     /// What each screen shows now.
@@ -91,6 +94,7 @@ impl Dev {
             page: 0,
             down: vec![false; keys],
             sliders: vec![0; sliders],
+            turned: Vec::new(),
             nav: display::Nav::default(),
             shown: Vec::new(),
             redraw: true,
@@ -188,6 +192,8 @@ struct State {
     sl_ids: Vec<&'static str>,
     enc_ids: Vec<&'static str>,
     pc_choices: Vec<discovery::Choice>,
+    /// Keycaps that are not single size on the printout: input to (width, height) in caps.
+    cap_sizes: HashMap<usize, (u8, u8)>,
     /// Icon being edited for the selected key: `None` means automatic.
     ed_icon: Option<icons::IconSpec>,
     /// Slider selected for editing, and its latest unsent value (sent at most ten times a second).
@@ -454,7 +460,6 @@ impl App {
             }
             st.ed_icon = Some(spec);
         }
-        self.icon_close();
         self.on_changed();
         self.refresh_icon_props();
     }
@@ -629,6 +634,7 @@ impl App {
         drop(ui);
         self.refresh_sliders();
         self.refresh_home();
+        self.refresh_test();
     }
 
     fn refresh_sliders(&self) {
@@ -872,6 +878,142 @@ impl App {
             let b = ui.global::<Backend>();
             b.set_owner_avatar(image);
             b.set_has_owner_avatar(true);
+        }
+    }
+
+    // ---- input test and calibration ----
+
+    fn refresh_test(&self) {
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        if !b.get_test_open() {
+            return;
+        }
+        let st = self.st.borrow();
+        let Some(d) = st.dev() else {
+            b.set_test_keys(ModelRc::default());
+            b.set_test_encoders(ModelRc::default());
+            b.set_test_sliders(ModelRc::default());
+            return;
+        };
+        let keys: Vec<TestKey> = (0..d.caps.keys)
+            .map(|i| TestKey { name: d.input_name(i).into(), down: d.down.get(i).copied().unwrap_or(false) })
+            .collect();
+        let buttons = d.encoder_buttons();
+        let encoders: Vec<TestEncoder> = (0..d.desc.encoders.len())
+            .map(|e| {
+                let c = st.cfg.encoder_calib(&d.id, e);
+                TestEncoder {
+                    turned: d.turned.get(e).copied().unwrap_or(0),
+                    down: buttons.get(e).copied().flatten().and_then(|k| d.down.get(k).copied()).unwrap_or(false),
+                    low: c.min as f32,
+                    high: c.max as f32,
+                    log: c.log,
+                }
+            })
+            .collect();
+        let sliders: Vec<TestSlider> = d
+            .sliders
+            .iter()
+            .enumerate()
+            .map(|(s, raw)| {
+                let c = st.cfg.slider_calib(&d.id, s);
+                let position = *raw as f32 / 1023.0;
+                TestSlider { raw: *raw as i32, position, level: c.level(position), low: c.min as f32, high: c.max as f32, log: c.log }
+            })
+            .collect();
+        b.set_test_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        b.set_test_encoders(ModelRc::from(Rc::new(VecModel::from(encoders))));
+        b.set_test_sliders(ModelRc::from(Rc::new(VecModel::from(sliders))));
+    }
+
+    fn test_calibrate(&self, encoder: bool, index: i32, low: f32, high: f32, log: bool) {
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(id) = st.dev().map(|d| d.id.clone()) else { return };
+            let c = calib::Calib::new(low.round().clamp(0.0, 100.0) as u8, high.round().clamp(0.0, 100.0) as u8, log);
+            if encoder {
+                st.cfg.set_encoder_calib(&id, index.max(0) as usize, c);
+            } else {
+                st.cfg.set_slider_calib(&id, index.max(0) as usize, c);
+            }
+            st.cfg.save();
+        }
+        self.refresh_test();
+    }
+
+    // ---- the keycap printout ----
+
+    fn refresh_print_keys(&self) {
+        let st = self.st.borrow();
+        let ui = self.ui();
+        let keys: Vec<PrintKey> = st.dev().map_or_else(Vec::new, |d| {
+            (0..d.caps.keys)
+                .map(|i| {
+                    let (w, h) = st.cap_sizes.get(&i).copied().unwrap_or((1, 1));
+                    PrintKey { name: d.input_name(i).into(), w: w as i32, h: h as i32 }
+                })
+                .collect()
+        });
+        ui.global::<Backend>().set_print_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+    }
+
+    fn print_cycle(&self, input: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let size = st.cap_sizes.entry(input.max(0) as usize).or_insert((1, 1));
+            *size = match *size {
+                (1, 1) => (2, 1),
+                (2, 1) => (1, 2),
+                (1, 2) => (2, 2),
+                _ => (1, 1),
+            };
+        }
+        self.refresh_print_keys();
+    }
+
+    fn keycap_labels(&self, all_pages: bool) -> Vec<printsheet::Label> {
+        let st = self.st.borrow();
+        let Some(d) = st.dev() else { return Vec::new() };
+        let pages = if all_pages { 0..d.caps.pages.max(1) } else { d.page..d.page + 1 };
+        let mut out = Vec::new();
+        for page in pages {
+            for input in 0..d.caps.keys {
+                let slot = d.caps.slot_index(page, input);
+                let action = d.draft.get(&slot).cloned().or_else(|| d.slots.get(slot).cloned()).unwrap_or_default();
+                let pc = st.cfg.pc_action(&d.id, slot);
+                let label = st.cfg.label(&d.id, slot).trim().to_string();
+                let icon = match st.cfg.icon(&d.id, slot) {
+                    Some(s) if s.name == "none" => None,
+                    Some(s) => Some(s.clone()),
+                    None => self.default_icon(&action, &pc, &discord::State::default()),
+                };
+                if action == Action::None && label.is_empty() && icon.is_none() {
+                    continue;
+                }
+                let text = if label.is_empty() { keys::summary(&self.table, &action, &pc).0 } else { label };
+                let (w, h) = st.cap_sizes.get(&input).copied().unwrap_or((1, 1));
+                out.push(printsheet::Label { place: format!("Page {}, {}", page + 1, d.input_name(input)), text, icon, w, h });
+            }
+        }
+        out
+    }
+
+    fn print_make(&self, width: &str, height: &str, gap: &str, colour: bool, all_pages: bool) {
+        let say = |m: &str| self.ui().global::<Backend>().set_print_message(m.into());
+        let cap = match printsheet::Cap::parse(width, height, gap) {
+            Ok(c) => c,
+            Err(e) => return say(&e),
+        };
+        let labels = self.keycap_labels(all_pages);
+        if labels.is_empty() {
+            return say("There is nothing to print: no key has an action, label or icon.");
+        }
+        let Some(path) = config::path().map(|p| p.with_file_name("keycaps.html")) else { return say("No folder to write to.") };
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&path, printsheet::page(&labels, cap, colour)));
+        match written.map_err(|e| e.to_string()).and_then(|_| integrations::launch(&format!("\"{}\"", path.display()))) {
+            Ok(()) => say(&format!("Opened {} labels in your browser. Print them at 100%.", labels.len())),
+            Err(e) => say(&e),
         }
     }
 
@@ -2516,6 +2658,12 @@ impl App {
         b.set_wiz_screen_names(ModelRc::from(Rc::new(VecModel::from(names))));
         b.set_wiz_screen_index(wizard::choice_index(&form).and_then(|c| choices.iter().position(|&i| i == c)).map_or(0, |i| i as i32 + 1));
         b.set_wiz_has_screen(form.screen.is_some());
+        b.set_wiz_key_count(form.key_total() as i32);
+        let listed = |s: &str| s.split(',').filter(|x| !x.trim().is_empty()).count() as i32;
+        b.set_wiz_row_count(listed(&form.matrix_rows));
+        b.set_wiz_col_count(listed(&form.matrix_cols));
+        b.set_wiz_enc_count(form.encoder_count() as i32);
+        b.set_wiz_slider_count(form.slider_count() as i32);
 
         b.set_wiz_role(match form.role {
             2 => 1,
@@ -2765,42 +2913,24 @@ impl App {
             };
             (0..wizard::SCREEN_CHOICES.len()).filter(|&i| supported.contains(&wizard::SCREEN_CHOICES[i].kind)).collect::<Vec<usize>>()
         };
-        self.wiz_form(|f, _| match kind {
-            "role" => {
-                f.role = [1, 2, 3][v.clamp(0, 2) as usize];
-                if f.role == 2 {
-                    // A media display has no keys: forget any that were typed.
-                    f.matrix = false;
-                    f.key_pins.clear();
-                    f.matrix_rows.clear();
-                    f.matrix_cols.clear();
-                    f.rows.clear();
-                    f.cols.clear();
-                }
+        let change = self.wiz_form(|f, _| match kind {
+            "clear" => {
+                f.clear_inputs();
+                Ok(())
             }
-            "matrix" => f.matrix = v == 1,
-            "diode" => f.diode = v.clamp(0, 2) as u8,
-            "pages" => f.pages = v.clamp(1, 8) as u8,
-            "indicator" => f.indicator = v.clamp(0, 3) as u8,
-            "ledlow" => f.led_low = v == 1,
-            "encrev" => f.enc_reverse = v == 1,
-            "enchalf" => f.enc_half = v == 1,
-            "sliderinv" => f.slider_invert = v == 1,
-            "beep" => f.buzzer_beep = v == 1,
-            "sounds" => f.buzzer_sounds = v == 1,
-            "ledfill" => f.led_fill = v == 1,
-            "screen" => match if v <= 0 { None } else { kinds_for_screen.get(v as usize - 1).copied() } {
-                Some(i) => f.set_screen_choice(&wizard::SCREEN_CHOICES[i]),
-                None => f.set_screen(None),
-            },
-            k if k.starts_with("xscreen") => {
-                if let Ok(n) = k["xscreen".len()..].parse::<usize>() {
-                    let pick = if v <= 0 { None } else { kinds_for_screen.get(v as usize - 1).copied() };
-                    f.set_extra_choice(n, pick.map(|i| &wizard::SCREEN_CHOICES[i]));
-                }
+            "keys" => f.change_keys(v == 1),
+            "rows" => f.change_matrix(true, v == 1),
+            "cols" => f.change_matrix(false, v == 1),
+            "enc" => f.change_encoders(v == 1),
+            "slider" => f.change_sliders(v == 1),
+            _ => {
+                wiz_set(f, kind, v, &kinds_for_screen);
+                Ok(())
             }
-            _ => {}
         });
+        if let Some(Err(e)) = change {
+            self.toast(&e);
+        }
         self.wiz_show();
     }
 
@@ -3060,6 +3190,16 @@ impl App {
                 self.refresh_ui();
             }
             DevMsg::Rotate(id, e, n) => {
+                {
+                    let mut st = self.st.borrow_mut();
+                    if let Some(d) = st.devs.iter_mut().find(|d| d.id == id) {
+                        if d.turned.len() <= e {
+                            d.turned.resize(e + 1, 0);
+                        }
+                        d.turned[e] += n;
+                    }
+                }
+                self.refresh_test();
                 let input = {
                     let st = self.st.borrow();
                     st.devs.iter().find(|d| d.id == id).map(|d| d.caps.keys + 2 * e + usize::from(n < 0))
@@ -3103,6 +3243,7 @@ impl App {
                 }
                 if changed_current {
                     self.refresh_sliders();
+                    self.refresh_test();
                 }
             }
             DevMsg::Page(id, p) => {
@@ -3248,6 +3389,46 @@ impl App {
             }
             Report::Discovered(source, found) => self.discovered(source, found),
         }
+    }
+}
+
+/// One choice made on the Devices page, applied to the form.
+fn wiz_set(f: &mut wizard::Form, kind: &str, v: i32, kinds_for_screen: &[usize]) {
+    let screen = || if v <= 0 { None } else { kinds_for_screen.get(v as usize - 1).copied() };
+    match kind {
+        "role" => {
+            f.role = [1, 2, 3][v.clamp(0, 2) as usize];
+            if f.role == 2 {
+                // A media display has no keys: forget any that were typed.
+                f.matrix = false;
+                f.key_pins.clear();
+                f.matrix_rows.clear();
+                f.matrix_cols.clear();
+                f.rows.clear();
+                f.cols.clear();
+            }
+        }
+        "matrix" => f.matrix = v == 1,
+        "diode" => f.diode = v.clamp(0, 2) as u8,
+        "pages" => f.pages = v.clamp(1, 8) as u8,
+        "indicator" => f.indicator = v.clamp(0, 3) as u8,
+        "ledlow" => f.led_low = v == 1,
+        "encrev" => f.enc_reverse = v == 1,
+        "enchalf" => f.enc_half = v == 1,
+        "sliderinv" => f.slider_invert = v == 1,
+        "beep" => f.buzzer_beep = v == 1,
+        "sounds" => f.buzzer_sounds = v == 1,
+        "ledfill" => f.led_fill = v == 1,
+        "screen" => match screen() {
+            Some(i) => f.set_screen_choice(&wizard::SCREEN_CHOICES[i]),
+            None => f.set_screen(None),
+        },
+        k if k.starts_with("xscreen") => {
+            if let Ok(n) = k["xscreen".len()..].parse::<usize>() {
+                f.set_extra_choice(n, screen().map(|i| &wizard::SCREEN_CHOICES[i]));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3480,6 +3661,7 @@ fn main() {
             sl_ids: Vec::new(),
             enc_ids: Vec::new(),
             pc_choices: Vec::new(),
+            cap_sizes: HashMap::new(),
             ed_icon: None,
             picker_tab: 0,
             sel_slider: None,
@@ -3608,6 +3790,16 @@ fn main() {
         b.on_pc_choice_picked(move |i| a.pc_choice_picked(i));
         let a = app.clone();
         b.on_pc_refresh(move || a.pc_refresh());
+        let a = app.clone();
+        b.on_test_refresh(move || a.refresh_test());
+        let a = app.clone();
+        b.on_test_calibrate(move |enc, i, low, high, log| a.test_calibrate(enc, i, low, high, log));
+        let a = app.clone();
+        b.on_print_start(move || a.refresh_print_keys());
+        let a = app.clone();
+        b.on_print_cycle(move |i| a.print_cycle(i));
+        let a = app.clone();
+        b.on_print_make(move |w, h, g, colour, all| a.print_make(&w, &h, &g, colour, all));
         b.on_open_link(|url| drop(integrations::launch(&url)));
         let (a, avatar_tx) = (app.clone(), msg_tx.clone());
         let demo = std::env::args().any(|x| x == "--demo");
@@ -3780,6 +3972,44 @@ fn main() {
     }
     if args.iter().any(|a| ["--demo-key", "--demo-encoder", "--demo-slider", "--demo-picker", "--demo-draft", "--demo-quick"].contains(&a.as_str())) {
         ui.global::<Backend>().set_page(0);
+    }
+    for flag in ["--demo-icon", "--demo-print", "--demo-test", "--demo-wizard"] {
+        let Some(at) = args.iter().position(|a| a == flag) else { continue };
+        let step: i32 = args.get(at + 1).and_then(|v| v.parse().ok()).unwrap_or(1);
+        let a = app.clone();
+        Timer::single_shot(Duration::from_millis(1500), move || {
+            let ui = a.ui();
+            let b = ui.global::<Backend>();
+            match flag {
+                "--demo-icon" => {
+                    b.set_page(0);
+                    a.select(13);
+                    a.icon_open();
+                }
+                "--demo-print" => {
+                    b.set_page(0);
+                    a.refresh_print_keys();
+                    a.print_cycle(0);
+                    b.set_print_open(true);
+                }
+                "--demo-test" => {
+                    b.set_page(2);
+                    b.set_test_open(true);
+                    a.refresh_test();
+                }
+                _ => {
+                    b.set_page(2);
+                    a.wiz_new(1);
+                    a.wiz_choice("clear", 0);
+                    for (kind, times) in [("keys", 6), ("enc", 2), ("slider", 2)] {
+                        for _ in 0..times {
+                            a.wiz_choice(kind, 1);
+                        }
+                    }
+                    b.set_device_step(step);
+                }
+            }
+        });
     }
     if args.iter().any(|a| a == "--demo-quick") {
         let a = app.clone();

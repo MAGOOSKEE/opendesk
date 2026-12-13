@@ -332,6 +332,129 @@ impl Form {
         self.scr = default_scr(self.chip, kind);
     }
 
+    // ---- the guided setup: add and remove inputs without typing pin numbers ----
+
+    fn used_pins(&self) -> Vec<u8> {
+        let mut lists = vec![&self.key_pins, &self.matrix_rows, &self.matrix_cols, &self.sliders, &self.led_pins, &self.strip_pin, &self.buzzer_pin];
+        lists.extend(self.enc.iter());
+        let mut used: Vec<u8> = lists.iter().filter_map(|s| parse_pins(self.chip, s).ok()).flatten().collect();
+        // A screen's pins count too.
+        let screen_pins = |kind: Option<u8>, scr: &[String; 8]| -> Vec<u8> {
+            screen_labels(kind).iter().enumerate().filter(|(_, l)| l.ends_with("pin")).filter_map(|(i, _)| parse_pin(self.chip, &scr[i]).ok()).collect()
+        };
+        used.extend(screen_pins(self.screen, &self.scr));
+        for s in &self.extra {
+            used.extend(screen_pins(s.kind, &s.scr));
+        }
+        used
+    }
+
+    /// The next pin nothing uses. Analog pins are handed out last, since only they can read a slider.
+    fn free_pin(&self, analog: bool) -> Option<u8> {
+        let used = self.used_pins();
+        let analogs = self.chip.analog_pins();
+        let mut pins = if analog { analogs.clone() } else { self.chip.pins() };
+        if !analog {
+            pins.sort_by_key(|p| analogs.contains(p));
+        }
+        pins.into_iter().find(|p| !used.contains(p))
+    }
+
+    /// Starts a new device with nothing wired.
+    pub fn clear_inputs(&mut self) {
+        self.matrix = false;
+        self.key_pins.clear();
+        self.matrix_rows.clear();
+        self.matrix_cols.clear();
+        self.rows.clear();
+        self.cols.clear();
+        self.enc = Default::default();
+        self.sliders.clear();
+    }
+
+    pub fn key_total(&self) -> usize {
+        let count = |s: &str| parse_pins(self.chip, s).map_or(0, |v| v.len());
+        if self.matrix {
+            count(&self.matrix_rows) * count(&self.matrix_cols)
+        } else {
+            count(&self.key_pins)
+        }
+    }
+
+    pub fn encoder_count(&self) -> usize {
+        self.enc.iter().take_while(|e| !e.trim().is_empty()).count()
+    }
+
+    pub fn slider_count(&self) -> usize {
+        parse_pins(self.chip, &self.sliders).map_or(0, |v| v.len())
+    }
+
+    fn change_list(&mut self, which: Id, add: bool) -> Result<(), String> {
+        let current = match which {
+            Id::KeyPins => &self.key_pins,
+            Id::MatrixRows => &self.matrix_rows,
+            Id::MatrixCols => &self.matrix_cols,
+            _ => &self.sliders,
+        };
+        let mut pins = parse_pins(self.chip, current)?;
+        if add {
+            let analog = which == Id::Sliders;
+            let pin = self.free_pin(analog).ok_or(if analog { "No analog pin is free for another slider." } else { "No pin is free." })?;
+            pins.push(pin);
+        } else {
+            pins.pop();
+        }
+        let text = pins_text(self.chip, &pins);
+        self.set(which, &text);
+        Ok(())
+    }
+
+    /// One key more or less, when each key has its own pin.
+    pub fn change_keys(&mut self, add: bool) -> Result<(), String> {
+        self.change_list(Id::KeyPins, add)?;
+        // A full rectangle, as close to five across as the count allows.
+        let n = self.key_total();
+        let across = (1..=n.min(8)).filter(|c| n % c == 0).min_by_key(|c| c.abs_diff(5)).unwrap_or(n);
+        let across = if across == 1 && n > 8 { n } else { across };
+        self.rows = if n == 0 { String::new() } else { (n / across).to_string() };
+        self.cols = if n == 0 { String::new() } else { across.to_string() };
+        Ok(())
+    }
+
+    /// One matrix row or column more or less.
+    pub fn change_matrix(&mut self, rows: bool, add: bool) -> Result<(), String> {
+        self.change_list(if rows { Id::MatrixRows } else { Id::MatrixCols }, add)
+    }
+
+    pub fn change_sliders(&mut self, add: bool) -> Result<(), String> {
+        if add && self.slider_count() >= self.chip.analog_pins().len().min(4) {
+            return Err(format!("A {} can read {} sliders.", self.chip.name(), self.chip.analog_pins().len().min(4)));
+        }
+        self.change_list(Id::Sliders, add)
+    }
+
+    pub fn change_encoders(&mut self, add: bool) -> Result<(), String> {
+        let n = self.encoder_count();
+        if !add {
+            if n > 0 {
+                self.enc[n - 1].clear();
+            }
+            return Ok(());
+        }
+        if n >= 4 {
+            return Err("The board firmware handles up to 4 encoders.".into());
+        }
+        // A, B and the push button.
+        for _ in 0..3 {
+            let pin = self.free_pin(false).ok_or("Not enough free pins for another encoder.")?;
+            if !self.enc[n].is_empty() {
+                self.enc[n].push_str(", ");
+            }
+            self.enc[n].push_str(&pin_text(self.chip, pin));
+        }
+        Ok(())
+    }
+
     pub fn to_descriptor(&self) -> Result<Descriptor, String> {
         let c = self.chip;
         let keys;
@@ -630,6 +753,37 @@ mod tests {
         assert!(parse_pin(Chip::Pico, "banana").is_err());
         assert_eq!(pin_text(Chip::ProMicro, 19), "A1");
         assert_eq!(pin_text(Chip::Pico, 4), "GP4");
+    }
+
+    #[test]
+    fn the_guided_setup_picks_free_pins() {
+        for chip in [Chip::ProMicro, Chip::Pico] {
+            let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), chip);
+            f.clear_inputs();
+            assert_eq!((f.key_total(), f.encoder_count(), f.slider_count()), (0, 0, 0));
+            for _ in 0..6 {
+                f.change_keys(true).unwrap();
+            }
+            f.change_encoders(true).unwrap();
+            f.change_encoders(true).unwrap();
+            f.change_sliders(true).unwrap();
+            f.change_sliders(true).unwrap();
+            assert_eq!((f.key_total(), f.encoder_count(), f.slider_count()), (6, 2, 2));
+            let d = f.to_descriptor().unwrap();
+            let problems = d.check(chip, None);
+            // Only the Pro Micro's small store may complain; no pin is ever handed out twice.
+            assert!(problems.iter().all(|p| !p.text.contains("used twice") && !p.text.contains("The grid")), "{problems:?}");
+            f.change_encoders(false).unwrap();
+            f.change_sliders(false).unwrap();
+            f.change_keys(false).unwrap();
+            assert_eq!((f.key_total(), f.encoder_count(), f.slider_count()), (5, 1, 1));
+        }
+        let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        f.clear_inputs();
+        for _ in 0..3 {
+            f.change_sliders(true).unwrap();
+        }
+        assert!(f.change_sliders(true).is_err(), "a Pico has three analog pins");
     }
 
     #[test]

@@ -134,7 +134,12 @@ export struct DeckArt {
 }
 
 export global Backend {
-    // 0 Keys, 1 Integrations, 2 Devices, 3 Options, 4 Home
+    // Credits page
+    in property <image> owner-avatar;
+    in property <bool> has-owner-avatar;
+    callback credits-shown();
+    callback open-link(string);
+    // 0 Keys, 1 Integrations, 2 Devices, 3 Options, 4 Home, 5 Credits
     in-out property <int> page: 4;
     in property <[StatusInfo]> statuses;
     in property <[DeckArt]> decks;
@@ -874,6 +879,27 @@ component DeckPicture inherits Rectangle {
     }
 }
 
+// A name that opens its web page when clicked.
+component Link inherits Text {
+    in property <string> url;
+    color: link-area.has-hover ? Theme.text : Theme.accent;
+    link-area := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { Backend.open-link(root.url); }
+    }
+}
+
+// One piece of other people's work: its name (a link), its licence and what it is used for.
+component CreditLine inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> url;
+    in property <string> note;
+    spacing: 8px;
+    alignment: start;
+    Link { text: root.name; url: root.url; font-size: 13px; font-weight: 600; width: 150px; }
+    Text { text: root.note; color: Theme.dim; font-size: 12px; wrap: word-wrap; width: 390px; }
+}
+
 component Page inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
@@ -1204,6 +1230,7 @@ export component MainWindow inherits Window {
             NavItem { text: "Integrations"; compact: Backend.collapsed; icon: @image-url("../../../assets/icons/material/extension.svg"); active: Backend.page == 1; clicked => { Backend.page = 1; } }
             NavItem { text: "Devices"; compact: Backend.collapsed; icon: @image-url("../../../assets/icons/material/usb.svg"); active: Backend.page == 2; clicked => { Backend.page = 2; } }
             NavItem { text: "Options"; compact: Backend.collapsed; icon: @image-url("../../../assets/icons/material/settings.svg"); active: Backend.page == 3; clicked => { Backend.page = 3; } }
+            NavItem { text: "Credits"; compact: Backend.collapsed; icon: @image-url("../../../assets/icons/material/favorite.svg"); active: Backend.page == 5; clicked => { Backend.page = 5; Backend.credits-shown(); } }
         }
 
         // Device status
@@ -2426,8 +2453,10 @@ export component MainWindow inherits Window {
                 y: 84px;
                 width: min(parent.width, 600px);
                 height: parent.height - 84px;
+                content-width: self.width - 16px;
                 content-height: ocol.preferred-height + 20px;
                 ocol := VerticalLayout {
+                    width: min(parent.width, 600px) - 16px;
                     spacing: 14px;
                     alignment: start;
 
@@ -2554,18 +2583,99 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                }
+            }
+        }
+
+        // ======== Credits ========
+        if Backend.page == 5: Page {
+            title: "Credits";
+            subtitle: "Who made this, and how.";
+            width: parent.width;
+            height: parent.height;
+
+            credits-scroll := ScrollView {
+                x: 0px;
+                y: 70px;
+                width: min(parent.width, 640px);
+                height: parent.height - 70px;
+                content-width: min(parent.width, 640px) - 16px;
+                content-height: who.preferred-height + 20px;
+                who := VerticalLayout {
+                    width: credits-scroll.width - 16px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    Card {
+                        height: 120px;
+                        Rectangle {
+                            x: 20px;
+                            y: 28px;
+                            width: 64px;
+                            height: 64px;
+                            border-radius: 32px;
+                            clip: true;
+                            background: Theme.accent;
+                            if !Backend.has-owner-avatar: Text {
+                                text: "M";
+                                color: Theme.accent-ink;
+                                font-size: 26px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            if Backend.has-owner-avatar: Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: Backend.owner-avatar;
+                                image-fit: cover;
+                            }
+                        }
+                        Link { x: 104px; y: 24px; text: "MAGOOSKEE"; url: "https://github.com/MAGOOSKEE"; font-size: 17px; font-weight: 700; }
+                        Text { x: 104px; y: 52px; text: "github.com/MAGOOSKEE"; color: Theme.dim; font-size: 12px; }
+                        Text { x: 104px; y: 78px; text: "Project owner, built and maintains OpenDesk."; color: Theme.text; font-size: 13px; }
+                    }
+
                     Card {
                         height: ccol.preferred-height;
                         ccol := VerticalLayout {
                             padding: 20px;
-                            spacing: 8px;
-                            alignment: start;
-                            Caption { text: "CREDITS"; }
-                            Text { text: "Icons: Material Symbols by Google, Apache License 2.0."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
-                            Text { text: "Typeface: Lexend, copyright 2019 The Lexend Project Authors, SIL Open Font License 1.1."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
-                            Text { text: "Interface: Slint (slint.dev). Written in Rust."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
-                            Text { text: "Libraries: serialport, tungstenite, ureq, sysinfo, tray-icon, auto-launch, rfd and others, each under its own license."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
-                            Text { text: "Firmware: Arduino core for AVR, arduino-pico, Adafruit TinyUSB and HID-Project."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                            spacing: 12px;
+                            Text { text: "Contributors"; color: Theme.text; font-size: 17px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                alignment: start;
+                                Rectangle {
+                                    width: 44px;
+                                    height: 44px;
+                                    border-radius: 22px;
+                                    border-width: 2px;
+                                    border-color: Theme.accent;
+                                    Text { text: "+"; color: Theme.accent; font-size: 22px; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                Text {
+                                    width: 500px;
+                                    text: "This spot is saved for you. A bug report, an idea, a photo of the deck you built or a pull request all count, and you do not need to be an expert to send one. Come and help make OpenDesk better.";
+                                    color: Theme.dim;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Card {
+                        height: tcol.preferred-height;
+                        tcol := VerticalLayout {
+                            padding: 20px;
+                            spacing: 10px;
+                            Text { text: "Third-party software"; color: Theme.text; font-size: 17px; font-weight: 700; }
+                            CreditLine { name: "Slint"; url: "https://slint.dev"; note: "The interface toolkit. Slint Royalty-free License 2.0."; }
+                            CreditLine { name: "Material Symbols"; url: "https://fonts.google.com/icons"; note: "Key and sidebar icons, by Google. Apache License 2.0."; }
+                            CreditLine { name: "Lexend"; url: "https://github.com/googlefonts/lexend"; note: "The typeface, copyright 2019 The Lexend Project Authors. SIL Open Font License 1.1."; }
+                            CreditLine { name: "Rust libraries"; url: "https://crates.io"; note: "serialport, tungstenite, ureq, sysinfo, tray-icon, auto-launch, rfd and others, each under its own licence."; }
+                            CreditLine { name: "Board firmware"; url: "https://github.com/earlephilhower/arduino-pico"; note: "Arduino core for AVR, arduino-pico, Adafruit libraries and HID-Project."; }
                             Text {
                                 text: "The full list of libraries and licences is in THIRD-PARTY-NOTICES.md, next to the app.\n\nOBS Studio, Discord, Elgato, Philips Hue and Home Assistant are trademarks of their owners. OpenDesk is an independent project and is not affiliated with or endorsed by any of them.";
                                 color: Theme.dim;

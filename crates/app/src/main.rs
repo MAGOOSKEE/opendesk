@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod appicon;
+mod avatar;
 mod backup;
 mod board;
 mod calib;
@@ -46,6 +47,7 @@ slint::include_modules!();
 enum Msg {
     Device(DevMsg),
     Report(Report),
+    Avatar(std::path::PathBuf),
 }
 
 /// A connected deck as the window knows it.
@@ -860,6 +862,17 @@ impl App {
         }
         self.show_choices();
         self.refresh_home();
+    }
+
+    // ---- credits ----
+
+    fn show_avatar(&self, path: &std::path::Path) {
+        if let Ok(image) = slint::Image::load_from_path(path) {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            b.set_owner_avatar(image);
+            b.set_has_owner_avatar(true);
+        }
     }
 
     // ---- home ----
@@ -2961,6 +2974,7 @@ impl App {
         match m {
             Msg::Device(d) => self.handle_device(d),
             Msg::Report(r) => self.handle_report(r),
+            Msg::Avatar(path) => self.show_avatar(&path),
         }
     }
 
@@ -3594,6 +3608,22 @@ fn main() {
         b.on_pc_choice_picked(move |i| a.pc_choice_picked(i));
         let a = app.clone();
         b.on_pc_refresh(move || a.pc_refresh());
+        b.on_open_link(|url| drop(integrations::launch(&url)));
+        let (a, avatar_tx) = (app.clone(), msg_tx.clone());
+        let demo = std::env::args().any(|x| x == "--demo");
+        let asked = std::cell::Cell::new(false);
+        b.on_credits_shown(move || {
+            if let Some(path) = avatar::cached() {
+                a.show_avatar(&path);
+            } else if !demo && !asked.replace(true) {
+                let tx = avatar_tx.clone();
+                std::thread::spawn(move || {
+                    if let Some(path) = avatar::fetch() {
+                        drop(tx.send(Msg::Avatar(path)));
+                    }
+                });
+            }
+        });
         let a = app.clone();
         b.on_sidebar_toggle(move || {
             let ui = a.ui();

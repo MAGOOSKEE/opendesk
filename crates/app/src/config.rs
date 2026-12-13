@@ -61,6 +61,10 @@ pub struct Config {
     pub ha: crate::homeassistant::Settings,
     pub hue: crate::hue::Settings,
     pub start_hidden: bool,
+    /// The sidebar shows icons only.
+    pub sidebar_collapsed: bool,
+    /// OBS has answered at least once, so its actions are worth offering while it is closed.
+    pub obs_linked: bool,
     /// Brightness of deck screens in percent. None means full.
     pub screen_brightness: Option<u8>,
     /// True when the user turned the deck's clicks and beeps off.
@@ -364,6 +368,8 @@ impl Config {
                         "deck_sounds" => c.sounds_off = v == "0",
                         "value_feedback" => c.value_feedback = v.parse::<u8>().unwrap_or(0).min(3),
                         "start_hidden" => c.start_hidden = v == "1",
+                        "sidebar_collapsed" => c.sidebar_collapsed = v == "1",
+                        "obs_linked" => c.obs_linked = v == "1",
                         _ => {}
                     }
                 }
@@ -492,6 +498,11 @@ impl Config {
             out.push_str(&format!("set\tvalue_feedback\t{}\n", self.value_feedback));
         }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
+        for (key, on) in [("sidebar_collapsed", self.sidebar_collapsed), ("obs_linked", self.obs_linked)] {
+            if on {
+                out.push_str(&format!("set\t{key}\t1\n"));
+            }
+        }
         out
     }
 
@@ -530,6 +541,8 @@ mod tests {
         c.obs.password = "p w".into();
         c.discord.client_id = "123".into();
         c.start_hidden = true;
+        c.sidebar_collapsed = true;
+        c.obs_linked = true;
         let d = Config::parse(&c.serialize());
         assert_eq!(d.display_name("B7936151", "Deck"), "Desk Pico");
         assert_eq!(d.display_name("other", "Deck"), "Deck");
@@ -541,7 +554,7 @@ mod tests {
         assert_eq!(d.obs.port, 4456);
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
-        assert!(d.start_hidden);
+        assert!(d.start_hidden && d.sidebar_collapsed && d.obs_linked);
     }
 
     #[test]

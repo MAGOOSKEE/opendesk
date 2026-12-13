@@ -7,6 +7,7 @@ mod calib;
 mod config;
 mod devices;
 mod discord;
+mod discovery;
 mod display;
 mod flasher;
 mod gpu;
@@ -176,6 +177,15 @@ struct State {
     wiz_focus: Option<(usize, usize)>,
     metrics: std::sync::Arc<std::sync::Mutex<display::Metrics>>,
     obs_connected: bool,
+    /// What the integrations say they have, which sources are being asked, and what went wrong last time.
+    catalog: discovery::Catalog,
+    finding: Vec<discovery::Source>,
+    find_errors: Vec<(discovery::Source, String)>,
+    /// What each filtered dropdown lists, so a position in it can be turned back into the thing.
+    cats: Vec<usize>,
+    sl_ids: Vec<&'static str>,
+    enc_ids: Vec<&'static str>,
+    pc_choices: Vec<discovery::Choice>,
     /// Icon being edited for the selected key: `None` means automatic.
     ed_icon: Option<icons::IconSpec>,
     /// Slider selected for editing, and its latest unsent value (sent at most ten times a second).
@@ -550,6 +560,7 @@ impl App {
         );
 
         let Some(dev) = st.dev() else {
+            self.refresh_home_with(&st);
             for f in [
                 |b: &Backend| b.set_keys(ModelRc::default()),
                 |b: &Backend| b.set_extras(ModelRc::default()),
@@ -615,6 +626,7 @@ impl App {
         drop(st);
         drop(ui);
         self.refresh_sliders();
+        self.refresh_home();
     }
 
     fn refresh_sliders(&self) {
@@ -639,6 +651,291 @@ impl App {
             })
             .unwrap_or_default();
         ui.global::<Backend>().set_sliders(ModelRc::from(Rc::new(VecModel::from(list))));
+    }
+
+    // ---- what is set up, and what it has ----
+
+    fn setup(st: &State) -> integrations::Setup {
+        let c = &st.cfg;
+        integrations::Setup {
+            obs: c.obs_linked || st.obs_connected || !c.obs.password.is_empty(),
+            discord: !c.discord.client_id.is_empty(),
+            keylight: !c.keylight_host.is_empty(),
+            ha: !c.ha.url.is_empty() && !c.ha.token.is_empty(),
+            hue: !c.hue.user.is_empty(),
+            screen: st.devs.iter().any(|d| d.is_display()),
+            pages: st.dev().is_some_and(|d| d.caps.pages > 1),
+        }
+    }
+
+    /// Lists the action categories that can work, with `category` (an index into `CATEGORIES`) chosen.
+    fn fill_categories(&self, category: usize) {
+        let cats = integrations::visible_categories(&Self::setup(&self.st.borrow()), category);
+        let names: Vec<SharedString> = cats.iter().map(|&i| integrations::CATEGORIES[i].label.into()).collect();
+        let position = cats.iter().position(|&i| i == category).unwrap_or(0);
+        // A list is only replaced when it differs, so an open dropdown is not closed under the user.
+        let changed = self.st.borrow().cats != cats;
+        self.st.borrow_mut().cats = cats;
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        if changed {
+            b.set_cat_names(ModelRc::from(Rc::new(VecModel::from(names))));
+        }
+        b.set_ed_cat(position as i32);
+    }
+
+    fn editor_category(&self, b: &Backend<'_>) -> Option<&'static integrations::Category> {
+        let i = *self.st.borrow().cats.get(b.get_ed_cat().max(0) as usize)?;
+        integrations::CATEGORIES.get(i)
+    }
+
+    /// The dropdowns of the selected slider and encoder.
+    fn fill_controls(&self) {
+        let (setup, slider, encoder) = {
+            let st = self.st.borrow();
+            let id = st.dev().map(|d| d.id.clone()).unwrap_or_default();
+            let slider = st.sel_slider.map(|i| st.cfg.slider(&id, i).kind);
+            let encoder = st.sel_encoder.map(|i| st.cfg.encoder(&id, i).kind);
+            (Self::setup(&st), slider, encoder)
+        };
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let names = |list: &[&integrations::SliderKind]| -> ModelRc<SharedString> {
+            ModelRc::from(Rc::new(VecModel::from(list.iter().map(|k| k.label.into()).collect::<Vec<SharedString>>())))
+        };
+        if let Some(kind) = slider {
+            let list = integrations::visible_controls(integrations::SLIDER_KINDS, &setup, &kind);
+            let ids: Vec<&str> = list.iter().map(|k| k.id).collect();
+            if self.st.borrow().sl_ids != ids {
+                b.set_sl_kinds(names(&list));
+            }
+            b.set_ed_sl_kind(list.iter().position(|k| k.id == kind).unwrap_or(0) as i32);
+            self.st.borrow_mut().sl_ids = list.iter().map(|k| k.id).collect();
+        }
+        if let Some(kind) = encoder {
+            let list = integrations::visible_controls(integrations::ENCODER_KINDS, &setup, &kind);
+            let ids: Vec<&str> = list.iter().map(|k| k.id).collect();
+            if self.st.borrow().enc_ids != ids {
+                b.set_enc_kinds(names(&list));
+            }
+            b.set_ed_enc_kind(list.iter().position(|k| k.id == kind).unwrap_or(0) as i32);
+            self.st.borrow_mut().enc_ids = list.iter().map(|k| k.id).collect();
+        }
+    }
+
+    /// Something was set up or removed: list it (or not) without losing what is being edited.
+    fn refresh_availability(&self) {
+        let current = {
+            let ui = self.ui();
+            let at = ui.global::<Backend>().get_ed_cat().max(0) as usize;
+            self.st.borrow().cats.get(at).copied().unwrap_or(0)
+        };
+        self.fill_categories(current);
+        self.fill_controls();
+    }
+
+    /// The list under the action: what the integration says it has for this action.
+    fn show_choices(&self) {
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let kind = self.editor_kind(&b).map_or("", |k| k.id);
+        let source = discovery::source_of(kind);
+        let (list, note, sources) = {
+            let st = self.st.borrow();
+            let list = discovery::choices(&st.catalog, kind);
+            let note = match source {
+                None => String::new(),
+                Some(s) if st.finding.contains(&s) => "Looking for devices...".to_string(),
+                Some(s) => match st.find_errors.iter().find(|(k, _)| *k == s) {
+                    Some((_, e)) => e.clone(),
+                    None if list.is_empty() => "Nothing found yet. Choose Refresh, or type the name.".to_string(),
+                    None => "Pick from the list, or type the name.".to_string(),
+                },
+            };
+            (list, note, discovery::choices(&st.catalog, "obs.input"))
+        };
+        if self.st.borrow().pc_choices != list {
+            let names: Vec<SharedString> = list.iter().map(|c| c.label.as_str().into()).collect();
+            b.set_pc_choices(ModelRc::from(Rc::new(VecModel::from(names))));
+            self.st.borrow_mut().pc_choices = list.clone();
+        }
+        let arg = b.get_ed_pc_arg();
+        b.set_pc_choice_index(list.iter().position(|c| c.value == arg.as_str()).map_or(-1, |i| i as i32));
+        b.set_pc_choice_note(note.into());
+        b.set_pc_can_refresh(source.is_some());
+        let inputs: Vec<SharedString> = sources.iter().map(|c| c.value.as_str().into()).collect();
+        b.set_obs_inputs(ModelRc::from(Rc::new(VecModel::from(inputs))));
+    }
+
+    fn pc_choice_picked(&self, i: i32) {
+        let Some(value) = self.st.borrow().pc_choices.get(i.max(0) as usize).map(|c| c.value.clone()) else { return };
+        self.ui().global::<Backend>().set_ed_pc_arg(value.as_str().into());
+        self.on_changed();
+    }
+
+    fn pc_refresh(&self) {
+        let kind = {
+            let ui = self.ui();
+            self.editor_kind(&ui.global::<Backend>()).map_or("", |k| k.id)
+        };
+        if let Some(source) = discovery::source_of(kind) {
+            self.discover(source);
+        }
+    }
+
+    fn discover(&self, source: discovery::Source) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.finding.contains(&source) {
+                return;
+            }
+            st.finding.push(source);
+            st.find_errors.retain(|(s, _)| *s != source);
+        }
+        let _ = self.jobs.send(Job::Discover(source));
+        self.show_choices();
+    }
+
+    /// Asks everything that is already set up, once at start.
+    fn discover_all(&self) {
+        let setup = Self::setup(&self.st.borrow());
+        for (on, source) in [(setup.obs, discovery::Source::Obs), (setup.ha, discovery::Source::HomeAssistant), (setup.hue, discovery::Source::Hue)] {
+            if on {
+                self.discover(source);
+            }
+        }
+    }
+
+    /// OBS answered: remember that, so its actions stay listed while it is closed.
+    fn link_obs(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.cfg.obs_linked {
+                return;
+            }
+            st.cfg.obs_linked = true;
+            st.cfg.save();
+        }
+        self.refresh_availability();
+    }
+
+    fn discovered(&self, source: discovery::Source, found: discovery::Answer) {
+        let status = {
+            let mut st = self.st.borrow_mut();
+            st.finding.retain(|s| *s != source);
+            match found {
+                Ok(c) => {
+                    st.catalog.merge(source, c);
+                    Ok(st.catalog.summary(source))
+                }
+                Err(e) => {
+                    st.find_errors.push((source, e.clone()));
+                    Err(e)
+                }
+            }
+        };
+        {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            let ok = status.is_ok();
+            let text: SharedString = match &status {
+                Ok(s) => format!("Connected. Found {s}.").into(),
+                Err(e) => e.as_str().into(),
+            };
+            match source {
+                discovery::Source::Obs => {
+                    self.st.borrow_mut().obs_connected = ok;
+                    b.set_obs_connected(ok);
+                    b.set_obs_status(text);
+                }
+                discovery::Source::HomeAssistant => {
+                    b.set_ha_connected(ok);
+                    b.set_ha_status(text);
+                }
+                discovery::Source::Hue => b.set_hue_status(text),
+            }
+        }
+        if source == discovery::Source::Obs && status.is_ok() {
+            self.link_obs();
+        }
+        self.show_choices();
+        self.refresh_home();
+    }
+
+    // ---- home ----
+
+    fn refresh_home(&self) {
+        let st = self.st.borrow();
+        self.refresh_home_with(&st);
+    }
+
+    fn refresh_home_with(&self, st: &State) {
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let setup = Self::setup(st);
+        let found = |s: discovery::Source, fallback: &str| -> String {
+            let text = st.catalog.summary(s);
+            if st.finding.contains(&s) {
+                "Looking...".to_string()
+            } else if let Some((_, e)) = st.find_errors.iter().find(|(k, _)| *k == s) {
+                e.clone()
+            } else if text.starts_with("0 ") {
+                fallback.to_string()
+            } else {
+                text
+            }
+        };
+        let failed = |s: discovery::Source| st.find_errors.iter().any(|(k, _)| *k == s);
+        // state: 0 not set up, 1 working, 2 needs attention
+        let status = |name: &str, on: bool, ok: bool, detail: String, tab: i32| StatusInfo {
+            name: name.into(),
+            detail: if on { detail.into() } else { "Not set up".into() },
+            state: if !on { 0 } else if ok { 1 } else { 2 },
+            tab,
+        };
+        let statuses = vec![
+            status("OBS Studio", setup.obs, st.obs_connected, found(discovery::Source::Obs, if st.obs_connected { "Connected" } else { "Not running" }), 0),
+            status("Discord", setup.discord, st.discord.connected, st.discord.status.clone(), 1),
+            status("Elgato Key Light", setup.keylight, true, st.cfg.keylight_host.clone(), 2),
+            status("Home Assistant", setup.ha, !failed(discovery::Source::HomeAssistant), found(discovery::Source::HomeAssistant, "Set up"), 3),
+            status("Philips Hue", setup.hue, !failed(discovery::Source::Hue), found(discovery::Source::Hue, "Paired"), 4),
+        ];
+        b.set_statuses(ModelRc::from(Rc::new(VecModel::from(statuses))));
+
+        let decks: Vec<DeckArt> = st
+            .devs
+            .iter()
+            .map(|d| {
+                let (rows, cols) = d.desc.grid;
+                let keys: Vec<KeyInfo> = (0..d.desc.grid_keys()).map(|i| self.tile(st, d, i, String::new())).collect();
+                let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+                let mut parts = Vec::new();
+                if !keys.is_empty() {
+                    parts.push(count(keys.len(), "key"));
+                }
+                if !d.desc.encoders.is_empty() {
+                    parts.push(count(d.desc.encoders.len(), "encoder"));
+                }
+                if !d.sliders.is_empty() {
+                    parts.push(count(d.sliders.len(), "slider"));
+                }
+                if d.desc.screen.is_some() {
+                    parts.push("screen".to_string());
+                }
+                DeckArt {
+                    name: st.cfg.display_name(&d.id, &d.caps.name).into(),
+                    detail: parts.join(", ").into(),
+                    port: d.port.as_str().into(),
+                    rows: rows as i32,
+                    cols: cols as i32,
+                    keys: ModelRc::from(Rc::new(VecModel::from(keys))),
+                    encoders: d.desc.encoders.len() as i32,
+                    sliders: ModelRc::from(Rc::new(VecModel::from(d.sliders.iter().map(|v| *v as f32 / 1023.0).collect::<Vec<f32>>()))),
+                    screen: d.desc.screen.is_some(),
+                }
+            })
+            .collect();
+        b.set_decks(ModelRc::from(Rc::new(VecModel::from(decks))));
     }
 
     // ---- the editor ----
@@ -690,15 +987,16 @@ impl App {
                 });
             }
         }
-        // The dropdown shows where the action lives; the list under it shows the actions of that category.
-        b.set_ed_cat(integrations::category_index(b.get_ed_type(), &pc.kind) as i32);
-        Self::show_kinds(&b, integrations::CATEGORIES[b.get_ed_cat() as usize].group);
-        b.set_ed_pc_index(integrations::index_in_group(&pc.kind) as i32);
+        let category = integrations::category_index(b.get_ed_type(), &pc.kind);
         b.set_ed_label(st.cfg.label(&dev.id, slot).into());
         let stored_icon = st.cfg.icon(&dev.id, slot).cloned();
         b.set_dirty(false);
         b.set_message(SharedString::new());
         drop(st);
+        // The dropdown shows where the action lives; the list under it shows the actions of that category.
+        self.fill_categories(category);
+        Self::show_kinds(&b, integrations::CATEGORIES[category].group);
+        b.set_ed_pc_index(integrations::index_in_group(&pc.kind) as i32);
         drop(ui);
         self.st.borrow_mut().ed_icon = stored_icon;
         self.refresh_icon_props();
@@ -744,8 +1042,10 @@ impl App {
         let ui = self.ui();
         let b = ui.global::<Backend>();
         b.set_preview(text.into());
-        let hint = Self::editor_kind(&b).map_or("", |k| k.hint);
+        let hint = self.editor_kind(&b).map_or("", |k| k.hint);
         b.set_pc_hint(hint.into());
+        drop(ui);
+        self.show_choices();
     }
 
     /// Lists the actions of one category in the dropdown under it. Categories without a list show nothing.
@@ -755,8 +1055,8 @@ impl App {
     }
 
     /// The PC action the editor has selected, when its category is one of this PC's actions.
-    fn editor_kind(b: &Backend<'_>) -> Option<&'static integrations::Kind> {
-        let cat = integrations::CATEGORIES.get(b.get_ed_cat().max(0) as usize)?;
+    fn editor_kind(&self, b: &Backend<'_>) -> Option<&'static integrations::Kind> {
+        let cat = self.editor_category(b)?;
         if cat.ty != 4 {
             return None;
         }
@@ -768,10 +1068,11 @@ impl App {
         {
             let ui = self.ui();
             let b = ui.global::<Backend>();
-            let Some(cat) = integrations::CATEGORIES.get(b.get_ed_cat().max(0) as usize) else { return };
+            let Some(cat) = self.editor_category(&b) else { return };
             b.set_ed_type(cat.ty);
             Self::show_kinds(&b, cat.group);
             b.set_ed_pc_index(0);
+            b.set_ed_pc_arg(SharedString::new());
         }
         self.on_changed();
     }
@@ -838,7 +1139,6 @@ impl App {
         let m = st.cfg.encoder(&d.id, i);
         let (hint, note, vol) = App::enc_details(&m.kind);
         b.set_selected_encoder(i as i32);
-        b.set_ed_enc_kind(integrations::encoder_index(&m.kind) as i32);
         b.set_ed_enc_arg(m.arg.as_str().into());
         b.set_ed_enc_step(m.step as i32);
         let cal = st.cfg.encoder_calib(&d.id, i);
@@ -850,12 +1150,14 @@ impl App {
         b.set_enc_volume(vol);
         b.set_enc_dirty(false);
         b.set_enc_message(SharedString::new());
+        drop(st);
+        self.fill_controls();
     }
 
     fn encoder_changed(&self) {
         let ui = self.ui();
         let b = ui.global::<Backend>();
-        let kind = integrations::ENCODER_KINDS.get(b.get_ed_enc_kind().max(0) as usize).map_or("", |k| k.id);
+        let kind = self.st.borrow().enc_ids.get(b.get_ed_enc_kind().max(0) as usize).copied().unwrap_or("");
         let (hint, note, vol) = App::enc_details(kind);
         b.set_enc_hint(hint.into());
         b.set_enc_note(note.into());
@@ -868,9 +1170,9 @@ impl App {
         let (kind, arg, step, cal) = {
             let ui = self.ui();
             let b = ui.global::<Backend>();
-            let k = integrations::ENCODER_KINDS.get(b.get_ed_enc_kind().max(0) as usize);
+            let k = self.st.borrow().enc_ids.get(b.get_ed_enc_kind().max(0) as usize).copied();
             let cal = calib::Calib::new(b.get_ed_enc_low().round() as u8, b.get_ed_enc_high().round() as u8, b.get_ed_enc_log());
-            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_enc_arg().to_string(), b.get_ed_enc_step().clamp(1, 25) as u8, cal)
+            (k.unwrap_or("").to_string(), b.get_ed_enc_arg().to_string(), b.get_ed_enc_step().clamp(1, 25) as u8, cal)
         };
         let needs_arg = integrations::ENCODER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
         if needs_arg && arg.trim().is_empty() {
@@ -1029,7 +1331,6 @@ impl App {
         };
         let m = st.cfg.slider(&d.id, i);
         b.set_selected_slider(i as i32);
-        b.set_ed_sl_kind(integrations::slider_index(&m.kind) as i32);
         b.set_ed_sl_arg(m.arg.as_str().into());
         let cal = st.cfg.slider_calib(&d.id, i);
         b.set_ed_sl_low(cal.min as f32);
@@ -1037,14 +1338,17 @@ impl App {
         b.set_ed_sl_log(cal.log);
         b.set_sl_dirty(false);
         b.set_sl_message(SharedString::new());
-        let hint = integrations::SLIDER_KINDS.get(integrations::slider_index(&m.kind)).map_or("", |k| k.hint);
+        let hint = integrations::SLIDER_KINDS.iter().find(|k| k.id == m.kind).map_or("", |k| k.hint);
         b.set_sl_hint(hint.into());
+        drop(st);
+        self.fill_controls();
     }
 
     fn slider_changed(&self) {
         let ui = self.ui();
         let b = ui.global::<Backend>();
-        let hint = integrations::SLIDER_KINDS.get(b.get_ed_sl_kind().max(0) as usize).map_or("", |k| k.hint);
+        let kind = self.st.borrow().sl_ids.get(b.get_ed_sl_kind().max(0) as usize).copied().unwrap_or("");
+        let hint = integrations::SLIDER_KINDS.iter().find(|k| k.id == kind).map_or("", |k| k.hint);
         b.set_sl_hint(hint.into());
         b.set_sl_dirty(true);
         b.set_sl_message(SharedString::new());
@@ -1054,9 +1358,9 @@ impl App {
         let (kind, arg, cal) = {
             let ui = self.ui();
             let b = ui.global::<Backend>();
-            let k = integrations::SLIDER_KINDS.get(b.get_ed_sl_kind().max(0) as usize);
+            let k = self.st.borrow().sl_ids.get(b.get_ed_sl_kind().max(0) as usize).copied();
             let cal = calib::Calib::new(b.get_ed_sl_low().round() as u8, b.get_ed_sl_high().round() as u8, b.get_ed_sl_log());
-            (k.map_or(String::new(), |k| k.id.to_string()), b.get_ed_sl_arg().to_string(), cal)
+            (k.unwrap_or("").to_string(), b.get_ed_sl_arg().to_string(), cal)
         };
         let needs_arg = integrations::SLIDER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
         if needs_arg && arg.trim().is_empty() {
@@ -1155,7 +1459,7 @@ impl App {
         let (label, pc) = {
             let ui = self.ui();
             let b = ui.global::<Backend>();
-            let kind = Self::editor_kind(&b);
+            let kind = self.editor_kind(&b);
             (
                 b.get_ed_label().to_string(),
                 PcAction { kind: kind.map_or(String::new(), |k| k.id.to_string()), arg: b.get_ed_pc_arg().to_string() },
@@ -1347,6 +1651,7 @@ impl App {
         drop(ui);
         let _ = self.jobs.send(Job::Settings(settings));
         let _ = self.jobs.send(Job::TestObs);
+        self.discover(discovery::Source::Obs);
     }
 
     fn discord_apply(&self) {
@@ -1367,6 +1672,7 @@ impl App {
         }
         self.ui().global::<Backend>().set_discord_status("Connecting...".into());
         let _ = self.jobs.send(Job::DiscordConfigure(settings));
+        self.refresh_availability();
     }
 
     /// Saves where the lights and the home are, and tells the runner.
@@ -1389,6 +1695,8 @@ impl App {
             st.cfg.save();
         }
         let _ = self.jobs.send(Job::Smart(settings));
+        self.refresh_availability();
+        self.refresh_home();
     }
 
     fn smart_settings(&self) -> integrations::SmartSettings {
@@ -2873,6 +3181,7 @@ impl App {
                     b.set_discord_status(d.status.as_str().into());
                 }
                 self.st.borrow_mut().discord = d;
+                self.refresh_availability();
                 self.refresh_ui();
             }
             Report::Level(label, level) => self.show_value(&label, level),
@@ -2881,6 +3190,10 @@ impl App {
                 let b = ui.global::<Backend>();
                 b.set_ha_connected(ok);
                 b.set_ha_status(t.into());
+                drop(ui);
+                if ok {
+                    self.discover(discovery::Source::HomeAssistant);
+                }
             }
             Report::Hue(user, t) => {
                 if let Some(u) = &user {
@@ -2898,6 +3211,11 @@ impl App {
                 let b = ui.global::<Backend>();
                 b.set_hue_paired(user.is_some() || !self.st.borrow().cfg.hue.user.is_empty());
                 b.set_hue_status(t.into());
+                drop(ui);
+                if user.is_some() {
+                    self.refresh_availability();
+                    self.discover(discovery::Source::Hue);
+                }
             }
             Report::Obs(ok, t) => {
                 self.st.borrow_mut().obs_connected = ok;
@@ -2905,7 +3223,16 @@ impl App {
                 let b = ui.global::<Backend>();
                 b.set_obs_connected(ok);
                 b.set_obs_status(t.into());
+                drop(ui);
+                if ok {
+                    self.link_obs();
+                    if self.st.borrow().catalog.obs_scenes.is_empty() {
+                        self.discover(discovery::Source::Obs);
+                    }
+                }
+                self.refresh_home();
             }
+            Report::Discovered(source, found) => self.discovered(source, found),
         }
     }
 }
@@ -3065,8 +3392,6 @@ fn main() {
         let media: Vec<SharedString> = keys::MEDIA.iter().map(|(n, _)| (*n).into()).collect();
         b.set_media_names(ModelRc::from(Rc::new(VecModel::from(media))));
         App::show_kinds(&b, "pc");
-        let cats: Vec<SharedString> = integrations::CATEGORIES.iter().map(|c| c.label.into()).collect();
-        b.set_cat_names(ModelRc::from(Rc::new(VecModel::from(cats))));
         b.set_keylight_host(cfg.keylight_host.as_str().into());
         b.set_ha_url(cfg.ha.url.as_str().into());
         b.set_ha_token(cfg.ha.token.as_str().into());
@@ -3074,18 +3399,13 @@ fn main() {
         b.set_hue_paired(!cfg.hue.user.is_empty());
         b.set_hue_status(if cfg.hue.user.is_empty() { "Not paired" } else { "Paired" }.into());
         b.set_palette(ModelRc::from(Rc::new(VecModel::from(icons::PALETTE.iter().map(|h| icons::color(h)).collect::<Vec<_>>()))));
-        b.set_enc_kinds(ModelRc::from(Rc::new(VecModel::from(
-            integrations::ENCODER_KINDS.iter().map(|k| SharedString::from(k.label)).collect::<Vec<_>>(),
-        ))));
-        b.set_sl_kinds(ModelRc::from(Rc::new(VecModel::from(
-            integrations::SLIDER_KINDS.iter().map(|k| SharedString::from(k.label)).collect::<Vec<_>>(),
-        ))));
         b.set_obs_host(cfg.obs.host.as_str().into());
         b.set_obs_port(cfg.obs.port.to_string().into());
         b.set_obs_password(cfg.obs.password.as_str().into());
         b.set_discord_client_id(cfg.discord.client_id.as_str().into());
         b.set_discord_secret(cfg.discord.client_secret.as_str().into());
         b.set_start_hidden(cfg.start_hidden);
+        b.set_collapsed(cfg.sidebar_collapsed);
         b.set_opt_brightness(cfg.screen_brightness.unwrap_or(100) as f32);
         b.set_opt_sounds(!cfg.sounds_off);
         b.set_opt_feedback(cfg.value_feedback as i32);
@@ -3096,7 +3416,8 @@ fn main() {
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
-    {
+    // A demo shows a virtual deck only, and never opens a real deck's serial port.
+    if !std::env::args().any(|a| a == "--demo") {
         let (dev_tx, dev_rx) = mpsc::channel();
         devices::spawn(dev_tx, cmd_rx);
         let fwd = msg_tx.clone();
@@ -3138,6 +3459,13 @@ fn main() {
             wiz_focus: None,
             metrics: display::spawn_metrics(),
             obs_connected: false,
+            catalog: discovery::Catalog::default(),
+            finding: Vec::new(),
+            find_errors: Vec::new(),
+            cats: Vec::new(),
+            sl_ids: Vec::new(),
+            enc_ids: Vec::new(),
+            pc_choices: Vec::new(),
             ed_icon: None,
             picker_tab: 0,
             sel_slider: None,
@@ -3168,9 +3496,11 @@ fn main() {
             .collect();
         st.designs = designs;
     }
+    app.fill_categories(0);
     app.refresh_ui();
     app.update_derived();
     app.wiz_show();
+    app.discover_all();
 
     let b = ui.global::<Backend>();
     {
@@ -3260,6 +3590,20 @@ fn main() {
         b.on_category_picked({ let a = app.clone(); move || a.on_category_picked() });
         let a = app.clone();
         b.on_settings_changed(move || a.settings_changed());
+        let a = app.clone();
+        b.on_pc_choice_picked(move |i| a.pc_choice_picked(i));
+        let a = app.clone();
+        b.on_pc_refresh(move || a.pc_refresh());
+        let a = app.clone();
+        b.on_sidebar_toggle(move || {
+            let ui = a.ui();
+            let b = ui.global::<Backend>();
+            let collapsed = !b.get_collapsed();
+            b.set_collapsed(collapsed);
+            let mut st = a.st.borrow_mut();
+            st.cfg.sidebar_collapsed = collapsed;
+            st.cfg.save();
+        });
         let a = app.clone();
         b.on_options_changed(move || a.options_changed());
         let a = app.clone();
@@ -3404,6 +3748,16 @@ fn main() {
             app.icon_open();
         }
     }
+    if args.iter().any(|a| ["--demo-key", "--demo-encoder", "--demo-slider", "--demo-picker", "--demo-draft", "--demo-quick"].contains(&a.as_str())) {
+        ui.global::<Backend>().set_page(0);
+    }
+    if args.iter().any(|a| a == "--demo-quick") {
+        let a = app.clone();
+        Timer::single_shot(Duration::from_millis(1500), move || {
+            a.select(1);
+            a.ui().global::<Backend>().set_quick_step(1);
+        });
+    }
     if let Some(p) = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
         ui.global::<Backend>().set_page(p);
     }
@@ -3412,12 +3766,13 @@ fn main() {
     if args.iter().any(|a| a == "--demo-draft") {
         let a = app.clone();
         Timer::single_shot(Duration::from_millis(1500), move || {
-            for (key, label, cat, kind) in [(5, "Scene", 7, 0), (14, "Light", 9, 0)] {
+            for (key, label, cat, kind) in [(5, "Scene", 7usize, 0), (14, "Light", 9, 0)] {
                 a.select(key);
                 {
                     let ui = a.ui();
                     let b = ui.global::<Backend>();
-                    b.set_ed_cat(cat);
+                    drop(b);
+                    a.fill_categories(cat);
                 }
                 a.on_category_picked();
                 {

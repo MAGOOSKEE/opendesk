@@ -2,6 +2,7 @@
 
 use crate::config::ObsSettings;
 use crate::discord;
+use crate::discovery::{self, Source};
 use crate::obs::{self, Obs};
 use std::sync::mpsc::{self, Sender};
 
@@ -45,6 +46,50 @@ pub const CATEGORIES: &[Category] = &[
     Category { label: "Home Assistant", ty: 4, group: "ha" },
     Category { label: "Philips Hue", ty: 4, group: "hue" },
 ];
+
+/// What the user has set up. The dropdowns only offer what can work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Setup {
+    pub obs: bool,
+    pub discord: bool,
+    pub keylight: bool,
+    pub ha: bool,
+    pub hue: bool,
+    /// A connected deck has a screen OpenDesk draws.
+    pub screen: bool,
+    /// The deck being edited has more than one page.
+    pub pages: bool,
+}
+
+impl Setup {
+    pub fn has(&self, group: &str) -> bool {
+        match group {
+            "obs" => self.obs,
+            "discord" => self.discord,
+            "keylight" => self.keylight,
+            "ha" => self.ha,
+            "hue" => self.hue,
+            "screen" => self.screen,
+            _ => true,
+        }
+    }
+}
+
+/// The entries of `CATEGORIES` to list, as indices into it. `keep` is the entry the key already uses: it stays
+/// listed even if its integration is not set up, so opening a key never changes it.
+pub fn visible_categories(setup: &Setup, keep: usize) -> Vec<usize> {
+    CATEGORIES
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i == keep || (if c.ty == 5 { setup.pages } else { setup.has(c.group) }))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The slider or encoder kinds to list. `keep` is the current mapping.
+pub fn visible_controls(all: &'static [SliderKind], setup: &Setup, keep: &str) -> Vec<&'static SliderKind> {
+    all.iter().filter(|k| k.id == keep || setup.has(k.id.split('.').next().unwrap_or(""))).collect()
+}
 
 pub const KINDS: &[Kind] = &[
     Kind { id: "launch", group: "pc", label: "Open program, folder or link", short: "Open", hint: "Path or web address" },
@@ -129,10 +174,6 @@ pub const ENCODER_KINDS: &[SliderKind] = &[
     SliderKind { id: "screen.option", label: "Screen: choose option", hint: "" },
 ];
 
-pub fn encoder_index(id: &str) -> usize {
-    ENCODER_KINDS.iter().position(|k| k.id == id).unwrap_or(0)
-}
-
 /// Text under an encoder in the window: what turning it does.
 pub fn encoder_summary(kind: &str, arg: &str, step: u8) -> String {
     let label = ENCODER_KINDS.iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not mapped");
@@ -147,10 +188,6 @@ pub fn encoder_summary(kind: &str, arg: &str, step: u8) -> String {
 /// True for a volume the encoder nudges (as opposed to a screen it navigates).
 pub fn is_volume_kind(kind: &str) -> bool {
     matches!(kind, "volume.master" | "obs.input" | "discord.output" | "discord.input")
-}
-
-pub fn slider_index(id: &str) -> usize {
-    SLIDER_KINDS.iter().position(|k| k.id == id).unwrap_or(0)
 }
 
 /// Text under a slider in the window: what it controls.
@@ -196,6 +233,8 @@ pub enum Job {
     TestHomeAssistant,
     /// Ask the Hue bridge for a user. The link button must have been pressed.
     PairHue,
+    /// Ask an integration what it has.
+    Discover(Source),
 }
 
 /// Where the lights and the home are. Keys use these unless they name something else.
@@ -219,6 +258,7 @@ pub enum Report {
     HomeAssistant(bool, String),
     /// Answer to pairing with a Hue bridge: the new user (if it worked) and a message.
     Hue(Option<String>, String),
+    Discovered(Source, discovery::Answer),
 }
 
 pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettings, initial_discord: discord::Settings, initial_smart: SmartSettings) -> Sender<Job> {
@@ -257,6 +297,18 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                     }
                 }
                 Job::Smart(s) => smart = s,
+                Job::Discover(source) => {
+                    // On its own thread: a device that is off the network must not hold up a key.
+                    let (n, obs, smart) = (notify.clone(), settings.clone(), smart.clone());
+                    std::thread::spawn(move || {
+                        let found = match source {
+                            Source::Obs => discovery::obs(&obs),
+                            Source::HomeAssistant => discovery::home_assistant(&smart.ha),
+                            Source::Hue => discovery::hue(&smart.hue),
+                        };
+                        n(Report::Discovered(source, found));
+                    });
+                }
                 Job::TestHomeAssistant => {
                     let (n, ha) = (notify.clone(), smart.ha.clone());
                     std::thread::spawn(move || match crate::homeassistant::test(&ha) {
@@ -437,6 +489,21 @@ mod tests {
         for c in CATEGORIES.iter().filter(|c| c.ty == 4) {
             assert!(!kinds_in(c.group).is_empty(), "{} lists nothing", c.label);
         }
+    }
+
+    #[test]
+    fn only_what_is_set_up_is_listed() {
+        let names = |s: &Setup, keep: usize| visible_categories(s, keep).iter().map(|&i| CATEGORIES[i].label).collect::<Vec<_>>();
+        let bare = names(&Setup::default(), 0);
+        assert_eq!(bare, ["None", "Keyboard shortcut", "Media key", "Type text", "Computer"]);
+        let obs = Setup { obs: true, pages: true, ..Setup::default() };
+        assert!(names(&obs, 0).contains(&"OBS Studio") && names(&obs, 0).contains(&"Deck: change page"));
+        assert!(!names(&obs, 0).contains(&"Philips Hue"));
+        let hue = category_index(4, "hue.on");
+        assert!(names(&Setup::default(), hue).contains(&"Philips Hue"), "a key keeps its own entry");
+        let ids = |s: &Setup, keep: &str| visible_controls(SLIDER_KINDS, s, keep).iter().map(|k| k.id).collect::<Vec<_>>();
+        assert_eq!(ids(&Setup::default(), ""), ["", "volume.master"]);
+        assert_eq!(ids(&Setup::default(), "obs.input"), ["", "volume.master", "obs.input"]);
     }
 
     #[test]

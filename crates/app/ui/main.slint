@@ -1921,6 +1921,7 @@ export component MainWindow inherits Window {
                         current-index <=> Backend.ed-enc-kind;
                         selected(s) => { Backend.encoder-changed(); }
                     }
+                    if Backend.enc-hint != "" && Backend.obs-inputs.length > 0: Caption { text: "PICK AN OBS SOURCE, OR TYPE ITS NAME BELOW"; wrap: word-wrap; }
                     if Backend.enc-hint != "" && Backend.obs-inputs.length > 0: ComboBox {
                         model: Backend.obs-inputs;
                         current-index: -1;
@@ -1933,7 +1934,7 @@ export component MainWindow inherits Window {
                     }
                     if Backend.enc-volume: VerticalLayout {
                         spacing: 6px;
-                        Caption { text: "ONE CLICK MOVES THE VOLUME BY"; }
+                        Caption { text: "ONE CLICK CHANGES THE VOLUME BY"; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
@@ -2005,6 +2006,7 @@ export component MainWindow inherits Window {
                         current-index <=> Backend.ed-sl-kind;
                         selected(s) => { Backend.slider-changed(); }
                     }
+                    if Backend.sl-hint != "" && Backend.obs-inputs.length > 0: Caption { text: "PICK AN OBS SOURCE, OR TYPE ITS NAME BELOW"; wrap: word-wrap; }
                     if Backend.sl-hint != "" && Backend.obs-inputs.length > 0: ComboBox {
                         model: Backend.obs-inputs;
                         current-index: -1;
@@ -2044,7 +2046,7 @@ export component MainWindow inherits Window {
                     x: 20px;
                     y: parent.height - self.height - 16px;
                     width: (parent.width - 40px - 8px) / 2;
-                    text: "Unmap all keys";
+                    text: "Unmap all";
                     enabled: Backend.connected;
                     clicked => { Backend.unmap-all(); }
                 }
@@ -2052,7 +2054,7 @@ export component MainWindow inherits Window {
                     x: 20px + (parent.width - 40px - 8px) / 2 + 8px;
                     y: parent.height - self.height - 16px;
                     width: (parent.width - 40px - 8px) / 2;
-                    text: "Reset to defaults";
+                    text: "Reset keys";
                     enabled: Backend.connected;
                     clicked => { Backend.reset-defaults(); }
                 }
@@ -2967,8 +2969,11 @@ export component MainWindow inherits Window {
                         edited(t) => { Backend.icon-text(t); }
                     }
                 }
-                Chip { text: "Import image..."; clicked => { Backend.icon-import(); } }
-                Chip { text: "No icon"; enabled: Backend.ed-has-icon; clicked => { Backend.icon-clear(); } }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Chip { text: "Import image..."; clicked => { Backend.icon-import(); } }
+                    Chip { text: "No icon"; enabled: Backend.ed-has-icon; clicked => { Backend.icon-clear(); } }
+                }
             }
         }
 
@@ -3122,7 +3127,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 for e[n] in Backend.test-encoders: Card {
-                    height: 140px;
+                    height: 176px;
                     Text { x: 14px; y: 10px; text: "Encoder " + (n + 1); color: Theme.text; font-weight: 700; }
                     Rectangle {
                         x: 14px;
@@ -3152,7 +3157,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 for s[n] in Backend.test-sliders: Card {
-                    height: 140px;
+                    height: 176px;
                     Text { x: 14px; y: 10px; text: "Slider " + (n + 1); color: Theme.text; font-weight: 700; }
                     Rectangle {
                         x: 14px;

@@ -3762,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "opendesk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "auto-launch",
  "base64 0.22.1",
@@ -3788,7 +3788,7 @@ dependencies = [
 
 [[package]]
 name = "opendesk-device"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serialport",
 ]

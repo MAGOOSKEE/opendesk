@@ -1000,6 +1000,84 @@ global Art {
     ];
 }
 
+// One thing an encoder does, shaped unlike a key: the push is a circle, a turn to either side a diamond.
+component KnobTile inherits Rectangle {
+    in property <KeyInfo> info;
+    in property <length> size: 100px;
+    in property <bool> push;
+    callback clicked;
+    width: root.size;
+    height: root.size;
+    property <color> fill: info.pressed ? Theme.kind-color(info.kind) : (info.icon-has-bg ? info.icon-bg : (area.has-hover && info.input >= 0 ? #2b2e33 : #24262a));
+    property <color> edge: info.selected ? Theme.accent : (info.icon-has-border ? info.icon-border : #4a4e56);
+    property <color> ink: info.pressed ? Theme.accent-ink : (info.input < 0 ? Theme.dim : Theme.text);
+
+    if root.push: Rectangle {
+        x: 6px;
+        y: 6px;
+        width: parent.width - 12px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: info.input < 0 ? #1b1e24 : root.fill;
+        border-width: info.selected || info.icon-has-border ? 2px : 1px;
+        border-color: root.edge;
+    }
+    if !root.push: Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../../../assets/shapes/diamond.svg");
+        colorize: root.fill;
+    }
+    if !root.push: Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../../../assets/shapes/diamond-ring.svg");
+        colorize: root.edge;
+    }
+
+    if info.has-icon: Image {
+        x: (parent.width - self.width) / 2;
+        y: root.size * 0.24;
+        width: root.size * 0.28;
+        height: self.width;
+        source: info.icon;
+        image-fit: contain;
+        colorize: info.icon-is-image ? transparent : (info.pressed ? Theme.accent-ink : info.icon-fg);
+    }
+    Text {
+        // A diamond is widest across the middle, where the words are.
+        x: root.size * 0.08;
+        y: info.has-icon ? root.size * 0.54 : (root.size - self.height) / 2;
+        width: root.size * 0.84;
+        height: info.has-icon ? root.size * 0.24 : root.size * 0.34;
+        text: info.title;
+        color: root.ink;
+        font-size: info.has-icon || root.size < 90px ? 9px : 10px;
+        font-weight: 600;
+        wrap: word-wrap;
+        overflow: elide;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 0px;
+        y: root.size * 0.11;
+        width: parent.width;
+        text: info.caption;
+        color: info.pressed ? Theme.accent-ink : Theme.dim;
+        font-family: "Consolas";
+        font-size: 9px;
+        horizontal-alignment: center;
+    }
+    if info.warn: Rectangle { x: root.size * 0.22; y: root.size * 0.3; width: 8px; height: 8px; border-radius: 4px; background: Theme.danger; }
+    if info.draft: Rectangle { x: (parent.width - self.width) / 2; y: root.size * 0.84; width: 8px; height: 8px; border-radius: 4px; background: Theme.warn; }
+    area := TouchArea {
+        enabled: info.input >= 0;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 // A picture of a connected deck, drawn from what it has.
 component DeckPicture inherits Rectangle {
     in property <DeckArt> deck;
@@ -1920,7 +1998,8 @@ export component MainWindow inherits Window {
                 }
 
                 // Encoders: left turn, push, right turn
-                for k[i] in Backend.extras: Tile {
+                for k[i] in Backend.extras: KnobTile {
+                    push: Math.mod(i, 3) == 1;
                     x: Math.mod(i, 3) * (tile + 10px);
                     y: gy + grid-h + ey + Math.floor(i / 3) * (tile + 10px);
                     size: tile;

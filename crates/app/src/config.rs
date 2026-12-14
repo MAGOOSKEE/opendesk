@@ -63,6 +63,10 @@ pub struct Config {
     pub start_hidden: bool,
     /// The sidebar shows icons only.
     pub sidebar_collapsed: bool,
+    /// Plugins switched on: id to the hash of the `plugin.json` that was agreed to.
+    pub plugins_on: std::collections::BTreeMap<String, String>,
+    /// What was typed for each plugin's settings, by (plugin, setting).
+    pub plugin_settings: std::collections::BTreeMap<(String, String), String>,
     /// What each slider's readings mean, by (device, slider). Missing means as read.
     pub travel: HashMap<(String, usize), crate::calib::Travel>,
     /// OBS has answered at least once, so its actions are worth offering while it is closed.
@@ -383,6 +387,12 @@ impl Config {
                                 c.travel.insert((dev.to_string(), i), t);
                             }
                         }
+                        k if k.starts_with("plugin:") => drop(c.plugins_on.insert(k["plugin:".len()..].to_string(), v)),
+                        k if k.starts_with("pluginset:") => {
+                            if let Some((plugin, key)) = k["pluginset:".len()..].split_once('/') {
+                                c.plugin_settings.insert((plugin.to_string(), key.to_string()), v);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -517,6 +527,15 @@ impl Config {
             let taught: String = t.taught.iter().flatten().map(|p| format!(",{p}")).collect();
             let s = if t.s_curve { ",s" } else { "" };
             out.push_str(&format!("set\ttravel:{dev}/{i}\t{},{},{}{taught}{s}\n", t.min, t.max, t.bend));
+        }
+        // Plugins stay on this computer: what was agreed to here means nothing elsewhere, and a setting may be a secret.
+        if secrets {
+            for (id, hash) in &self.plugins_on {
+                out.push_str(&format!("set\tplugin:{}\t{}\n", clean(id), clean(hash)));
+            }
+            for ((plugin, key), v) in &self.plugin_settings {
+                out.push_str(&format!("set\tpluginset:{}/{}\t{}\n", clean(plugin), clean(key), clean(v)));
+            }
         }
         for (key, on) in [("sidebar_collapsed", self.sidebar_collapsed), ("obs_linked", self.obs_linked)] {
             if on {

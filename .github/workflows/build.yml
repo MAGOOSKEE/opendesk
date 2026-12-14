@@ -33,6 +33,9 @@ jobs:
           Copy-Item target/release/opendesk.exe, LICENSE, README.md, THIRD-PARTY-NOTICES.md "dist/$name"
           New-Item -ItemType Directory -Force "dist/$name/licenses" | Out-Null
           Copy-Item assets/icons/LICENSE-APACHE-2.0.txt, assets/fonts/OFL.txt "dist/$name/licenses"
+          New-Item -ItemType Directory -Force "dist/$name/docs" | Out-Null
+          Copy-Item docs/PLUGINS.md "dist/$name/docs"
+          Copy-Item docs/examples "dist/$name/docs" -Recurse
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse "dist/$name"
       - name: Build installer
@@ -79,6 +82,8 @@ jobs:
           cp target/release/opendesk LICENSE README.md THIRD-PARTY-NOTICES.md "dist/${name}/"
           mkdir -p "dist/${name}/licenses"
           cp assets/icons/LICENSE-APACHE-2.0.txt assets/fonts/OFL.txt "dist/${name}/licenses/"
+          mkdir -p "dist/${name}/docs"
+          cp -r docs/PLUGINS.md docs/examples "dist/${name}/docs/"
           cp packaging/linux/70-opendesk.rules "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -rf "dist/${name}"

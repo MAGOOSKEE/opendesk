@@ -31,6 +31,10 @@ try {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force "$stage\licenses" | Out-Null
     Copy-Item target/release/opendesk.exe, LICENSE, README.md, THIRD-PARTY-NOTICES.md $stage
+    # The plugin guide and its examples, at the path the app names.
+    New-Item -ItemType Directory -Force "$stage\docs" | Out-Null
+    Copy-Item docs/PLUGINS.md "$stage\docs"
+    Copy-Item docs/examples "$stage\docs" -Recurse
     Copy-Item assets/icons/LICENSE-APACHE-2.0.txt "$stage\licenses"
     # The notices file names the font licence OFL-1.1.txt.
     Copy-Item assets/fonts/OFL.txt "$stage\licenses\OFL-1.1.txt"

@@ -91,6 +91,11 @@ OpenDesk talks to the Discord app on the same machine (the same local channel Ri
 **No setup.** In Discord open **Settings > Keybinds**, assign Toggle Mute and Toggle Deafen to F13 and F14, then
 give two keys those shortcuts.
 
+## Plugins
+
+Write your own integrations: a folder with a `plugin.json` that runs a program or calls a web address for a key, a dial
+or a slider. Add them under Integrations, Plugins. See [docs/PLUGINS.md](docs/PLUGINS.md).
+
 ## Lights and smart home
 
 Under **Integrations**:

@@ -70,15 +70,42 @@ impl Setup {
             "ha" => self.ha,
             "hue" => self.hue,
             "screen" => self.screen,
+            g if g.starts_with(crate::plugins::PREFIX) => crate::plugins::is_on(g),
             _ => true,
         }
     }
 }
 
-/// The entries of `CATEGORIES` to list, as indices into it. `keep` is the entry the key already uses: it stays
+/// Every category: the built-in ones, then one for each plugin.
+pub fn categories() -> Vec<&'static Category> {
+    CATEGORIES.iter().chain(crate::plugins::categories()).collect()
+}
+
+pub fn category(i: usize) -> Option<&'static Category> {
+    categories().get(i).copied()
+}
+
+/// Every action a key can run on this PC.
+fn kinds() -> impl Iterator<Item = &'static Kind> {
+    KINDS.iter().chain(crate::plugins::kinds())
+}
+
+pub fn kind(id: &str) -> Option<&'static Kind> {
+    kinds().find(|k| k.id == id)
+}
+
+pub fn slider_kinds() -> Vec<&'static SliderKind> {
+    SLIDER_KINDS.iter().chain(crate::plugins::sliders()).collect()
+}
+
+pub fn encoder_kinds() -> Vec<&'static SliderKind> {
+    ENCODER_KINDS.iter().chain(crate::plugins::dials()).collect()
+}
+
+/// The entries of `categories()` to list, as indices into it. `keep` is the entry the key already uses: it stays
 /// listed even if its integration is not set up, so opening a key never changes it.
 pub fn visible_categories(setup: &Setup, keep: usize) -> Vec<usize> {
-    CATEGORIES
+    categories()
         .iter()
         .enumerate()
         .filter(|(i, c)| *i == keep || (if c.ty == 5 { setup.pages } else { setup.has(c.group) }))
@@ -87,8 +114,8 @@ pub fn visible_categories(setup: &Setup, keep: usize) -> Vec<usize> {
 }
 
 /// The slider or encoder kinds to list. `keep` is the current mapping.
-pub fn visible_controls(all: &'static [SliderKind], setup: &Setup, keep: &str) -> Vec<&'static SliderKind> {
-    all.iter().filter(|k| k.id == keep || setup.has(k.id.split('.').next().unwrap_or(""))).collect()
+pub fn visible_controls(all: &[&'static SliderKind], setup: &Setup, keep: &str) -> Vec<&'static SliderKind> {
+    all.iter().copied().filter(|k| k.id == keep || setup.has(if k.id.starts_with(crate::plugins::PREFIX) { k.id } else { k.id.split('.').next().unwrap_or("") })).collect()
 }
 
 pub const KINDS: &[Kind] = &[
@@ -131,18 +158,18 @@ pub const KINDS: &[Kind] = &[
 
 /// The actions listed under one category, in order.
 pub fn kinds_in(group: &str) -> Vec<&'static Kind> {
-    KINDS.iter().filter(|k| k.group == group).collect()
+    kinds().filter(|k| k.group == group).collect()
 }
 
 /// Which dropdown entry shows an action of this editor type (and, for a PC action, this kind).
 pub fn category_index(ty: i32, kind: &str) -> usize {
-    let group = KINDS.iter().find(|k| k.id == kind).map_or("pc", |k| k.group);
-    CATEGORIES.iter().position(|c| c.ty == ty && (ty != 4 || c.group == group)).unwrap_or(0)
+    let group = self::kind(kind).map_or("pc", |k| k.group);
+    categories().iter().position(|c| c.ty == ty && (ty != 4 || c.group == group)).unwrap_or(0)
 }
 
 /// Where a kind sits inside its own category.
 pub fn index_in_group(kind: &str) -> usize {
-    let group = KINDS.iter().find(|k| k.id == kind).map_or("pc", |k| k.group);
+    let group = self::kind(kind).map_or("pc", |k| k.group);
     kinds_in(group).iter().position(|k| k.id == kind).unwrap_or(0)
 }
 
@@ -176,8 +203,8 @@ pub const ENCODER_KINDS: &[SliderKind] = &[
 
 /// Text under an encoder in the window: what turning it does.
 pub fn encoder_summary(kind: &str, arg: &str, step: u8) -> String {
-    let label = ENCODER_KINDS.iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not mapped");
-    let volume = matches!(kind, "volume.master" | "obs.input" | "discord.output" | "discord.input");
+    let label = encoder_kinds().into_iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not mapped");
+    let volume = is_volume_kind(kind);
     let mut s = if arg.trim().is_empty() { label.to_string() } else { format!("{label} ({})", arg.trim()) };
     if volume {
         s.push_str(&format!(", {step}% a click"));
@@ -187,12 +214,12 @@ pub fn encoder_summary(kind: &str, arg: &str, step: u8) -> String {
 
 /// True for a volume the encoder nudges (as opposed to a screen it navigates).
 pub fn is_volume_kind(kind: &str) -> bool {
-    matches!(kind, "volume.master" | "obs.input" | "discord.output" | "discord.input")
+    matches!(kind, "volume.master" | "obs.input" | "discord.output" | "discord.input") || kind.starts_with(crate::plugins::PREFIX)
 }
 
 /// Text under a slider in the window: what it controls.
 pub fn slider_summary(kind: &str, arg: &str) -> String {
-    let label = SLIDER_KINDS.iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not mapped");
+    let label = slider_kinds().into_iter().find(|k| k.id == kind).map(|k| k.label).unwrap_or("Not mapped");
     if arg.trim().is_empty() {
         label.to_string()
     } else {
@@ -211,7 +238,7 @@ pub fn describe(kind: &str, arg: &str) -> String {
     if kind == "launch" && !arg.trim().is_empty() {
         return crate::appicon::title(arg);
     }
-    let label = KINDS.iter().find(|k| k.id == kind).map(|k| k.short).unwrap_or("Not set");
+    let label = self::kind(kind).map(|k| k.short).unwrap_or("Not set");
     if arg.trim().is_empty() {
         label.to_string()
     } else {
@@ -237,6 +264,8 @@ pub enum Job {
     Discover(Source),
     /// Follow, or stop following, whether OBS is recording.
     WatchRecording(bool),
+    /// A plugin's slider moved to `value` percent, or its dial by `delta` percent.
+    Plugin { kind: String, given: crate::plugins::Given },
 }
 
 /// Where the lights and the home are. Keys use these unless they name something else.
@@ -337,6 +366,23 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                     // Network calls run on their own thread so a light that is off the network never holds up a key.
                     let (n, smart) = (notify.clone(), smart.clone());
                     std::thread::spawn(move || match run_smart(&smart, &kind, &arg) {
+                        Ok(m) => n(Report::Done(m)),
+                        Err(e) => n(Report::Failed(e)),
+                    });
+                }
+                Job::Plugin { kind, given } => {
+                    let from = if given.delta.is_some() { crate::plugins::From::Dial } else { crate::plugins::From::Slider };
+                    let n = notify.clone();
+                    crate::plugins::run_coalesced(kind, from, given, move |r| {
+                        // Only trouble is worth a message: these move many times a second.
+                        if let Err(e) = r {
+                            n(Report::Failed(e));
+                        }
+                    });
+                }
+                Job::Run { kind, arg } if kind.starts_with(crate::plugins::PREFIX) => {
+                    let n = notify.clone();
+                    std::thread::spawn(move || match crate::plugins::run(&kind, crate::plugins::From::Key, &crate::plugins::Given { arg, ..Default::default() }) {
                         Ok(m) => n(Report::Done(m)),
                         Err(e) => n(Report::Failed(e)),
                     });
@@ -511,7 +557,7 @@ mod tests {
         assert!(!names(&obs, 0).contains(&"Philips Hue"));
         let hue = category_index(4, "hue.on");
         assert!(names(&Setup::default(), hue).contains(&"Philips Hue"), "a key keeps its own entry");
-        let ids = |s: &Setup, keep: &str| visible_controls(SLIDER_KINDS, s, keep).iter().map(|k| k.id).collect::<Vec<_>>();
+        let ids = |s: &Setup, keep: &str| visible_controls(&slider_kinds(), s, keep).iter().map(|k| k.id).collect::<Vec<_>>();
         assert_eq!(ids(&Setup::default(), ""), ["", "volume.master"]);
         assert_eq!(ids(&Setup::default(), "obs.input"), ["", "volume.master", "obs.input"]);
     }

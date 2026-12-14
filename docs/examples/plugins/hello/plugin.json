@@ -1,0 +1,37 @@
+{
+  "name": "Hello",
+  "description": "The smallest useful plugin: it says hello back. Copy it and change it.",
+  "version": "1.0",
+  "actions": [
+    {
+      "id": "say",
+      "label": "Say hello",
+      "short": "Hello",
+      "arg": "Optional: who to greet",
+      "run": {
+        "windows": ["cmd", "/C", "echo", "Hello", "{arg}"],
+        "default": ["echo", "Hello", "{arg}"]
+      }
+    }
+  ],
+  "dials": [
+    {
+      "id": "turn",
+      "label": "Say how far it turned",
+      "run": {
+        "windows": ["cmd", "/C", "echo", "Turned", "{delta}"],
+        "default": ["echo", "Turned", "{delta}"]
+      }
+    }
+  ],
+  "sliders": [
+    {
+      "id": "level",
+      "label": "Say the level",
+      "run": {
+        "windows": ["cmd", "/C", "echo", "Level", "{value}"],
+        "default": ["echo", "Level", "{value}"]
+      }
+    }
+  ]
+}

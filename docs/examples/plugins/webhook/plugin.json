@@ -1,0 +1,35 @@
+{
+  "name": "Webhook",
+  "description": "Calls a web address when a key is pressed, or sends it a slider's level. No code needed.",
+  "version": "1.0",
+  "settings": [
+    { "id": "base", "label": "Server address, for example http://192.168.1.20:8080" },
+    { "id": "token", "label": "Access token", "secret": true }
+  ],
+  "actions": [
+    {
+      "id": "call",
+      "label": "Call a hook",
+      "short": "Hook",
+      "arg": "Hook name",
+      "http": {
+        "method": "POST",
+        "url": "{base}/hooks/{arg}",
+        "headers": { "Authorization": "Bearer {token}" }
+      }
+    }
+  ],
+  "sliders": [
+    {
+      "id": "level",
+      "label": "Send a level",
+      "arg": "Hook name",
+      "http": {
+        "method": "POST",
+        "url": "{base}/hooks/{arg}",
+        "headers": { "Authorization": "Bearer {token}" },
+        "body": "{\"level\": {value}}"
+      }
+    }
+  ]
+}

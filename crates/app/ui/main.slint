@@ -97,6 +97,20 @@ export struct ExtraScreen {
     fields: [FormField],
 }
 
+export struct PluginSetting {
+    label: string,
+    value: string,
+    secret: bool,
+}
+
+export struct PluginRow {
+    name: string,
+    detail: string,
+    broken: bool,
+    on: bool,
+    settings: [PluginSetting],
+}
+
 export struct ProblemInfo {
     text: string,
     error: bool,
@@ -281,6 +295,14 @@ export global Backend {
     in-out property <int> quick-step;
     // Integrations page tab: 0 OBS, 1 Discord
     in-out property <int> int-tab: 0;
+    in property <[PluginRow]> plugins;
+    in property <string> plugin-note;
+    callback plugin-toggle(int);
+    callback plugin-setting(int, int, string);
+    callback plugin-add();
+    callback plugin-reload();
+    callback plugin-folder();
+    callback plugin-example();
     in property <bool> connected;
     in property <string> status: "Looking for the deck...";
     in property <string> toast;
@@ -2251,6 +2273,66 @@ export component MainWindow inherits Window {
                 Chip { icon: @image-url("../../../assets/brands/elgato.svg"); text: "Key Light"; active: Backend.int-tab == 2; clicked => { Backend.int-tab = 2; } }
                 Chip { icon: @image-url("../../../assets/brands/homeassistant.svg"); text: "Home Assistant"; active: Backend.int-tab == 3; clicked => { Backend.int-tab = 3; } }
                 Chip { icon: @image-url("../../../assets/brands/philipshue.svg"); text: "Hue"; active: Backend.int-tab == 4; clicked => { Backend.int-tab = 4; } }
+                Chip { text: "Plugins"; active: Backend.int-tab == 5; clicked => { Backend.int-tab = 5; } }
+            }
+
+            // Integrations people write themselves
+            if Backend.int-tab == 5: Card {
+                x: 0px;
+                y: 120px;
+                width: min(parent.width, 720px);
+                height: parent.height - self.y;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 10px;
+                    Text {
+                        text: "Plugins add your own actions for keys, dials and sliders. A plugin can do anything you can do on this computer, so switch on only ones you trust. How to write one is in docs/PLUGINS.md.";
+                        color: Theme.dim;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        Chip { text: "Add a plugin"; active: true; clicked => { Backend.plugin-add(); } }
+                        Chip { text: "Make an example"; clicked => { Backend.plugin-example(); } }
+                        Chip { text: "Open the folder"; clicked => { Backend.plugin-folder(); } }
+                        Chip { text: "Reload"; clicked => { Backend.plugin-reload(); } }
+                    }
+                    if Backend.plugin-note != "": Text { text: Backend.plugin-note; color: Theme.warn; font-size: 12px; wrap: word-wrap; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            padding-right: 16px;
+                            for p[i] in Backend.plugins: Rectangle {
+                                background: #1b1e24;
+                                border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: p.name; color: Theme.text; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                        if !p.broken: HorizontalLayout { horizontal-stretch: 0; alignment: end; Chip { text: p.on ? "On" : "Switch on"; active: p.on; clicked => { Backend.plugin-toggle(i); } } }
+                                    }
+                                    Text { text: p.detail; color: p.broken ? Theme.warn : Theme.dim; font-size: 12px; wrap: word-wrap; }
+                                    for f[k] in p.settings: VerticalLayout {
+                                        spacing: 4px;
+                                        Caption { text: f.label; }
+                                        LineEdit {
+                                            text: f.value;
+                                            input-type: f.secret ? InputType.password : InputType.text;
+                                            edited(t) => { Backend.plugin-setting(i, k, t); }
+                                        }
+                                    }
+                                }
+                            }
+                            if Backend.plugins.length == 0: Text { text: "No plugins yet."; color: Theme.dim; font-size: 12px; }
+                        }
+                    }
+                }
             }
 
             // OBS

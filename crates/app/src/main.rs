@@ -16,6 +16,7 @@ mod icons;
 mod integrations;
 mod keys;
 mod learn;
+mod plugins;
 mod obs;
 mod printsheet;
 mod tray;
@@ -198,6 +199,8 @@ struct State {
     /// Keycaps that are not single size on the printout: input to (width, height) in caps.
     cap_sizes: HashMap<usize, (u8, u8)>,
     learn: Option<Learn>,
+    /// What the plugins folder held when last read: a plugin, or the folder's name and why it could not be read.
+    plugins: Vec<Result<plugins::Plugin, (String, String)>>,
     /// A slider being taught its shape: which one, and the readings so far.
     teach: Option<(String, usize, Vec<u16>)>,
     /// The deck being tested, and the draft the guided setup made for itself.
@@ -691,6 +694,142 @@ impl App {
         show_rows(ui.global::<Backend>().get_sliders(), list, |model| ui.global::<Backend>().set_sliders(model));
     }
 
+    // ---- plugins ----
+
+    fn plugins_dir() -> Option<std::path::PathBuf> {
+        config::path().map(|p| p.with_file_name("plugins"))
+    }
+
+    /// Reads the plugins folder again and lists what is there.
+    fn plugins_reload(&self) {
+        let found = Self::plugins_dir().map(|d| plugins::load(&d)).unwrap_or_default();
+        let rows: Vec<PluginRow> = {
+            let mut st = self.st.borrow_mut();
+            let rows = found
+                .iter()
+                .map(|r| match r {
+                    Err((id, why)) => PluginRow { name: id.as_str().into(), detail: why.as_str().into(), broken: true, on: false, settings: ModelRc::default() },
+                    Ok(p) => {
+                        let on = st.cfg.plugins_on.get(&p.id) == Some(&p.hash);
+                        let changed = !on && st.cfg.plugins_on.contains_key(&p.id);
+                        let version = if p.version.is_empty() { String::new() } else { format!(" Version {}.", p.version) };
+                        let again = if changed { " It has changed since you switched it on, so it is off." } else { "" };
+                        let settings: Vec<PluginSetting> = p
+                            .settings
+                            .iter()
+                            .map(|s| PluginSetting { label: s.label.as_str().into(), value: st.cfg.plugin_settings.get(&(p.id.clone(), s.id.clone())).cloned().unwrap_or_default().into(), secret: s.secret })
+                            .collect();
+                        PluginRow {
+                            name: p.name.as_str().into(),
+                            detail: format!("{}{version}{again}", p.description).trim().into(),
+                            broken: false,
+                            on,
+                            settings: ModelRc::from(Rc::new(VecModel::from(settings))),
+                        }
+                    }
+                })
+                .collect();
+            st.plugins = found;
+            rows
+        };
+        self.plugins_activate();
+        self.ui().global::<Backend>().set_plugins(ModelRc::from(Rc::new(VecModel::from(rows))));
+        self.refresh_availability();
+    }
+
+    /// Hands the plugins and their settings to the part that lists and runs them.
+    fn plugins_activate(&self) {
+        let st = self.st.borrow();
+        let list = st.plugins.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+        plugins::activate(list, &st.cfg.plugins_on, &st.cfg.plugin_settings);
+    }
+
+    fn plugin_note(&self, text: &str) {
+        self.ui().global::<Backend>().set_plugin_note(text.into());
+    }
+
+    fn plugin_at(&self, i: i32) -> Option<plugins::Plugin> {
+        self.st.borrow().plugins.get(usize::try_from(i).ok()?)?.as_ref().ok().cloned()
+    }
+
+    fn plugin_toggle(&self, i: i32) {
+        let Some(p) = self.plugin_at(i) else { return };
+        let on = self.st.borrow().cfg.plugins_on.get(&p.id) == Some(&p.hash);
+        if !on {
+            let mut does = p.what_it_does();
+            let more = does.len().saturating_sub(12);
+            does.truncate(12);
+            let mut text = format!("{} will be able to do anything you can do on this computer. It says it:\n\n{}", p.name, does.join("\n"));
+            if more > 0 {
+                text.push_str(&format!("\n...and {more} more"));
+            }
+            text.push_str("\n\nOnly switch on plugins you trust. Switch it on?");
+            let answer = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Switch on a plugin")
+                .set_description(text)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return;
+            }
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            if on {
+                st.cfg.plugins_on.remove(&p.id);
+            } else {
+                st.cfg.plugins_on.insert(p.id.clone(), p.hash.clone());
+            }
+            st.cfg.save();
+        }
+        self.plugins_reload();
+    }
+
+    fn plugin_setting(&self, i: i32, k: i32, value: &str) {
+        let Some(p) = self.plugin_at(i) else { return };
+        let Some(s) = p.settings.get(k.max(0) as usize) else { return };
+        {
+            let mut st = self.st.borrow_mut();
+            st.cfg.plugin_settings.insert((p.id.clone(), s.id.clone()), value.to_string());
+            st.cfg.save();
+        }
+        // The list is not rebuilt: that would take the cursor out of the box being typed in.
+        self.plugins_activate();
+    }
+
+    fn plugin_add(&self) {
+        let Some(from) = rfd::FileDialog::new().set_title("Choose the plugin's folder").pick_folder() else { return };
+        let Some(root) = Self::plugins_dir() else { return };
+        let note = match plugins::install(&root, &from) {
+            Ok(name) => format!("{name} was added. Switch it on to use it."),
+            Err(e) => e,
+        };
+        self.plugins_reload();
+        self.plugin_note(&note);
+    }
+
+    fn plugin_example(&self) {
+        let Some(dir) = Self::plugins_dir().map(|d| d.join("hello")) else { return };
+        let note = if dir.exists() {
+            "The Hello example is already there.".to_string()
+        } else {
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("plugin.json"), plugins::EXAMPLE_JSON)) {
+                Ok(()) => "Made the Hello example. Switch it on to try it.".to_string(),
+                Err(e) => e.to_string(),
+            }
+        };
+        self.plugins_reload();
+        self.plugin_note(&note);
+    }
+
+    fn plugin_folder(&self) {
+        let Some(dir) = Self::plugins_dir() else { return };
+        if let Err(e) = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| integrations::launch(&format!("\"{}\"", dir.display()))) {
+            self.plugin_note(&e);
+        }
+    }
+
     // ---- what is set up, and what it has ----
 
     fn setup(st: &State) -> integrations::Setup {
@@ -709,7 +848,7 @@ impl App {
     /// Lists the action categories that can work, with `category` (an index into `CATEGORIES`) chosen.
     fn fill_categories(&self, category: usize) {
         let cats = integrations::visible_categories(&Self::setup(&self.st.borrow()), category);
-        let names: Vec<SharedString> = cats.iter().map(|&i| integrations::CATEGORIES[i].label.into()).collect();
+        let names: Vec<SharedString> = cats.iter().map(|&i| integrations::category(i).map_or("", |c| c.label).into()).collect();
         let position = cats.iter().position(|&i| i == category).unwrap_or(0);
         // A list is only replaced when it differs, so an open dropdown is not closed under the user.
         let changed = self.st.borrow().cats != cats;
@@ -724,7 +863,7 @@ impl App {
 
     fn editor_category(&self, b: &Backend<'_>) -> Option<&'static integrations::Category> {
         let i = *self.st.borrow().cats.get(b.get_ed_cat().max(0) as usize)?;
-        integrations::CATEGORIES.get(i)
+        integrations::category(i)
     }
 
     /// The dropdowns of the selected slider and encoder.
@@ -749,7 +888,7 @@ impl App {
             ModelRc::from(Rc::new(VecModel::from(list.iter().map(|k| k.label.into()).collect::<Vec<SharedString>>())))
         };
         if let Some(kind) = slider {
-            let list = integrations::visible_controls(integrations::SLIDER_KINDS, &setup, &kind);
+            let list = integrations::visible_controls(&integrations::slider_kinds(), &setup, &kind);
             let ids: Vec<&str> = list.iter().map(|k| k.id).collect();
             if self.st.borrow().sl_ids != ids {
                 b.set_sl_kinds(names(&list));
@@ -758,7 +897,7 @@ impl App {
             self.st.borrow_mut().sl_ids = list.iter().map(|k| k.id).collect();
         }
         if let Some(kind) = encoder {
-            let list = integrations::visible_controls(integrations::ENCODER_KINDS, &setup, &kind);
+            let list = integrations::visible_controls(&integrations::encoder_kinds(), &setup, &kind);
             let ids: Vec<&str> = list.iter().map(|k| k.id).collect();
             if self.st.borrow().enc_ids != ids {
                 b.set_enc_kinds(names(&list));
@@ -1608,7 +1747,7 @@ impl App {
         drop(st);
         // The dropdown shows where the action lives; the list under it shows the actions of that category.
         self.fill_categories(category);
-        Self::show_kinds(&b, integrations::CATEGORIES[category].group);
+        Self::show_kinds(&b, integrations::category(category).map_or("", |c| c.group));
         b.set_ed_pc_index(integrations::index_in_group(&pc.kind) as i32);
         drop(ui);
         self.st.borrow_mut().ed_icon = stored_icon;
@@ -1730,7 +1869,7 @@ impl App {
     }
 
     fn enc_details(kind: &str) -> (String, String, bool) {
-        let hint = integrations::ENCODER_KINDS.iter().find(|k| k.id == kind).map_or("", |k| k.hint).to_string();
+        let hint = integrations::encoder_kinds().into_iter().find(|k| k.id == kind).map_or("", |k| k.hint).to_string();
         let note = match kind {
             "screen.page" => "Turning chooses the page on the deck's screen (a Media Display). If this deck has no screen, the first deck that has one is used.",
             "screen.option" => "Turning chooses an option on the current page of the screen. Use a key or the encoder's button with \"Screen: select / forward\" to run it.",
@@ -1787,7 +1926,7 @@ impl App {
             let cal = calib::Calib::new(b.get_ed_enc_low().round() as u8, b.get_ed_enc_high().round() as u8, b.get_ed_enc_log());
             (k.unwrap_or("").to_string(), b.get_ed_enc_arg().to_string(), b.get_ed_enc_step().clamp(1, 25) as u8, cal)
         };
-        let needs_arg = integrations::ENCODER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
+        let needs_arg = integrations::encoder_kinds().iter().any(|k| k.id == kind && !k.hint.is_empty() && !k.hint.starts_with("Optional"));
         if needs_arg && arg.trim().is_empty() {
             self.ui().global::<Backend>().set_enc_message("This needs a name. Fill in the box above.".into());
             return;
@@ -1854,6 +1993,10 @@ impl App {
                 }
                 "discord.output" => drop(self.jobs.send(Job::DiscordVolumeStep { output: true, delta, calib })),
                 "discord.input" => drop(self.jobs.send(Job::DiscordVolumeStep { output: false, delta, calib })),
+                k if k.starts_with(plugins::PREFIX) => {
+                    let given = plugins::Given { arg: m.arg.clone(), delta: Some((delta * 100.0).round() as i32), ..Default::default() };
+                    let _ = self.jobs.send(Job::Plugin { kind: m.kind.clone(), given });
+                }
                 _ => {}
             }
         }
@@ -1951,7 +2094,7 @@ impl App {
         b.set_ed_sl_log(cal.log);
         b.set_sl_dirty(false);
         b.set_sl_message(SharedString::new());
-        let hint = integrations::SLIDER_KINDS.iter().find(|k| k.id == m.kind).map_or("", |k| k.hint);
+        let hint = integrations::slider_kinds().into_iter().find(|k| k.id == m.kind).map_or("", |k| k.hint);
         b.set_sl_hint(hint.into());
         drop(st);
         self.fill_controls();
@@ -1961,7 +2104,7 @@ impl App {
         let ui = self.ui();
         let b = ui.global::<Backend>();
         let kind = self.st.borrow().sl_ids.get(b.get_ed_sl_kind().max(0) as usize).copied().unwrap_or("");
-        let hint = integrations::SLIDER_KINDS.iter().find(|k| k.id == kind).map_or("", |k| k.hint);
+        let hint = integrations::slider_kinds().into_iter().find(|k| k.id == kind).map_or("", |k| k.hint);
         b.set_sl_hint(hint.into());
         b.set_sl_dirty(true);
         b.set_sl_message(SharedString::new());
@@ -1975,7 +2118,7 @@ impl App {
             let cal = calib::Calib::new(b.get_ed_sl_low().round() as u8, b.get_ed_sl_high().round() as u8, b.get_ed_sl_log());
             (k.unwrap_or("").to_string(), b.get_ed_sl_arg().to_string(), cal)
         };
-        let needs_arg = integrations::SLIDER_KINDS.iter().any(|k| k.id == kind && !k.hint.is_empty());
+        let needs_arg = integrations::slider_kinds().iter().any(|k| k.id == kind && !k.hint.is_empty() && !k.hint.starts_with("Optional"));
         if needs_arg && arg.trim().is_empty() {
             self.ui().global::<Backend>().set_sl_message("This needs a name. Fill in the box above.".into());
             return;
@@ -2018,6 +2161,10 @@ impl App {
                 }
                 "discord.output" => drop(self.jobs.send(Job::DiscordVolume { output: true, level })),
                 "discord.input" => drop(self.jobs.send(Job::DiscordVolume { output: false, level })),
+                k if k.starts_with(plugins::PREFIX) => {
+                    let given = plugins::Given { arg: m.arg.clone(), value: Some((level * 100.0).round() as i32), ..Default::default() };
+                    let _ = self.jobs.send(Job::Plugin { kind: m.kind.clone(), given });
+                }
                 _ => {}
             }
         }
@@ -2087,7 +2234,7 @@ impl App {
                 self.set_message(&format!("Text is limited to {limit} characters on this deck; the rest will be cut."));
             }
             Action::App => {
-                let needs_arg = integrations::KINDS.iter().any(|k| k.id == pc.kind && k.needs_arg());
+                let needs_arg = integrations::kind(&pc.kind).is_some_and(|k| k.needs_arg());
                 if needs_arg && pc.arg.trim().is_empty() {
                     return self.set_message("This action needs a value. Fill in the box above.");
                 }
@@ -4291,6 +4438,7 @@ fn main() {
             pc_choices: Vec::new(),
             cap_sizes: HashMap::new(),
             learn: None,
+            plugins: Vec::new(),
             teach: None,
             test_dev: None,
             guided_draft: None,
@@ -4441,6 +4589,24 @@ fn main() {
         b.on_learn_start(move |pins| a.learn_start(pins));
         let a = app.clone();
         b.on_learn_cancel(move || a.learn_cancel());
+        let a = app.clone();
+        b.on_plugin_toggle(move |i| a.plugin_toggle(i));
+        let a = app.clone();
+        b.on_plugin_setting(move |i, k, t| a.plugin_setting(i, k, &t));
+        let a = app.clone();
+        b.on_plugin_add(move || {
+            a.plugin_add()
+        });
+        let a = app.clone();
+        b.on_plugin_reload(move || {
+            a.plugin_note("");
+            a.plugins_reload()
+        });
+        let a = app.clone();
+        b.on_plugin_folder(move || a.plugin_folder());
+        let a = app.clone();
+        b.on_plugin_example(move || a.plugin_example());
+        app.plugins_reload();
         let a = app.clone();
         b.on_learn_skip(move || a.learn_skip());
         let a = app.clone();

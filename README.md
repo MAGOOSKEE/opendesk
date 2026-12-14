@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/brand/opendesk-wordmark.svg" alt="OpenDesk" width="420"></p>
+<p align="center"><img src="assets/brand/opendesk-banner.svg" alt="OpenDesk. One open source app for macro decks and mixers." width="100%"></p>
 
 One open source app for macro decks and mixers on Windows, macOS and Linux. Build the hardware, flash it,
 and set every key from a desktop app. No cloud, no account.

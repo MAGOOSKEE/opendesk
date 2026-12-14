@@ -235,6 +235,8 @@ pub enum Job {
     PairHue,
     /// Ask an integration what it has.
     Discover(Source),
+    /// Follow, or stop following, whether OBS is recording.
+    WatchRecording(bool),
 }
 
 /// Where the lights and the home are. Keys use these unless they name something else.
@@ -259,6 +261,8 @@ pub enum Report {
     /// Answer to pairing with a Hue bridge: the new user (if it worked) and a message.
     Hue(Option<String>, String),
     Discovered(Source, discovery::Answer),
+    /// The recording state changed; `None` when OBS cannot be reached.
+    Recording(Option<obs::Recording>),
 }
 
 pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettings, initial_discord: discord::Settings, initial_smart: SmartSettings) -> Sender<Job> {
@@ -274,6 +278,10 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
             initial_discord,
         )
     };
+    let watcher = {
+        let n = notify.clone();
+        obs::watch(initial.clone(), move |r| n(Report::Recording(r)))
+    };
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         let mut settings = initial;
@@ -283,6 +291,7 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
         while let Ok(job) = rx.recv() {
             match job {
                 Job::Settings(s) => {
+                    let _ = watcher.send(obs::Watch::Settings(s.clone()));
                     settings = s;
                     client = None;
                 }
@@ -297,6 +306,7 @@ pub fn spawn(notify: impl Fn(Report) + Send + Sync + 'static, initial: ObsSettin
                     }
                 }
                 Job::Smart(s) => smart = s,
+                Job::WatchRecording(on) => drop(watcher.send(obs::Watch::Wanted(on))),
                 Job::Discover(source) => {
                     // On its own thread: a device that is off the network must not hold up a key.
                     let (n, obs, smart) = (notify.clone(), settings.clone(), smart.clone());

@@ -95,6 +95,84 @@ impl Obs {
     }
 }
 
+/// Whether OBS is recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recording {
+    #[default]
+    Off,
+    On,
+    Paused,
+}
+
+/// Reads the answer to `GetRecordStatus`.
+fn recording_from(v: &Value) -> Recording {
+    if v["outputPaused"] == true {
+        Recording::Paused
+    } else if v["outputActive"] == true {
+        Recording::On
+    } else {
+        Recording::Off
+    }
+}
+
+pub fn recording(obs: &mut Obs) -> Result<Recording, String> {
+    obs.request("GetRecordStatus", json!({})).map(|v| recording_from(&v))
+}
+
+/// What the watcher is told.
+pub enum Watch {
+    Settings(ObsSettings),
+    /// Something is showing the recording state, or nothing is.
+    Wanted(bool),
+}
+
+/// Keeps an eye on the recording state while something shows it, over its own connection so a closed OBS never
+/// holds up a key. Reports only changes: `None` means OBS cannot be reached.
+pub fn watch(initial: ObsSettings, report: impl Fn(Option<Recording>) + Send + 'static) -> std::sync::mpsc::Sender<Watch> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut settings = initial;
+        let mut wanted = false;
+        let mut client: Option<Obs> = None;
+        let mut last: Option<Option<Recording>> = None;
+        loop {
+            let pause = Duration::from_millis(if client.is_some() { 700 } else { 3000 });
+            match rx.recv_timeout(pause) {
+                Ok(Watch::Settings(s)) => {
+                    settings = s;
+                    client = None;
+                    last = None;
+                }
+                Ok(Watch::Wanted(on)) => {
+                    wanted = on;
+                    if !on {
+                        client = None;
+                        last = None;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if !wanted {
+                continue;
+            }
+            if client.is_none() {
+                client = Obs::connect(&settings).ok();
+            }
+            let now = client.as_mut().and_then(|c| recording(c).ok());
+            if now.is_none() {
+                client = None;
+            }
+            if last != Some(now) {
+                last = Some(now);
+                report(now);
+            }
+        }
+    });
+    tx
+}
+
 /// Sets an input's volume as an amplitude multiplier (0.0 silent, 1.0 unchanged).
 pub fn set_volume(obs: &mut Obs, input: &str, mul: f32) -> Result<(), String> {
     obs.request("SetInputVolume", json!({"inputName": input, "inputVolumeMul": mul.clamp(0.0, 1.0)})).map(|_| ())
@@ -202,6 +280,13 @@ mod tests {
         let mut obs = Obs::connect(&s).unwrap();
         volume_step(&mut obs, "Mic/Aux", 0.1, crate::calib::Calib::default()).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn record_status_is_read() {
+        assert_eq!(recording_from(&json!({"outputActive": false, "outputPaused": false})), Recording::Off);
+        assert_eq!(recording_from(&json!({"outputActive": true, "outputPaused": false})), Recording::On);
+        assert_eq!(recording_from(&json!({"outputActive": true, "outputPaused": true})), Recording::Paused);
     }
 
     #[test]

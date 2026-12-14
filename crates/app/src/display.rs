@@ -342,6 +342,9 @@ pub struct Info<'a> {
     pub metrics: &'a Metrics,
     pub discord: &'a discord::State,
     pub obs_connected: bool,
+    pub recording: crate::obs::Recording,
+    /// Alternates, for anything that flashes.
+    pub blink: bool,
     /// Local time as `HH:MM`.
     pub clock: String,
 }
@@ -547,7 +550,13 @@ pub fn render(nav: &Nav, pages: &[PageDef], info: &Info, cols: usize, rows: usiz
             Widget::Action { label, kind, .. } => {
                 let mark = if nav.option == option { ">" } else { " " };
                 at.push(out.len());
-                out.push(Row::Text(fit(&two(&format!("{mark} {label}"), &action_status(kind, info), cols), cols)));
+                // A flashing dot beside the line that records; two bars while paused.
+                let dot = match (kind.as_str(), info.obs_connected, info.recording) {
+                    ("obs.record", true, crate::obs::Recording::On) => if info.blink { " *" } else { "  " },
+                    ("obs.record", true, crate::obs::Recording::Paused) => " ||",
+                    _ => "",
+                };
+                out.push(Row::Text(fit(&two(&format!("{mark} {label}{dot}"), &action_status(kind, info), cols), cols)));
                 option += 1;
             }
         }
@@ -616,7 +625,7 @@ mod tests {
     use super::*;
 
     fn info<'a>(m: &'a Metrics, d: &'a discord::State) -> Info<'a> {
-        Info { metrics: m, discord: d, obs_connected: true, clock: "14:05".into() }
+        Info { metrics: m, discord: d, obs_connected: true, recording: Default::default(), blink: false, clock: "14:05".into() }
     }
 
     fn metrics() -> Metrics {
@@ -629,6 +638,23 @@ mod tests {
 
     fn pages() -> Vec<PageDef> {
         default_pages()
+    }
+
+    #[test]
+    fn recording_flashes_a_dot_beside_record() {
+        let (m, d) = (metrics(), discord::State::default());
+        let p = pages();
+        let obs = p.iter().position(|x| x.name == "OBS").unwrap();
+        let nav = Nav { page: obs, option: 0 };
+        let line = |recording, blink| {
+            let i = Info { recording, blink, ..info(&m, &d) };
+            texts(&render(&nav, &p, &i, 16, 8)).into_iter().find(|t| t.contains("Record")).unwrap().trim_end().to_string()
+        };
+        use crate::obs::Recording::{Off, On, Paused};
+        assert_eq!(line(On, true), "> Record *");
+        assert_eq!(line(On, false), "> Record");
+        assert_eq!(line(Paused, false), "> Record ||");
+        assert_eq!(line(Off, true), "> Record");
     }
 
     #[test]

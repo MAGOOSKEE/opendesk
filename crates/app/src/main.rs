@@ -184,6 +184,8 @@ struct State {
     wiz_focus: Option<(usize, usize)>,
     metrics: std::sync::Arc<std::sync::Mutex<display::Metrics>>,
     obs_connected: bool,
+    recording: obs::Recording,
+    watching_recording: bool,
     /// What the integrations say they have, which sources are being asked, and what went wrong last time.
     catalog: discovery::Catalog,
     finding: Vec<discovery::Source>,
@@ -2479,13 +2481,14 @@ impl App {
             let metrics = st.metrics.lock().map(|m| m.clone()).unwrap_or_default();
             let discord = st.discord.clone();
             let obs = st.obs_connected;
+            let (recording, blink) = (st.recording, blink_now());
             let clock = chrono::Local::now().format("%H:%M").to_string();
             let now = Instant::now();
             let State { devs, cfg, .. } = &mut *st;
             for d in devs.iter_mut().filter(|d| d.is_display()) {
                 let pages = cfg.pages(&d.id);
                 d.nav.fix(&pages);
-                let info = display::Info { metrics: &metrics, discord: &discord, obs_connected: obs, clock: clock.clone() };
+                let info = display::Info { metrics: &metrics, discord: &discord, obs_connected: obs, recording, blink, clock: clock.clone() };
                 // A value that just changed takes over the screen for a moment.
                 let flash = d.flash.clone().filter(|(_, _, until)| *until > now);
                 if flash.is_none() {
@@ -2519,9 +2522,26 @@ impl App {
         for (dev, screen, ops) in sends {
             let _ = self.cmd.send(Cmd::Display { dev, screen, ops });
         }
+        self.watch_recording();
         // The virtual screen on the Devices page keeps up with the clock and the meters.
         if self.ui().global::<Backend>().get_sp_available() {
             self.sp_preview();
+        }
+    }
+
+    /// Follows the recording state only while a screen has a line that records.
+    fn watch_recording(&self) {
+        let wanted = {
+            let st = self.st.borrow();
+            let set_up = Self::setup(&st).obs;
+            set_up
+                && st.devs.iter().filter(|d| d.is_display()).any(|d| {
+                    st.cfg.pages(&d.id).iter().any(|p| p.rows.iter().any(|w| matches!(w, display::Widget::Action { kind, .. } if kind == "obs.record")))
+                })
+        };
+        if self.st.borrow().watching_recording != wanted {
+            self.st.borrow_mut().watching_recording = wanted;
+            let _ = self.jobs.send(Job::WatchRecording(wanted));
         }
     }
 
@@ -2716,7 +2736,7 @@ impl App {
         let pages = st.cfg.pages(&dev);
         let sel = st.sp_sel.min(pages.len().saturating_sub(1));
         let metrics = st.metrics.lock().map(|m| m.clone()).unwrap_or_default();
-        let info = display::Info { metrics: &metrics, discord: &st.discord, obs_connected: st.obs_connected, clock: chrono::Local::now().format("%H:%M").to_string() };
+        let info = display::Info { metrics: &metrics, discord: &st.discord, obs_connected: st.obs_connected, recording: st.recording, blink: blink_now(), clock: chrono::Local::now().format("%H:%M").to_string() };
         let mut nav = display::Nav { page: sel, option: st.sp_opt };
         nav.fix(&pages);
         let scr = st.sp_scr.min(d.caps.screen_count().max(1) - 1);
@@ -3786,8 +3806,27 @@ impl App {
                 self.refresh_home();
             }
             Report::Discovered(source, found) => self.discovered(source, found),
+            Report::Recording(state) => {
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.recording = state.unwrap_or_default();
+                    st.obs_connected = state.is_some();
+                }
+                let ui = self.ui();
+                let b = ui.global::<Backend>();
+                b.set_obs_connected(state.is_some());
+                b.set_obs_status(if state.is_some() { "Connected to OBS" } else { "OBS is not running" }.into());
+                drop(ui);
+                self.refresh_home();
+                self.tick_displays();
+            }
         }
     }
+}
+
+/// The half second a flashing mark is lit in.
+fn blink_now() -> bool {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| (t.as_millis() / 500) % 2 == 0)
 }
 
 /// One choice made on the Devices page, applied to the form.
@@ -4052,6 +4091,8 @@ fn main() {
             wiz_focus: None,
             metrics: display::spawn_metrics(),
             obs_connected: false,
+            recording: Default::default(),
+            watching_recording: false,
             catalog: discovery::Catalog::default(),
             finding: Vec::new(),
             find_errors: Vec::new(),

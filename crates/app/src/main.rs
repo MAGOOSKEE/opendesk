@@ -734,6 +734,13 @@ impl App {
         };
         let ui = self.ui();
         let b = ui.global::<Backend>();
+        // A choice made but not yet saved stays chosen when the lists are filled again.
+        let chosen = |dirty: bool, ids: &[&'static str], at: i32, saved: String| match ids.get(at.max(0) as usize) {
+            Some(id) if dirty => id.to_string(),
+            _ => saved,
+        };
+        let slider = slider.map(|saved| chosen(b.get_sl_dirty(), &self.st.borrow().sl_ids, b.get_ed_sl_kind(), saved));
+        let encoder = encoder.map(|saved| chosen(b.get_enc_dirty(), &self.st.borrow().enc_ids, b.get_ed_enc_kind(), saved));
         let names = |list: &[&integrations::SliderKind]| -> ModelRc<SharedString> {
             ModelRc::from(Rc::new(VecModel::from(list.iter().map(|k| k.label.into()).collect::<Vec<SharedString>>())))
         };

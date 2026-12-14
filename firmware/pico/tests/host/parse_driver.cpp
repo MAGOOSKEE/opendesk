@@ -69,7 +69,7 @@ int main() {
     // scr=, i2c= and tft= describe screen 0 (zeros when there is none); nscr= and scrs= list every screen
     const Scr &s0 = c.scr[0];
     printf("OK name=%s role=%u keys=%u grid=%ux%u matrix=%u diode=%u nGrid=%u nX=%u enc=%u sl=%u pages=%u ind=%u scr=%u:%u:%ux%u buz=%u i2c=%u/%u/%u tft=%ux%u/%u ledlow=%u ledfill=%u stripfill=%u buzf=%u nscr=%u scrs=",
-           c.name, c.role, c.nKeys, c.gridRows, c.gridCols, c.matrix, c.diode, c.nGrid, c.nX, c.nEnc, c.nSl, c.pages,
+           c.name, c.role, c.nKeys, c.gridRows, c.gridCols, c.grp[0].matrix, c.grp[0].diode, c.nGrid, c.nX, c.nEnc, c.nSl, c.pages,
            c.indicator, s0.kind, s0.addr, s0.cols, s0.rows, c.buzPin, s0.bus, s0.sda, s0.scl, s0.tftW, s0.tftH, s0.rot,
            c.ledLow, c.ledFill, c.stripFill, c.buzFlags, c.nScr);
     for (uint8_t i = 0; i < c.nScr; i++)

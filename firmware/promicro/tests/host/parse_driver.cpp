@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
       continue;
     }
     printf("OK name=%s role=%u keys=%u grid=%ux%u matrix=%u diode=%u nGrid=%u nX=%u enc=%u sl=%u pages=%u ind=%u scr=%u:%u:%ux%u buz=%u fill=%u buzf=%u strip=%u nscr=%u scr1=%u:%u:%ux%u\n",
-           c.name, c.role, c.nKeys, c.gridRows, c.gridCols, c.matrix, c.diode, c.nGrid, c.nX, c.nEnc, c.nSl, c.pages,
+           c.name, c.role, c.nKeys, c.gridRows, c.gridCols, c.grp[0].matrix, c.grp[0].diode, c.nGrid, c.nX, c.nEnc, c.nSl, c.pages,
            c.indicator, c.scr[0].kind, c.scr[0].addr, c.scr[0].cols, c.scr[0].rows, c.buzPin, c.fill, c.buzFlags,
            c.stripCount, c.nScr, c.scr[1].kind, c.scr[1].addr, c.scr[1].cols, c.scr[1].rows);
   }

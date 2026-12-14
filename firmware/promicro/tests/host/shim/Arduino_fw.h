@@ -23,6 +23,12 @@ static int g_analog[32];
 static int g_pin_in[32];    // what an input pin reads (1 = pulled up, 0 = switch pressed)
 static int g_pin_out[32];   // what the sketch last wrote
 static inline unsigned long micros() { return g_ms * 1000UL; }
+// The analog channel names of the digital pins that double as analog inputs: as in the Leonardo core.
+#define A6 24
+#define A7 25
+#define A8 26
+#define A9 27
+#define A10 28
 static inline int analogRead(uint8_t pin) { return g_analog[pin & 31]; }
 static inline int digitalRead(uint8_t pin) { return g_pin_in[pin & 31]; }
 

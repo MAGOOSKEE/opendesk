@@ -174,7 +174,7 @@ def main():
     expect("three sliders on GP26-28", b(sliders=[(26, 0), (27, 1), (28, 0)]), base2 + "enc=0 sl=3")
     expect("five sliders", b(sliders=[(26, 0)] * 5), "ERR sliders")
     expect("two sliders on the same pin", b(sliders=[(26, 0), (26, 0)]), "ERR dup pin")
-    expect("five encoders", b(encoders=[(0, 1, D.NONE, 0)] * 5), "ERR encoders")
+    expect("nine encoders", b(encoders=[(0, 1, D.NONE, 0)] * 9), "ERR encoders")
     expect("four encoders with buttons", b(encoders=[(6, 7, 8, 0), (9, 10, 11, 1), (12, 13, 14, 2), (15, 16, 17, 3)]),
            "OK name=Test role=1 keys=6 grid=1x2 matrix=0 diode=0 nGrid=2 nX=4 enc=4")
     expect("encoder without pin B", b(encoders=[(6, D.NONE, D.NONE, 0)]), "ERR encoder")

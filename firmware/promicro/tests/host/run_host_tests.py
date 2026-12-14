@@ -166,9 +166,9 @@ def main():
     expect("strip shorter than pages", b(pages=3, indicator=("strip", 6, 2)), "ERR strip")
     expect("strip too long for this firmware", b(pages=2, indicator=("strip", 6, 17)), "ERR strip")
     expect("screen indicator without a screen", b(pages=2, indicator=("screen",)), "ERR no screen")
-    expect("slider on a digital pin", b(sliders=[(9, 0)]), "ERR slider pin")
-    expect("five sliders", b(sliders=[(18, 0)] * 5), "ERR sliders")
-    expect("five encoders", b(encoders=[(0, 1, D.NONE, 0)] * 5), "ERR encoders")
+    expect("slider on a digital pin", b(sliders=[(5, 0)]), "ERR slider pin")
+    expect("ten sliders", b(sliders=[(18, 0)] * 10), "ERR sliders")
+    expect("nine encoders", b(encoders=[(0, 1, D.NONE, 0)] * 9), "ERR encoders")
     expect("encoder without pin B", b(encoders=[(6, D.NONE, D.NONE, 0)]), "ERR encoder")
     expect("encoder pins collide with keys", b(encoders=[(4, 6, D.NONE, 0)]), "ERR dup pin")
     expect("I2C OLED needs pins 2 and 3", b(keys=("direct", [2, 5]), screen=(1, 0x3C, 2, 3)), "ERR dup pin")
@@ -537,7 +537,7 @@ def main():
     rp = replies(rest)
     verdict("one screen: hello keeps its tokens and adds nscr=1 scr=16x8",
             rp[0].startswith("< OK OPENDESK 2 id=") and " name=One " in rp[0] and
-            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 boot=1 nscr=1 scr=16x8"), rp[0])
+            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 groups=4 boot=1 nscr=1 scr=16x8"), rp[0])
     verdict("one screen: TS 0 is OK, TS 1 and TS 2 are ERR", rp[1:] == ["< OK", "< ERR range", "< ERR range"], f"{rp}")
     verdict("one screen: boot logo", bl["logo"] == oled_logo64())
     verdict("one screen: App not found after 2 s without a host", bl["msg"] == oled_msg64())
@@ -559,7 +559,7 @@ def main():
     rest, bl = fw_run(e2, [OLED64, LCD], script)
     rp = replies(rest)
     verdict("two screens: hello says nscr=2 scr=16x8,20x4 and cols/rows of screen 0",
-            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 boot=1 nscr=2 scr=16x8,20x4"), rp[0])
+            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 groups=4 boot=1 nscr=2 scr=16x8,20x4"), rp[0])
     verdict("two screens: boot logo on every screen", bl["logo0"] == oled_logo64() and bl["logo1"] == lcd_lines({0: (6, "OpenDesk"), 1: (3, fw)}),
             f"{bl['logo1']}")
     verdict("two screens: App not found on every screen", bl["msg0"] == oled_msg64() and bl["msg1"] == LCD_MSG, f"{bl['msg1']}")

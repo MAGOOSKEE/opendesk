@@ -44,7 +44,8 @@ pub enum Indicator {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
     /// Kinds 1 (SSD1306 128x64), 2 (SSD1306 128x32), 3 (SH1106 128x64), all I2C.
-    Oled { kind: u8, addr: u8, sda: u8, scl: u8 },
+    /// `flip` draws it turned 180 degrees, for a panel mounted upside down (firmware 2.4).
+    Oled { kind: u8, addr: u8, sda: u8, scl: u8, flip: bool },
     /// Kind 4: HD44780 with a PCF8574 backpack.
     CharI2c { addr: u8, cols: u8, rows: u8, sda: u8, scl: u8 },
     /// Kind 5: HD44780 4 bit parallel.
@@ -172,6 +173,11 @@ impl Descriptor {
             || (chip == Chip::ProMicro && self.sliders.iter().any(|s| s.pin != NONE && !(18..=21).contains(&s.pin)))
     }
 
+    /// Whether a screen is turned around, which firmware before 2.4 ignores.
+    pub fn flips_a_screen(&self) -> bool {
+        self.screens().iter().any(|s| matches!(s, Screen::Oled { flip: true, .. }))
+    }
+
     /// Keys as the device counts them: grid keys plus encoder push buttons.
     pub fn key_count(&self) -> usize {
         self.grid_keys() + self.encoders.iter().filter(|e| e.button != NONE).count()
@@ -243,7 +249,13 @@ impl Descriptor {
         for s in self.screens() {
             let mut v = vec![s.kind()];
             match s {
-                Screen::Oled { addr, sda, scl, .. } => v.extend_from_slice(&[*addr, *sda, *scl]),
+                Screen::Oled { addr, sda, scl, flip, .. } => {
+                    v.extend_from_slice(&[*addr, *sda, *scl]);
+                    // Only written when it says something, so older firmware sees the old layout.
+                    if *flip {
+                        v.push(1);
+                    }
+                }
                 Screen::CharI2c { addr, cols, rows, sda, scl } => v.extend_from_slice(&[*addr, *cols, *rows, *sda, *scl]),
                 Screen::CharParallel { cols, rows, rs, en, data } => {
                     v.extend_from_slice(&[*cols, *rows, *rs, *en]);
@@ -554,7 +566,7 @@ fn parse_screen(v: &[u8]) -> Screen {
     let p = &v[1..];
     let get = |i: usize| p.get(i).copied().unwrap_or(NONE);
     match kind {
-        1..=3 if p.len() >= 3 => Screen::Oled { kind, addr: p[0], sda: p[1], scl: p[2] },
+        1..=3 if p.len() >= 3 => Screen::Oled { kind, addr: p[0], sda: p[1], scl: p[2], flip: p.get(3).is_some_and(|f| f & 1 != 0) },
         4 if p.len() >= 5 => Screen::CharI2c { addr: p[0], cols: p[1], rows: p[2], sda: p[3], scl: p[4] },
         5 if p.len() >= 8 => Screen::CharParallel { cols: p[0], rows: p[1], rs: p[2], en: p[3], data: [p[4], p[5], p[6], p[7]] },
         6..=8 if p.len() >= 9 => Screen::Tft {
@@ -737,7 +749,7 @@ mod tests {
             sliders: vec![Slider { pin: 18, invert: true }],
             pages: 3,
             indicator: Indicator::Leds { pins: vec![19, 20, 21], active_low: true, fill: true },
-            screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 }),
+            screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3, flip: false }),
             more_screens: vec![],
             more_keys: vec![],
             layout: vec![],
@@ -773,8 +785,8 @@ mod tests {
     #[test]
     fn every_screen_kind_round_trips() {
         let screens = [
-            Screen::Oled { kind: 2, addr: 0x3D, sda: 4, scl: 5 },
-            Screen::Oled { kind: 3, addr: 0x3C, sda: 4, scl: 5 },
+            Screen::Oled { kind: 2, addr: 0x3D, sda: 4, scl: 5, flip: false },
+            Screen::Oled { kind: 3, addr: 0x3C, sda: 4, scl: 5, flip: false },
             Screen::CharI2c { addr: 0x27, cols: 20, rows: 4, sda: 4, scl: 5 },
             Screen::CharParallel { cols: 16, rows: 2, rs: 6, en: 7, data: [8, 9, 10, 11] },
             Screen::Tft { kind: 6, width: 240, height: 320, cs: 17, dc: 16, rst: 20, backlight: 21, rotation: 1 },
@@ -838,7 +850,7 @@ mod tests {
             sliders: vec![],
             pages: 1,
             indicator: Indicator::None,
-            screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 }),
+            screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5, flip: false }),
             more_screens: vec![],
             more_keys: vec![],
             layout: vec![],
@@ -934,7 +946,7 @@ mod tests {
     fn sliders_need_analog_pins_and_i2c_pins_are_reserved() {
         let mut d = Descriptor::factory_promicro();
         d.sliders = vec![Slider { pin: 5, invert: false }];
-        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 });
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3, flip: false });
         let p = d.check(Chip::ProMicro, None);
         assert!(p.iter().any(|x| x.text.contains("cannot read a slider")));
         // The factory deck uses pins 2 and 3 for keys, so the fixed I2C pins collide.
@@ -957,12 +969,12 @@ mod tests {
         let mut d = Descriptor::factory_promicro();
         d.keys = Keys::Direct(vec![6, 7]);
         d.grid = (1, 2);
-        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5, flip: false });
         assert!(d.check(Chip::Pico, None).is_empty());
-        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 6 });
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 6, flip: false });
         assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("hardware I2C pair")));
         // Unset pins mean GP4/GP5, so a key on GP4 collides.
-        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: NONE, scl: NONE });
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: NONE, scl: NONE, flip: false });
         d.keys = Keys::Direct(vec![4]);
         d.grid = (1, 1);
         assert!(d.check(Chip::Pico, None).iter().any(|p| p.text.contains("used twice")));
@@ -971,26 +983,26 @@ mod tests {
     #[test]
     fn more_than_one_screen_round_trips_and_keeps_the_old_layout_for_one() {
         let mut d = Descriptor::factory_promicro();
-        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 });
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3, flip: false });
         let one = d.to_bytes().unwrap();
-        d.more_screens = vec![Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 }, Screen::CharI2c { addr: 0x27, cols: 20, rows: 4, sda: 2, scl: 3 }];
+        d.more_screens = vec![Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3, flip: false }, Screen::CharI2c { addr: 0x27, cols: 20, rows: 4, sda: 2, scl: 3 }];
         let three = d.to_bytes().unwrap();
         let back = Descriptor::from_bytes(&three).unwrap();
         assert_eq!(back.screens().len(), 3);
         assert_eq!(back, d);
-        assert_eq!(back.more_screens[0], Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 });
+        assert_eq!(back.more_screens[0], Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3, flip: false });
         // Each screen is its own tag 9, so the bytes of a one screen device are exactly what they were.
         assert!(three.len() > one.len());
         assert_eq!(Descriptor::from_bytes(&one).unwrap().more_screens, vec![]);
         // More than three extra screens in a file are not kept.
         let mut many = d.clone();
-        many.more_screens = vec![Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 }; 6];
+        many.more_screens = vec![Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3, flip: false }; 6];
         assert_eq!(Descriptor::from_bytes(&many.to_bytes().unwrap()).unwrap().more_screens.len(), 3);
     }
 
     #[test]
     fn several_screens_follow_the_bus_and_pin_rules() {
-        let oled = |addr, sda, scl| Screen::Oled { kind: 1, addr, sda, scl };
+        let oled = |addr, sda, scl| Screen::Oled { kind: 1, addr, sda, scl, flip: false };
         let mut d = Descriptor::factory_promicro();
         d.keys = Keys::Direct(vec![4]);
         d.grid = (1, 1);

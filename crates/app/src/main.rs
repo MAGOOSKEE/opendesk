@@ -3196,12 +3196,17 @@ impl App {
         b.set_wiz_f4(to_model(wizard::Section::Pages));
         b.set_wiz_f5(to_model(wizard::Section::Screen));
         b.set_wiz_f6(to_model(wizard::Section::Buzzer));
+        let turns = |kind: Option<u8>| ModelRc::from(Rc::new(VecModel::from(wizard::orientations(kind).iter().map(|&s| SharedString::from(s)).collect::<Vec<_>>())));
+        b.set_wiz_orient_names(turns(form.screen));
+        b.set_wiz_orient_index(wizard::orientation_of(form.screen, &form.scr) as i32);
         let extras: Vec<ExtraScreen> = form
             .extra
             .iter()
             .enumerate()
             .map(|(k, slot)| ExtraScreen {
                 title: format!("SCREEN {}", k + 2).into(),
+                orientations: turns(slot.kind),
+                orientation: wizard::orientation_of(slot.kind, &slot.scr) as i32,
                 index: wizard::choice_index_of(slot.kind, &slot.scr).and_then(|c| choices.iter().position(|&i| i == c)).map_or(0, |i| i as i32 + 1),
                 fields: ModelRc::from(Rc::new(VecModel::from(
                     form.extra_fields(k).into_iter().map(|f| FormField { label: f.label.into(), value: f.value.into(), hint: f.hint.into() }).collect::<Vec<_>>(),
@@ -3239,6 +3244,12 @@ impl App {
                     probs.insert(0, opendesk_device::descriptor::Problem {
                         error: true,
                         text: "The board needs firmware 2.3 for this (extra button groups, or more encoders or sliders). Choose Update firmware below first.".into(),
+                    });
+                }
+                if self.st.borrow().devs.iter().any(|x| Some(&x.id) == target.as_ref() && !x.caps.flip && d.flips_a_screen()) {
+                    probs.push(opendesk_device::descriptor::Problem {
+                        error: false,
+                        text: "The screen stays the same way up until the board has firmware 2.4. Choose Update firmware below.".into(),
                     });
                 }
                 let ok = !probs.iter().any(|p| p.error);
@@ -4030,6 +4041,12 @@ fn wiz_set(f: &mut wizard::Form, kind: &str, v: i32, kinds_for_screen: &[usize])
             Some(i) => f.set_screen_choice(&wizard::SCREEN_CHOICES[i]),
             None => f.set_screen(None),
         },
+        "orient" => f.set_orientation(0, v.max(0) as usize),
+        k if k.starts_with("xorient") => {
+            if let Ok(n) = k["xorient".len()..].parse::<usize>() {
+                f.set_orientation(n + 1, v.max(0) as usize);
+            }
+        }
         k if k.starts_with("xscreen") => {
             if let Ok(n) = k["xscreen".len()..].parse::<usize>() {
                 f.set_extra_choice(n, screen().map(|i| &wizard::SCREEN_CHOICES[i]));
@@ -4590,7 +4607,7 @@ fn main() {
             found.caps.cols = 16;
             found.caps.rows = 8;
             found.desc.role = 2;
-            found.desc.screen = Some(opendesk_device::descriptor::Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
+            found.desc.screen = Some(opendesk_device::descriptor::Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5, flip: false });
             // `--demo-two` gives it a second screen: a 20x4 character LCD next to the OLED.
             if args.iter().any(|a| a == "--demo-two") {
                 found.caps.cells = vec![(16, 8), (20, 4)];

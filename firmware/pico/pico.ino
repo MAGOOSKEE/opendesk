@@ -730,7 +730,7 @@ static void cmdHello() {
   os(" rows=");
   onum(cfg.nScr ? cfg.scr[0].rows : 0);
   os(" screens=" SCREENS_TOKEN " chip=" CHIP_NAME);
-  os(" groups=4 mute=1");
+  os(" groups=4 mute=1 flip=1");
   if (cfg.buzPin != NONE) os(" sounds=1");
   if (cfg.nScr) os(" boot=1");
   os(" nscr=");

@@ -5,7 +5,7 @@
 #include <avr/eeprom.h>
 #include <avr/pgmspace.h>
 
-#define FW_NAME "promicro-2.3.0"
+#define FW_NAME "promicro-2.4.0"
 #define PROTO_VERSION 2
 #define SLOT_SIZE 24      // bytes per stored action
 #define DESC_MAX 192      // descriptor blob limit
@@ -70,6 +70,7 @@ enum { SM_NORMAL, SM_LOGO, SM_MSG };  // what a screen shows: normal content, th
 struct Scr {
   uint8_t kind;      // SCR_*; SCR_NONE for an unused slot
   uint8_t addr;      // I2C address (I2C screens)
+  uint8_t flip;      // OLEDs: draw turned 180 degrees
   uint8_t cols, rows;
   uint8_t pin[6];    // parallel LCD: rs, en, d4..d7
   bool ok;           // answered at boot
@@ -310,6 +311,7 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
           if (p[0] < 0x08 || p[0] > 0x77) return PSTR("addr");
           sc.kind = kind;
           sc.addr = p[0];
+          sc.flip = pn > 3 && (p[3] & 1);  // v2.4: mounted upside down
           sc.cols = 16;
           sc.rows = (kind == SCR_SSD1306_32) ? 4 : 8;
         } else if (kind == SCR_LCD_I2C) {

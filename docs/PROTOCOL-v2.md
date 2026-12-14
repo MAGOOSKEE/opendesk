@@ -301,3 +301,9 @@ Backward compatible for existing setups: a descriptor with one button group and 
   older firmware would read repeated key tags as one.
 - `MU 1` stops the board typing its actions (keys, media, text, page changes) while events still arrive; `MU 0`, or
   closing the port, ends it. The hello says `mute=1`.
+
+## v2.4 additions: upside down OLEDs
+
+- Screen kinds 1 to 3 may carry one more byte after `scl`: flags, bit 0 = draw turned 180 degrees. It is written only
+  when set, and older firmware ignores it. The hello says `flip=1`. TFTs already have `rotation`; character LCDs
+  cannot be turned.

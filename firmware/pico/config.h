@@ -4,7 +4,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_NAME "pico-2.3.0"
+#define FW_NAME "pico-2.4.0"
 #define CHIP_NAME "rp2040"
 #define SLOT_SIZE 32      // bytes per stored action
 #define SLOT_COUNT 256    // stored actions (8 KB of flash, see pico.ino)
@@ -96,6 +96,7 @@ static inline bool kindSupported(uint8_t kind) {
 struct Scr {
   uint8_t kind;            // SCR_*; 0 never occurs in Cfg::scr (unknown kinds are not counted)
   uint8_t addr;            // I2C screens
+  uint8_t flip;            // OLEDs: draw turned 180 degrees
   uint8_t cols, rows;      // text cells
   uint8_t pin[6];          // parallel LCD: rs, en, d4..d7
   uint8_t sda, scl, bus;   // I2C screens: pins and the I2C block (0 or 1) they belong to
@@ -335,6 +336,7 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
           if (p[0] < 0x08 || p[0] > 0x77) return "addr";
           TRY(i2cPins(t, p[1], p[2]));
           t.addr = p[0];
+          t.flip = pn > 3 && (p[3] & 1);  // v2.4: mounted upside down
           t.cols = 16;
           t.rows = (kind == SCR_SSD1306_32) ? 4 : 8;
         } else if (kind == SCR_LCD_I2C) {

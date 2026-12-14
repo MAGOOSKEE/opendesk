@@ -430,6 +430,20 @@ impl Form {
         true
     }
 
+    /// Turns a screen: 0 is the first screen, 1 and up the others.
+    pub fn set_orientation(&mut self, screen: usize, v: usize) {
+        let (kind, scr) = match screen.checked_sub(1) {
+            None => (self.screen, &mut self.scr),
+            Some(k) => match self.extra.get_mut(k) {
+                Some(slot) => (slot.kind, &mut slot.scr),
+                None => return,
+            },
+        };
+        if let Some(i) = orientation_at(kind) {
+            scr[i] = v.min(orientations(kind).len() - 1).to_string();
+        }
+    }
+
     /// Chooses a named screen: its kind and, for a character LCD, its size.
     pub fn set_screen_choice(&mut self, c: &ScreenChoice) {
         self.set_screen(Some(c.kind));
@@ -943,9 +957,33 @@ fn screen_labels(kind: Option<u8>) -> &'static [&'static str] {
         Some(1..=3) => &["I2C address", "SDA pin", "SCL pin"],
         Some(4) => &["I2C address", "Columns", "Rows", "SDA pin", "SCL pin"],
         Some(5) => &["Columns", "Rows", "RS pin", "EN pin", "D4 pin", "D5 pin", "D6 pin", "D7 pin"],
-        Some(6..=8) => &["Width", "Height", "CS pin", "DC pin", "Reset pin", "Backlight pin", "Rotation (0 to 3)"],
+        // The rotation is the seventh value; it is chosen from `orientations`, not typed.
+        Some(6..=8) => &["Width", "Height", "CS pin", "DC pin", "Reset pin", "Backlight pin"],
         _ => &[],
     }
+}
+
+/// The ways round a screen of this kind can be drawn. Character LCDs cannot be turned.
+pub fn orientations(kind: Option<u8>) -> &'static [&'static str] {
+    match kind {
+        Some(1..=3) => &["Normal", "Upside down (180 degrees)"],
+        Some(6..=8) => &["0 degrees", "90 degrees", "180 degrees", "270 degrees"],
+        _ => &[],
+    }
+}
+
+/// Which of a kind's values holds its orientation.
+fn orientation_at(kind: Option<u8>) -> Option<usize> {
+    match kind {
+        Some(1..=3) => Some(3),
+        Some(6..=8) => Some(6),
+        _ => None,
+    }
+}
+
+/// The chosen orientation of a screen, as a position in `orientations`.
+pub fn orientation_of(kind: Option<u8>, scr: &[String; 8]) -> usize {
+    orientation_at(kind).map_or(0, |i| scr[i].trim().parse().unwrap_or(0))
 }
 
 /// The parameter fields a newly chosen screen kind starts with.
@@ -976,7 +1014,7 @@ fn default_scr(c: Chip, kind: Option<u8>) -> [String; 8] {
 fn build_screen_from(c: Chip, kind: u8, s: &[String; 8]) -> Result<Screen, String> {
     let pin = |i: usize| parse_pin(c, &s[i]);
     Ok(match kind {
-        1..=3 => Screen::Oled { kind, addr: hex_or_dec(&s[0], "The address")?, sda: pin(1)?, scl: pin(2)? },
+        1..=3 => Screen::Oled { kind, addr: hex_or_dec(&s[0], "The address")?, sda: pin(1)?, scl: pin(2)?, flip: s[3] == "1" },
         4 => Screen::CharI2c { addr: hex_or_dec(&s[0], "The address")?, cols: num(&s[1], "Columns")? as u8, rows: num(&s[2], "Rows")? as u8, sda: pin(3)?, scl: pin(4)? },
         5 => Screen::CharParallel {
             cols: num(&s[0], "Columns")? as u8,
@@ -1003,7 +1041,7 @@ fn screen_values(chip: Chip, s: &Screen) -> [String; 8] {
     let p = |n: u8| pin_text(chip, n);
     let mut out: [String; 8] = Default::default();
     let v: Vec<String> = match s {
-        Screen::Oled { addr, sda, scl, .. } => vec![format!("{addr:02X}"), p(*sda), p(*scl)],
+        Screen::Oled { addr, sda, scl, flip, .. } => vec![format!("{addr:02X}"), p(*sda), p(*scl), if *flip { "1".into() } else { String::new() }],
         Screen::CharI2c { addr, cols, rows, sda, scl } => vec![format!("{addr:02X}"), cols.to_string(), rows.to_string(), p(*sda), p(*scl)],
         Screen::CharParallel { cols, rows, rs, en, data } => {
             vec![cols.to_string(), rows.to_string(), p(*rs), p(*en), p(data[0]), p(data[1]), p(data[2]), p(data[3])]
@@ -1022,6 +1060,21 @@ fn screen_values(chip: Chip, s: &Screen) -> [String; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upside_down_oled_survives_writing_and_reading_back() {
+        let mut f = Form::from_descriptor(&rich(Chip::Pico), Chip::Pico);
+        f.set_screen(Some(1));
+        let upright = f.to_descriptor().unwrap();
+        f.set_orientation(0, 1);
+        let d = f.to_descriptor().unwrap();
+        assert!(d.flips_a_screen() && !upright.flips_a_screen());
+        // One more byte, and only when it is turned.
+        assert_eq!(d.to_bytes().unwrap().len(), upright.to_bytes().unwrap().len() + 1);
+        let back = Descriptor::from_bytes(&d.to_bytes().unwrap()).unwrap();
+        let again = Form::from_descriptor(&back, Chip::Pico);
+        assert_eq!(orientation_of(again.screen, &again.scr), 1);
+    }
 
     fn rich(chip: Chip) -> Descriptor {
         let a = |n: u8| if chip == Chip::ProMicro && n >= 100 { n - 82 } else { n };
@@ -1060,7 +1113,7 @@ mod tests {
     #[test]
     fn screens_round_trip() {
         let screens = [
-            Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 },
+            Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3, flip: false },
             Screen::CharI2c { addr: 0x27, cols: 16, rows: 2, sda: 2, scl: 3 },
             Screen::CharParallel { cols: 20, rows: 4, rs: 4, en: 5, data: [6, 7, 8, 9] },
         ];
@@ -1233,7 +1286,7 @@ mod tests {
         // The second OLED starts at the other usual address, so the pair is valid at once.
         let d = f.to_descriptor().unwrap();
         assert_eq!(d.screens().len(), 2);
-        assert_eq!(d.more_screens[0], Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3 });
+        assert_eq!(d.more_screens[0], Screen::Oled { kind: 1, addr: 0x3D, sda: 2, scl: 3, flip: false });
         assert!(d.check(Chip::ProMicro, None).iter().all(|p| !p.error), "{:?}", d.check(Chip::ProMicro, None));
         // A Pro Micro drives two; a Pico four.
         assert!(!f.add_screen());

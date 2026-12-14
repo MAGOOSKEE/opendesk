@@ -168,6 +168,10 @@ static void oledBegin(const Scr &c) {
   buf[0] = 0x00;
   memcpy(buf + 1, seq, n);
   scrOk = i2cSend(c.addr, buf, 1 + n);
+  if (c.flip) {  // turned 180 degrees: mirror both the columns and the rows
+    oledCmd(c, 0xA0);
+    oledCmd(c, 0xC0);
+  }
 }
 
 // Streams `n` data bytes (page addressing mode: the column pointer advances by itself) in chunks.

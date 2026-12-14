@@ -46,6 +46,8 @@ pub struct Caps {
     pub groups: usize,
     /// The board can be told to stop typing while the app tests it (2.3).
     pub mute: bool,
+    /// The board can draw an OLED turned 180 degrees (2.4).
+    pub flip: bool,
     /// Text cells (columns, rows) of every screen, screen 0 first (v2.2). Empty when the firmware only reports `cols` and `rows`.
     pub cells: Vec<(usize, usize)>,
     /// The firmware plays UI sounds on request (`BS`).
@@ -98,6 +100,7 @@ impl Caps {
                 "screens" => c.screens = v.split(',').filter_map(|s| s.parse().ok()).collect(),
                 "groups" => c.groups = v.parse().unwrap_or(0),
                 "mute" => c.mute = v == "1",
+                "flip" => c.flip = v == "1",
                 "scr" => {
                     c.cells = v
                         .split(',')

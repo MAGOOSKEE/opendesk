@@ -661,7 +661,7 @@ static void cmdHello() {
   onum(cfg.nScr ? cfg.scr[0].cols : 0);
   osP(PSTR(" rows="));
   onum(cfg.nScr ? cfg.scr[0].rows : 0);
-  osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4 groups=4 mute=1"));
+  osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4 groups=4 mute=1 flip=1"));
   if (cfg.buzPin != NONE) osP(PSTR(" sounds=1"));      // BS is understood
   if (cfg.nScr) osP(PSTR(" boot=1"));   // logo and "App not found"
   osP(PSTR(" nscr="));                  // v2.2: how many screens, and the size of each

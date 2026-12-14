@@ -92,6 +92,8 @@ export struct FormField {
 export struct ExtraScreen {
     title: string,
     index: int,
+    orientations: [string],
+    orientation: int,
     fields: [FormField],
 }
 
@@ -400,6 +402,8 @@ export global Backend {
     callback wiz-screen-add();
     callback wiz-screen-remove(int);
     in property <int> wiz-screen-index;
+    in property <[string]> wiz-orient-names;
+    in property <int> wiz-orient-index;
     in property <bool> wiz-has-screen;
     in property <[ProblemInfo]> wiz-problems;
     in property <string> wiz-summary;
@@ -2836,6 +2840,15 @@ export component MainWindow inherits Window {
                         selected(s) => { Backend.wiz-choice("screen", self.current-index); }
                     }
                     FieldList { fields: Backend.wiz-f5; section: 5; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
+                    if Backend.wiz-orient-names.length > 0: VerticalLayout {
+                        spacing: 4px;
+                        Caption { text: "ORIENTATION"; }
+                        ComboBox {
+                            model: Backend.wiz-orient-names;
+                            current-index: Backend.wiz-orient-index;
+                            selected(s) => { Backend.wiz-choice("orient", self.current-index); }
+                        }
+                    }
                     for e[k] in Backend.wiz-extras: VerticalLayout {
                         spacing: 8px;
                         HorizontalLayout {
@@ -2850,6 +2863,11 @@ export component MainWindow inherits Window {
                             selected(s) => { Backend.wiz-choice("xscreen" + k, self.current-index); }
                         }
                         FieldList { fields: e.fields; section: 7 + k; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
+                        if e.orientations.length > 0: ComboBox {
+                            model: e.orientations;
+                            current-index: e.orientation;
+                            selected(s) => { Backend.wiz-choice("xorient" + k, self.current-index); }
+                        }
                     }
                     if Backend.wiz-can-add-screen: HorizontalLayout {
                         alignment: start;
@@ -3762,6 +3780,15 @@ export component MainWindow inherits Window {
                 selected(s) => { Backend.wiz-choice("screen", self.current-index); }
             }
             FieldList { fields: Backend.wiz-f5; section: 5; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
+            if Backend.wiz-orient-names.length > 0: VerticalLayout {
+                spacing: 4px;
+                Caption { text: "ORIENTATION"; }
+                ComboBox {
+                    model: Backend.wiz-orient-names;
+                    current-index: Backend.wiz-orient-index;
+                    selected(s) => { Backend.wiz-choice("orient", self.current-index); }
+                }
+            }
         }
 
         if Backend.device-step == 6: VerticalLayout {

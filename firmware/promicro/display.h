@@ -93,6 +93,10 @@ static void oledBegin(Scr &c) {
   twiPut(0x00);
   while (n--) twiPut(pgm_read_byte(seq++));
   twiStop();
+  if (c.flip) {  // turned 180 degrees: mirror both the columns and the rows
+    oledCmd(c, 0xA0);
+    oledCmd(c, 0xC0);
+  }
 }
 
 static void oledClear(Scr &c) {

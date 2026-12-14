@@ -68,7 +68,7 @@ fn main() {
                 d.pages = 2;
                 d.indicator = Indicator::Screen;
             }
-            d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 });
+            d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5, flip: false });
             let chip = deck.caps.chip_kind().unwrap_or(Chip::Pico);
             let problems = d.check(chip, Some(deck.caps.slots));
             for p in &problems {

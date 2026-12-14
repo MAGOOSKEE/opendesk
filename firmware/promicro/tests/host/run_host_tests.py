@@ -537,7 +537,7 @@ def main():
     rp = replies(rest)
     verdict("one screen: hello keeps its tokens and adds nscr=1 scr=16x8",
             rp[0].startswith("< OK OPENDESK 2 id=") and " name=One " in rp[0] and
-            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 groups=4 mute=1 boot=1 nscr=1 scr=16x8"), rp[0])
+            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 groups=4 mute=1 flip=1 boot=1 nscr=1 scr=16x8"), rp[0])
     verdict("one screen: TS 0 is OK, TS 1 and TS 2 are ERR", rp[1:] == ["< OK", "< ERR range", "< ERR range"], f"{rp}")
     verdict("one screen: boot logo", bl["logo"] == oled_logo64())
     verdict("one screen: App not found after 2 s without a host", bl["msg"] == oled_msg64())
@@ -559,7 +559,7 @@ def main():
     rest, bl = fw_run(e2, [OLED64, LCD], script)
     rp = replies(rest)
     verdict("two screens: hello says nscr=2 scr=16x8,20x4 and cols/rows of screen 0",
-            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 groups=4 mute=1 boot=1 nscr=2 scr=16x8,20x4"), rp[0])
+            rp[0].endswith(" cols=16 rows=8 screens=1,2,3,4,5 chip=atmega32u4 groups=4 mute=1 flip=1 boot=1 nscr=2 scr=16x8,20x4"), rp[0])
     verdict("two screens: boot logo on every screen", bl["logo0"] == oled_logo64() and bl["logo1"] == lcd_lines({0: (6, "OpenDesk"), 1: (3, fw)}),
             f"{bl['logo1']}")
     verdict("two screens: App not found on every screen", bl["msg0"] == oled_msg64() and bl["msg1"] == LCD_MSG, f"{bl['msg1']}")
@@ -637,7 +637,7 @@ def main():
     buz = [r for r in rest if r.startswith("BUZ")]
     verdict("boot sound with the logo, then BS 3 (confirm, shortened on a pin without PWM)",
             buz[:4] == ["BUZ off", "BUZ tone 1200", "BUZ off", "BUZ tone 1800"] and buz[-3:] == ["BUZ tone 2200", "BUZ off", "BUZ off"], f"{buz}")
-    verdict("buzzer: hello sounds=1, BS 7 is ERR, BS 0 is OK", rp[0].endswith(" chip=atmega32u4 sounds=1 boot=1 nscr=1 scr=16x8") and rp[1:] == ["< OK", "< ERR range", "< OK"], f"{rp}")
+    verdict("buzzer: hello sounds=1, BS 7 is ERR, BS 0 is OK", rp[0].endswith(" chip=atmega32u4 groups=4 mute=1 flip=1 sounds=1 boot=1 nscr=1 scr=16x8") and rp[1:] == ["< OK", "< ERR range", "< OK"], f"{rp}")
     d7 = D.build(name="Media", role=2, grid=(0, 0), keys=None, encoders=[(4, 5, 6, 0)], screens=[(4, 0x27, 20, 4, 2, 3)])
     e7 = program("media", d7, "keyless media display")
     rest, bl = fw_run(e7, [LCD], ["dtr 1", "tx H", "run 10", "in 6 0", "run 10", "in 6 1", "run 10"])

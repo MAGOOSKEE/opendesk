@@ -140,6 +140,7 @@ export struct TestEncoder {
 }
 
 export struct TestSlider {
+    s-curve: bool,
     taught: bool,
     // Teaching: -1 not, else how many places have been captured.
     step: int,
@@ -3365,7 +3366,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 for s[n] in Backend.test-sliders: Card {
-                    height: 340px;
+                    height: 384px;
                     Text { x: 14px; y: 10px; text: "Slider " + (n + 1); color: Theme.text; font-weight: 700; }
                     // What is sent, across the whole travel of the pot. The line marks where it is now.
                     Rectangle {
@@ -3395,6 +3396,13 @@ export component MainWindow inherits Window {
                         height: parent.height - 20px;
                         spacing: 6px;
                         alignment: start;
+                        if s.step < 0: HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Text { text: "Response"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+                            Chip { text: "Straight"; active: !s.s-curve; clicked => { Backend.test-travel(n, 4, 0); } }
+                            Chip { text: "S-curve"; active: s.s-curve; clicked => { Backend.test-travel(n, 4, 1); } }
+                        }
                         if s.step >= 0: VerticalLayout {
                             spacing: 8px;
                             Caption { text: "TEACH THE SLIDER: PLACE " + (s.step + 1) + " OF 5"; }

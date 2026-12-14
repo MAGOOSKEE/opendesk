@@ -983,6 +983,7 @@ impl App {
                     bend: t.bend as f32,
                     curve: ModelRc::from(Rc::new(VecModel::from(curve))),
                     taught: t.taught.is_some(),
+                    s_curve: t.s_curve,
                     step: st.teach.as_ref().filter(|(id, i, _)| *id == d.id && *i == s).map_or(-1, |(_, _, got)| got.len() as i32),
                 }
             })
@@ -1015,11 +1016,14 @@ impl App {
             let Some((id, raw)) = st.test_dev().map(|d| (d.id.clone(), d.sliders.get(index.max(0) as usize).copied().unwrap_or(0))) else { return };
             let key = (id, index.max(0) as usize);
             let t = st.cfg.travel.get(&key).copied().unwrap_or_default();
+            // Moving an end or the bend keeps the chosen shape.
+            let shape = t.s_curve;
             let t = match end {
-                1 => calib::Travel::new(raw, t.max, t.bend as i32),
-                2 => calib::Travel::new(t.min, raw, t.bend as i32),
-                3 => calib::Travel::default(),
-                _ => calib::Travel::new(t.min, t.max, bend.round() as i32),
+                1 => calib::Travel { s_curve: shape, ..calib::Travel::new(raw, t.max, t.bend as i32) },
+                2 => calib::Travel { s_curve: shape, ..calib::Travel::new(t.min, raw, t.bend as i32) },
+                3 => calib::Travel { s_curve: shape, ..calib::Travel::default() },
+                4 => calib::Travel { s_curve: bend > 0.5, ..t },
+                _ => calib::Travel { s_curve: shape, ..calib::Travel::new(t.min, t.max, bend.round() as i32) },
             };
             st.cfg.travel.insert(key, t);
             st.cfg.save();
@@ -1132,7 +1136,8 @@ impl App {
                         Some(format!("{why} Move the slider further and capture again."))
                     } else if let Ok(points) = <[u16; calib::POINTS]>::try_from(got) {
                         st.teach = None;
-                        st.cfg.travel.insert((id.clone(), s), calib::Travel { taught: Some(points), ..calib::Travel::default() });
+                        let s_curve = st.cfg.travel.get(&(id.clone(), s)).is_some_and(|t| t.s_curve);
+                        st.cfg.travel.insert((id.clone(), s), calib::Travel { taught: Some(points), s_curve, ..calib::Travel::default() });
                         // The aim is an even response, so a logarithmic feel on top would undo it.
                         let c = st.cfg.slider_calib(&id, s);
                         st.cfg.set_slider_calib(&id, s, calib::Calib::new(c.min, c.max, false));

@@ -91,6 +91,8 @@ pub struct Travel {
     /// The readings at 0, 25, 50, 75 and 100 percent of the travel, once taught. They replace the three above and
     /// straighten any shape of pot.
     pub taught: Option<[u16; POINTS]>,
+    /// Shape the result as an S: fine at both ends, quicker through the middle. Applied after any correction.
+    pub s_curve: bool,
 }
 
 /// How many places along the travel a slider is taught at.
@@ -124,18 +126,28 @@ pub fn check_taught(readings: &[u16]) -> Result<(), &'static str> {
 
 impl Default for Travel {
     fn default() -> Self {
-        Travel { min: 0, max: 1023, bend: 0, taught: None }
+        Travel { min: 0, max: 1023, bend: 0, taught: None, s_curve: false }
     }
 }
 
 impl Travel {
     pub fn new(min: u16, max: u16, bend: i32) -> Travel {
         let min = min.min(1013);
-        Travel { min, max: max.clamp(min + 10, 1023), bend: bend.clamp(-100, 100) as i8, taught: None }
+        Travel { min, max: max.clamp(min + 10, 1023), bend: bend.clamp(-100, 100) as i8, taught: None, s_curve: false }
     }
 
     /// The position, 0.0 to 1.0, for a raw reading.
     pub fn position(&self, raw: u16) -> f32 {
+        let p = self.corrected(raw);
+        if self.s_curve {
+            p * p * (3.0 - 2.0 * p)
+        } else {
+            p
+        }
+    }
+
+    /// The position with the pot's own shape undone, before any shaping that was asked for.
+    fn corrected(&self, raw: u16) -> f32 {
         if let Some(points) = &self.taught {
             return between(points, raw);
         }
@@ -183,6 +195,17 @@ mod tests {
         close(r.position(0), 1.0);
         assert!(check_taught(&[0, 60, 150]).is_ok() && check_taught(&[900, 500, 100]).is_ok());
         assert!(check_taught(&[0, 60, 61]).is_err() && check_taught(&[0, 60, 20]).is_err());
+    }
+
+    #[test]
+    fn an_s_curve_is_fine_at_both_ends_and_applies_after_teaching() {
+        let t = Travel { s_curve: true, ..Travel::default() };
+        close(t.position(0), 0.0);
+        close(t.position(1023), 1.0);
+        assert!(t.position(102) < 0.05 && t.position(921) > 0.95);
+        let taught = Travel { taught: Some([0, 60, 150, 480, 1023]), s_curve: true, ..Travel::default() };
+        close(taught.position(150), 0.5);
+        close(taught.position(60), 0.15625);
     }
 
     #[test]

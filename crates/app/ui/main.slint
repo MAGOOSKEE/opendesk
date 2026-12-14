@@ -3396,7 +3396,18 @@ export component MainWindow inherits Window {
                             minimum: -100;
                             maximum: 100;
                             value: s.bend;
-                            released(v) => { Backend.test-travel(n, 0, self.value); }
+                            // Dragging breaks the line above, so follow the saved curve by hand ("Reset").
+                            property <float> saved: s.bend;
+                            changed saved => { self.value = self.saved; }
+                            // Near the middle it snaps to a straight line.
+                            changed(v) => { if (abs(v) < 10 && v != 0) { self.value = 0; } }
+                            released(v) => { Backend.test-travel(n, 0, abs(self.value) < 10 ? 0 : self.value); }
+                        }
+                        // The snap point
+                        Rectangle {
+                            height: 8px;
+                            Rectangle { x: (parent.width - self.width) / 2; width: 2px; height: parent.height; background: Theme.dim; }
+                            Text { x: parent.width / 2 + 6px; y: -2px; text: "straight"; color: Theme.dim; font-size: 9px; }
                         }
                         HorizontalLayout {
                             spacing: 6px;

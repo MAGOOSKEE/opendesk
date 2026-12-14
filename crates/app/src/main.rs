@@ -1432,6 +1432,19 @@ impl App {
         Some(slint::Image::from_rgba8(buf))
     }
 
+    /// Turns one knob in the Home previews without drawing the whole page again.
+    fn turn_home_knob(&self, id: &str, e: usize) {
+        let st = self.st.borrow();
+        let Some((pos, d)) = st.devs.iter().enumerate().find(|(_, d)| d.id == id) else { return };
+        let ui = self.ui();
+        let decks = ui.global::<Backend>().get_decks();
+        if let Some(art) = decks.row_data(pos) {
+            if e < art.knobs.row_count() {
+                art.knobs.set_row_data(e, knob_angle(d.turned.get(e).copied().unwrap_or(0)));
+            }
+        }
+    }
+
     fn refresh_home(&self) {
         let st = self.st.borrow();
         self.refresh_home_with(&st);
@@ -1529,6 +1542,7 @@ impl App {
                     cols: cols as i32,
                     keys: ModelRc::from(Rc::new(VecModel::from(keys))),
                     encoders: d.desc.encoders.len() as i32,
+                    knobs: ModelRc::from(Rc::new(VecModel::from((0..d.desc.encoders.len()).map(|e| knob_angle(d.turned.get(e).copied().unwrap_or(0))).collect::<Vec<f32>>()))),
                     sliders: ModelRc::from(Rc::new(VecModel::from(d.sliders.iter().map(|v| *v as f32 / 1023.0).collect::<Vec<f32>>()))),
                     screen: d.desc.screen.is_some(),
                 }
@@ -3732,6 +3746,7 @@ impl App {
                         d.turned[e] += n;
                     }
                 }
+                self.turn_home_knob(&id, e);
                 self.refresh_test();
                 if self.testing() {
                     return;
@@ -3973,6 +3988,11 @@ const WELCOMES: [&str; 10] = [
     "Welcome. No buttons were harmed in the making of this page.",
     "Mute buttons: because someone is always eating crisps.",
 ];
+
+/// Where the mark on a drawn knob points, in degrees from the top. Most encoders click 20 times a turn.
+fn knob_angle(turned: i32) -> f32 {
+    (turned.rem_euclid(20) * 18) as f32
+}
 
 /// The half second a flashing mark is lit in.
 fn blink_now() -> bool {
@@ -4655,6 +4675,13 @@ fn main() {
                 a.learn_press("DEMO", key);
             }
             a.learn_press("DEMO", 0);
+        });
+    }
+    if args.iter().any(|a| a == "--demo-turn") {
+        let tx = demo_tx.clone();
+        Timer::single_shot(Duration::from_millis(1500), move || {
+            let _ = tx.send(Msg::Device(DevMsg::Rotate("DEMO".into(), 0, 5)));
+            let _ = tx.send(Msg::Device(DevMsg::Rotate("DEMO".into(), 1, -3)));
         });
     }
     if args.iter().any(|a| a == "--demo-quick") {

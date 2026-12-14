@@ -196,6 +196,8 @@ export struct DeckArt {
     cols: int,
     keys: [KeyInfo],
     encoders: int,
+    // How far round each knob has been turned, in degrees from the top.
+    knobs: [float],
     sliders: [float],
     screen: bool,
 }
@@ -923,7 +925,7 @@ component DeckPicture inherits Rectangle {
     private property <int> columns: max(root.deck.cols, 1);
     private property <int> key-rows: root.deck.keys.length == 0 ? 0 : max(root.deck.rows, 1);
     private property <length> face: max(root.columns * root.cell, root.deck.encoders * 56px, root.cell * 4.5, root.deck.screen ? 170px : 0px);
-    private property <length> screen-h: !root.deck.screen ? 0px : (root.key-rows == 0 ? 110px : 52px);
+    private property <length> screen-h: !root.deck.screen ? 0px : (root.key-rows == 0 ? 110px : 78px);
     private property <length> knob-h: root.deck.encoders > 0 ? 56px : 0px;
     private property <length> side: root.deck.sliders.length * 30px;
 
@@ -997,7 +999,15 @@ component DeckPicture inherits Rectangle {
             height: 28px;
             border-radius: 14px;
             background: #3b3f45;
-            Rectangle { x: 13px; y: 3px; width: 2px; height: 9px; background: #e6e8ec; }
+        }
+        // The mark on the knob goes round as the real one is turned.
+        for turn in [n < root.deck.knobs.length ? root.deck.knobs[n] : 0]: Rectangle {
+            x: 22px + 10px * Math.sin(turn * 1deg) - self.width / 2;
+            y: 22px - 10px * Math.cos(turn * 1deg) - self.height / 2;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: #e6e8ec;
         }
     }
 
@@ -1623,7 +1633,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     if Backend.decks.length > 0: pager := Rectangle {
-                        height: 282px + (self.pages > 1 ? 44px : 0px);
+                        height: 318px + (self.pages > 1 ? 44px : 0px);
                         property <int> per-page: max(1, Math.floor(self.width / 290px));
                         property <int> pages: Math.ceil(Backend.decks.length / self.per-page);
                         property <int> page: 0;
@@ -1632,7 +1642,7 @@ export component MainWindow inherits Window {
                             x: Math.mod(i, pager.per-page) * 290px;
                             y: 0px;
                             width: 280px;
-                            height: 272px;
+                            height: 308px;
                             Card {
                                 border-color: open-deck.has-hover ? Theme.accent : Theme.rule;
                             }
@@ -1640,19 +1650,19 @@ export component MainWindow inherits Window {
                                 x: 8px;
                                 y: 8px;
                                 width: 264px;
-                                height: 200px;
+                                height: 236px;
                                 clip: true;
                                 DeckPicture {
                                     x: (parent.width - self.width) / 2;
                                     y: (parent.height - self.height) / 2;
                                     // Small enough for the whole deck to fit the tile.
                                     // Room left for the keys once the screen and knobs have theirs.
-                                    cell: d.keys.length == 0 ? 34px : max(14px, min(34px, 170px / max(d.cols, 1), (168px - (d.screen ? 52px : 0px) - (d.encoders > 0 ? 56px : 0px)) / max(d.rows, 1)));
+                                    cell: d.keys.length == 0 ? 34px : max(14px, min(34px, 170px / max(d.cols, 1), ((d.screen ? 204px - 78px : 168px) - (d.encoders > 0 ? 56px : 0px)) / max(d.rows, 1)));
                                     deck: d;
                                 }
                             }
-                            Text { x: 14px; y: 216px; width: parent.width - 28px; text: d.name; color: Theme.text; font-size: 14px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
-                            Text { x: 14px; y: 240px; width: parent.width - 28px; text: d.detail; color: Theme.dim; font-size: 11px; horizontal-alignment: center; overflow: elide; }
+                            Text { x: 14px; y: 252px; width: parent.width - 28px; text: d.name; color: Theme.text; font-size: 14px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                            Text { x: 14px; y: 276px; width: parent.width - 28px; text: d.detail; color: Theme.dim; font-size: 11px; horizontal-alignment: center; overflow: elide; }
                             open-deck := TouchArea {
                                 mouse-cursor: MouseCursor.pointer;
                                 clicked => { Backend.select-device(d.index); Backend.page = 0; }
@@ -1660,7 +1670,7 @@ export component MainWindow inherits Window {
                         }
                         if self.pages > 1: HorizontalLayout {
                             x: 0px;
-                            y: 282px;
+                            y: 318px;
                             height: 34px;
                             spacing: 8px;
                             alignment: center;

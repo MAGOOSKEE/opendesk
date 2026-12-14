@@ -388,8 +388,9 @@ impl Descriptor {
             }
         }
         let keys = self.grid_keys();
-        // A media display has no keys of its own: its encoders (and their buttons) are its inputs.
-        if keys == 0 && !(self.role == ROLE_DISPLAY && !self.encoders.is_empty()) {
+        // A media display has no keys of its own: its encoders (and their buttons) are its inputs. A deck of
+        // sliders needs none either (firmware 2.4).
+        if keys == 0 && self.sliders.is_empty() && !(self.role == ROLE_DISPLAY && !self.encoders.is_empty()) {
             err("Add at least one key.".into());
         }
         if self.more_keys.len() >= 4 {

@@ -91,11 +91,20 @@ OpenDesk talks to the Discord app on the same machine (the same local channel Ri
 **No setup.** In Discord open **Settings > Keybinds**, assign Toggle Mute and Toggle Deafen to F13 and F14, then
 give two keys those shortcuts.
 
-## Deck styles
+## The OpenDesk models
 
-Build a deck in the layout of one of Elgato's Stream Deck models and let OpenDesk learn its wiring: under Devices,
-Deck styles, choose a layout, then press, turn and move each control. OpenDesk installs a small setup firmware for
-this and puts the normal one back afterwards.
+Each comes as an M (Pro Micro) and a P (Raspberry Pi Pico).
+
+| Range | M | P |
+|---|---|---|
+| Classic | 15 MX keys, 2 knobs, screen | the same |
+| Live | 4 knobs, 4 sliders, screen | 4 knobs, 3 sliders, screen |
+| Live Lite | Live M without the screen | Live P without the screen |
+| Mix | 4 sliders | 3 sliders |
+| Nano | 6 MX keys | 6 MX keys |
+
+They have no fixed pinout. Under Devices, **Models**, choose yours, then press, turn and move each control and
+OpenDesk learns the wiring. It installs a small setup firmware for this and puts the normal one back afterwards.
 
 ## Plugins
 

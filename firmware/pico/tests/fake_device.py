@@ -168,7 +168,7 @@ class FakeSerial:
                     spi = True
                 used += list(v[5:9])
         # v2.1: no grid keys is for a media display (role exactly 2) with an encoder, nothing else
-        if ngrid == 0 and (role != 2 or nenc < 1):
+        if ngrid == 0 and not sliders and (role != 2 or nenc < 1):
             return "keys"
         if nkeys > 64:
             return "keys"

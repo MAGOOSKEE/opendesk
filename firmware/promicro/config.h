@@ -351,8 +351,8 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
     if (c.encBtn[e] != NONE) c.xpin[c.nX++] = c.encBtn[e];
   c.nKeys = c.nGrid + c.nX;
   // v2.1: no grid keys at all (grid 0,0, no keys tag or an empty one) is allowed for a pure media display:
-  // role exactly 2 and at least one encoder. Anything else needs at least one key.
-  if (c.nGrid == 0 && !(c.role == 2 && c.nEnc >= 1)) return PSTR("keys");
+  // role exactly 2 and at least one encoder. v2.4: or for a deck with sliders. Anything else needs at least one key.
+  if (c.nGrid == 0 && c.nSl == 0 && !(c.role == 2 && c.nEnc >= 1)) return PSTR("keys");
   if (c.nKeys > MAX_KEYS) return PSTR("keys");
   bool single = c.nGroups == 1 && !haveLayout;
   bool matrix = c.nGroups && c.grp[0].matrix;

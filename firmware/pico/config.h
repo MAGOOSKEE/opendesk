@@ -386,7 +386,7 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
   // A device without grid keys (v2.1, "Media Display without keys") is a media display (role exactly 2) with at least
   // one encoder; its only keys are the encoder push buttons. Everything else needs at least one grid key.
   if (c.nGrid == 0) {
-    if (c.role != 2 || c.nEnc < 1) return "keys";
+    if (c.nSl == 0 && (c.role != 2 || c.nEnc < 1)) return "keys";  // v2.4: sliders alone are enough
   } else if (!haveKeys) {
     return "keys";
   }

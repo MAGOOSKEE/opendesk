@@ -308,6 +308,10 @@ Backward compatible for existing setups: a descriptor with one button group and 
   when set, and older firmware ignores it. The hello says `flip=1`. TFTs already have `rotation`; character LCDs
   cannot be turned.
 
+## v2.4: decks of sliders
+
+A descriptor with no grid keys is also accepted when it has at least one slider, whatever its role.
+
 ## Setup firmware
 
 `firmware/setup` is a second, small program the app installs while it learns a home built deck's wiring, after which

@@ -1,66 +1,65 @@
-//! Ready made deck shapes, after the layouts of Elgato's Stream Deck models, and working out a home built one's
-//! wiring from having each control pressed, turned or moved. The board reports what it sees (`PB`, firmware 2.4):
-//! a pin connected to ground, one pin pulling another low (a key in a matrix), or an analog reading that moved.
+//! The OpenDesk deck models as ready made shapes, and working out a home built one's wiring from having each control
+//! pressed, turned or moved. The models have no fixed pinout: the board reports what it sees (the setup firmware's
+//! `PB`), a pin connected to ground, one pin pulling another low (a key in a matrix), or an analog reading that moved.
 
-use opendesk_device::descriptor::{Descriptor, Encoder, Indicator, Keys, Slider, NONE, ROLE_DECK};
+use opendesk_device::descriptor::{Chip, Descriptor, Encoder, Indicator, Keys, Screen, Slider, NONE, ROLE_DECK, ROLE_DISPLAY};
 
-pub struct Prefab {
-    /// What the list shows.
+/// A family of decks. Each has an M model (Pro Micro) and a P model (Pico).
+pub struct Range {
     pub name: &'static str,
-    /// The name written to the board (20 characters at most).
-    pub board_name: &'static str,
-    pub rows: u8,
-    pub cols: u8,
-    /// Columns of extra buttons in a row below the keys.
-    pub extra: &'static [u8],
-    pub extra_name: &'static str,
-    pub encoders: usize,
+    pub detail: &'static str,
 }
 
+pub const RANGES: &[Range] = &[
+    Range { name: "Classic", detail: "15 MX keys, two knobs and a screen" },
+    Range { name: "Live", detail: "Four knobs, slide pots and a screen" },
+    Range { name: "Live Lite", detail: "Live without the screen" },
+    Range { name: "Mix", detail: "A block of slide pots" },
+    Range { name: "Nano", detail: "Six MX keys" },
+];
+
+pub struct Prefab {
+    /// Which of `RANGES` it belongs to.
+    pub range: usize,
+    pub name: &'static str,
+    pub detail: &'static str,
+    /// The name written to the board (20 characters at most).
+    pub board_name: &'static str,
+    pub chip: Chip,
+    pub rows: u8,
+    pub cols: u8,
+    pub encoders: usize,
+    pub sliders: usize,
+    /// An SSD1306 128x64 on the board's usual I2C pins.
+    pub screen: bool,
+    /// Which of the window's pictures shows it (see `renders` in main.slint).
+    pub render: usize,
+}
+
+#[rustfmt::skip]
 pub const PREFABS: &[Prefab] = &[
-    Prefab { name: "Stream Deck Mini layout", board_name: "Mini deck", rows: 2, cols: 3, extra: &[], extra_name: "", encoders: 0 },
-    Prefab { name: "Stream Deck Neo layout", board_name: "Neo deck", rows: 2, cols: 4, extra: &[0, 3], extra_name: "touch button", encoders: 0 },
-    Prefab { name: "Stream Deck MK.2 layout", board_name: "Classic deck", rows: 3, cols: 5, extra: &[], extra_name: "", encoders: 0 },
-    Prefab { name: "Stream Deck + layout", board_name: "Plus deck", rows: 2, cols: 4, extra: &[], extra_name: "", encoders: 4 },
-    Prefab { name: "Stream Deck XL layout", board_name: "XL deck", rows: 4, cols: 8, extra: &[], extra_name: "", encoders: 0 },
-    Prefab { name: "Stream Deck + XL layout", board_name: "Plus XL deck", rows: 4, cols: 9, extra: &[], extra_name: "", encoders: 6 },
-    Prefab { name: "Stream Deck Studio layout", board_name: "Studio deck", rows: 2, cols: 16, extra: &[], extra_name: "", encoders: 2 },
-    Prefab { name: "Stream Deck Pedal layout", board_name: "Pedal", rows: 1, cols: 3, extra: &[], extra_name: "", encoders: 0 },
+    Prefab { range: 0, name: "Classic M", detail: "Pro Micro. 15 MX keys (5 x 3), 2 knobs, screen.", board_name: "OpenDesk Classic", chip: Chip::ProMicro, rows: 3, cols: 5, encoders: 2, sliders: 0, screen: true, render: 0 },
+    Prefab { range: 0, name: "Classic P", detail: "Raspberry Pi Pico. 15 MX keys (5 x 3), 2 knobs, screen.", board_name: "OpenDesk Classic", chip: Chip::Pico, rows: 3, cols: 5, encoders: 2, sliders: 0, screen: true, render: 0 },
+    Prefab { range: 1, name: "Live M", detail: "Pro Micro. 4 knobs, 4 slide pots, screen below the sliders. Uses every pin.", board_name: "OpenDesk Live", chip: Chip::ProMicro, rows: 0, cols: 0, encoders: 4, sliders: 4, screen: true, render: 1 },
+    Prefab { range: 1, name: "Live P", detail: "Raspberry Pi Pico. 4 knobs, 3 slide pots, screen below the sliders.", board_name: "OpenDesk Live", chip: Chip::Pico, rows: 0, cols: 0, encoders: 4, sliders: 3, screen: true, render: 2 },
+    Prefab { range: 2, name: "Live M Lite", detail: "Pro Micro. 4 knobs, 4 slide pots, no screen.", board_name: "OpenDesk Live Lite", chip: Chip::ProMicro, rows: 0, cols: 0, encoders: 4, sliders: 4, screen: false, render: 3 },
+    Prefab { range: 2, name: "Live P Lite", detail: "Raspberry Pi Pico. 4 knobs, 3 slide pots, no screen.", board_name: "OpenDesk Live Lite", chip: Chip::Pico, rows: 0, cols: 0, encoders: 4, sliders: 3, screen: false, render: 4 },
+    Prefab { range: 3, name: "Mix M", detail: "Pro Micro. 4 slide pots.", board_name: "OpenDesk Mix", chip: Chip::ProMicro, rows: 0, cols: 0, encoders: 0, sliders: 4, screen: false, render: 5 },
+    Prefab { range: 3, name: "Mix P", detail: "Raspberry Pi Pico. 3 slide pots.", board_name: "OpenDesk Mix", chip: Chip::Pico, rows: 0, cols: 0, encoders: 0, sliders: 3, screen: false, render: 6 },
+    Prefab { range: 4, name: "Nano M", detail: "Pro Micro. 6 MX keys (3 x 2).", board_name: "OpenDesk Nano", chip: Chip::ProMicro, rows: 2, cols: 3, encoders: 0, sliders: 0, screen: false, render: 7 },
+    Prefab { range: 4, name: "Nano P", detail: "Raspberry Pi Pico. 6 MX keys (3 x 2).", board_name: "OpenDesk Nano", chip: Chip::Pico, rows: 2, cols: 3, encoders: 0, sliders: 0, screen: false, render: 8 },
 ];
 
 impl Prefab {
+    /// Keys in the grid; knobs' push buttons are not counted.
     pub fn keys(&self) -> usize {
-        self.rows as usize * self.cols as usize + self.extra.len()
+        self.rows as usize * self.cols as usize
     }
 
-    /// Stored actions one page needs: a key each, and for a dial its two directions and its push.
-    pub fn slots(&self) -> usize {
-        self.keys() + 3 * self.encoders
-    }
-
-    /// Where key `i` sits; the extra buttons come after the grid.
+    /// Where key `i` sits.
     pub fn place(&self, i: usize) -> (u8, u8) {
-        let grid = self.rows as usize * self.cols as usize;
-        if i < grid {
-            ((i / self.cols as usize) as u8, (i % self.cols as usize) as u8)
-        } else {
-            (self.rows, self.extra.get(i - grid).copied().unwrap_or(0))
-        }
-    }
-
-    pub fn summary(&self) -> String {
-        let mut s = format!("{} keys", self.rows as usize * self.cols as usize);
-        if !self.extra.is_empty() {
-            s.push_str(&format!(", {} {}s", self.extra.len(), self.extra_name));
-        }
-        if self.encoders > 0 {
-            s.push_str(&format!(", {} dials", self.encoders));
-        }
-        // Six dials and 36 keys leave a Pico one or two pins over, not one for each push.
-        if self.keys() + 3 * self.encoders > 50 {
-            s.push_str(" (pins for only one or two dial pushes)");
-        }
-        s
+        let cols = (self.cols as usize).max(1);
+        ((i / cols) as u8, (i % cols) as u8)
     }
 }
 
@@ -96,8 +95,8 @@ const GROUND: u8 = 255;
 
 impl Detect {
     /// Sliders come first: the board must know which pins are analog before it looks for matrix keys.
-    pub fn new(prefab: &'static Prefab, sliders: usize) -> Detect {
-        let mut steps: Vec<Step> = (0..sliders).map(Step::Slider).collect();
+    pub fn new(prefab: &'static Prefab) -> Detect {
+        let mut steps: Vec<Step> = (0..prefab.sliders).map(Step::Slider).collect();
         steps.extend((0..prefab.keys()).map(Step::Key));
         for e in 0..prefab.encoders {
             steps.extend([Step::Turn(e), Step::Push(e)]);
@@ -121,18 +120,13 @@ impl Detect {
     pub fn instruction(&self) -> String {
         match self.step() {
             None => "That is everything.".into(),
-            Some(Step::Slider(i)) => format!("Move slider {} from one end to the other and back, then leave it in the middle.", i + 1),
+            Some(Step::Slider(i)) => format!("Move slider {} (counting from the left) from one end to the other and back, then leave it in the middle.", i + 1),
             Some(Step::Key(i)) => {
-                let grid = self.prefab.rows as usize * self.prefab.cols as usize;
-                if i < grid {
-                    let (r, c) = self.prefab.place(i);
-                    format!("Press the key in row {}, column {}.", r + 1, c + 1)
-                } else {
-                    format!("Press {} {}.", self.prefab.extra_name, i - grid + 1)
-                }
+                let (r, c) = self.prefab.place(i);
+                format!("Press the key in row {}, column {}.", r + 1, c + 1)
             }
-            Some(Step::Turn(e)) => format!("Turn dial {} one click to the right, slowly.", e + 1),
-            Some(Step::Push(e)) => format!("Press dial {} in. Skip if it does not push.", e + 1),
+            Some(Step::Turn(e)) => format!("Turn knob {} (counting from the left) one click to the right, slowly.", e + 1),
+            Some(Step::Push(e)) => format!("Press knob {} in. Skip if it does not push.", e + 1),
         }
     }
 
@@ -246,7 +240,7 @@ impl Detect {
             let (rows, cols, keys) = matrix(&pairs.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(), diode != 0)?;
             // Crossings nobody pressed are still keys to the board; they are drawn below the deck.
             let mut spare = 0u8;
-            let first_spare_row = prefab.rows + u8::from(!prefab.extra.is_empty());
+            let first_spare_row = prefab.rows;
             for key in keys {
                 places.push(match key {
                     Some(k) => pairs[k].3,
@@ -262,17 +256,27 @@ impl Detect {
             places.extend(direct.iter().map(|d| d.1));
             groups.push(Keys::Direct(direct.iter().map(|d| d.0).collect()));
         }
-        if groups.is_empty() {
-            return Err("No keys were found. Undo and press them again.".into());
+        if groups.is_empty() && encoders.is_empty() && sliders.is_empty() {
+            return Err("No controls were found. Undo and try them again.".into());
         }
         if places.iter().any(|p| p.0 > 15 || p.1 > 15) {
             return Err("The wiring has too many crossings without a key to draw.".into());
         }
-        let keys = groups.remove(0);
+        let keys = if groups.is_empty() { Keys::Direct(Vec::new()) } else { groups.remove(0) };
+        // The screen goes on the usual pins, unless something was found on one of them.
+        let (sda, scl) = prefab.chip.default_i2c();
+        let screen = (prefab.screen && !self.taken(sda) && !self.taken(scl)).then_some(Screen::Oled { kind: 1, addr: 0x3C, sda, scl, flip: false });
+        // OpenDesk draws the screen of a media display; a deck with keys as well is both.
+        let role = match (&screen, places.is_empty()) {
+            (None, _) => ROLE_DECK,
+            (Some(_), true) => ROLE_DISPLAY,
+            (Some(_), false) => ROLE_DECK | ROLE_DISPLAY,
+        };
+        let grid = (places.iter().map(|p| p.0 + 1).max().unwrap_or(0), places.iter().map(|p| p.1 + 1).max().unwrap_or(0));
         Ok(Descriptor {
             name: prefab.board_name.into(),
-            role: ROLE_DECK,
-            grid: (places.iter().map(|p| p.0 + 1).max().unwrap_or(1), places.iter().map(|p| p.1 + 1).max().unwrap_or(1)),
+            role,
+            grid,
             keys,
             more_keys: groups,
             layout: places,
@@ -280,7 +284,7 @@ impl Detect {
             sliders,
             pages: 1,
             indicator: Indicator::None,
-            screen: None,
+            screen,
             more_screens: Vec::new(),
             buzzer: None,
         })
@@ -335,76 +339,94 @@ fn matrix(pairs: &[(u8, u8)], diodes: bool) -> Result<Matrix, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendesk_device::descriptor::Chip;
 
-    fn prefab(name: &str) -> &'static Prefab {
-        PREFABS.iter().find(|p| p.name.contains(name)).unwrap()
+    fn model(name: &str) -> &'static Prefab {
+        PREFABS.iter().find(|p| p.name == name).unwrap()
     }
 
-    #[test]
-    fn every_prefab_fits_a_pico_and_has_a_name_the_board_takes() {
-        for p in PREFABS {
-            assert!(p.board_name.len() <= 20 && p.cols <= 16, "{}", p.name);
-            assert!(p.slots() <= 64, "{}", p.name);
+    /// Goes through every step as someone would with a board wired this way.
+    fn wire(p: &'static Prefab) -> Detect {
+        let mut d = Detect::new(p);
+        let (sda, scl) = p.chip.default_i2c();
+        let analog: Vec<u8> = if p.chip == Chip::Pico { vec![26, 27, 28] } else { vec![18, 19, 20, 21] };
+        for &pin in analog.iter().take(p.sliders) {
+            assert!(d.moved(pin), "{}", p.name);
         }
-    }
-
-    #[test]
-    fn what_each_prefab_finds_is_a_setup_a_pico_accepts() {
-        for p in PREFABS {
-            let mut d = Detect::new(p, 0);
-            // A matrix on the pins from 0 (rows) and 6 (columns); the dials on the pins after it.
-            let (rows, cols) = if p.keys() <= 6 { (2, p.keys().div_ceil(2)) } else if p.keys() > 32 { (4, 9) } else { (2.max(p.keys().div_ceil(8)), p.keys().div_ceil(2.max(p.keys().div_ceil(8)))) };
+        let mut free = p.chip.pins().into_iter().filter(|x| *x != sda && *x != scl && !analog[..p.sliders].contains(x));
+        if p.keys() > 6 {
+            let rows: Vec<u8> = free.by_ref().take(p.rows as usize).collect();
+            let cols: Vec<u8> = free.by_ref().take(p.cols as usize).collect();
             for i in 0..p.keys() {
-                assert!(d.connection((i / cols) as u8, (rows + i % cols) as u8), "{} key {i}", p.name);
+                assert!(d.connection(rows[i / cols.len()], cols[i % cols.len()]), "{} key {i}", p.name);
             }
-            let mut pin = (rows + cols) as u8;
-            let free = Chip::Pico.pins();
-            for _ in 0..p.encoders {
-                let (a, b) = (free[pin as usize], free[pin as usize + 1]);
-                d.connection(a, 255);
-                d.connection(b, 255);
-                pin += 2;
-                // Push buttons only as long as there are pins for them.
-                match free.get(pin as usize) {
-                    Some(&c) if free.len() - (pin as usize) > 2 * (p.encoders - 1) => {
-                        d.connection(c, 255);
-                        pin += 1;
-                    }
-                    _ => d.skip(),
-                }
+        } else {
+            for i in 0..p.keys() {
+                assert!(d.connection(free.next().unwrap(), 255), "{} key {i}", p.name);
             }
-            assert_eq!(d.step(), None, "{}", p.name);
-            let found = d.descriptor().unwrap();
-            let problems: Vec<_> = found.check(Chip::Pico, None).into_iter().filter(|x| x.error).collect();
+        }
+        for _ in 0..p.encoders {
+            let (a, b, c) = (free.next().unwrap(), free.next().unwrap(), free.next().unwrap());
+            assert!(!d.connection(a, 255));
+            assert!(d.connection(b, 255) && d.connection(c, 255), "{}", p.name);
+        }
+        assert_eq!(d.step(), None, "{}", p.name);
+        d
+    }
+
+    #[test]
+    fn every_model_as_wired_is_a_setup_its_board_accepts() {
+        for p in PREFABS {
+            let found = wire(p).descriptor().unwrap();
+            let problems: Vec<_> = found.check(p.chip, Some(if p.chip == Chip::ProMicro { 34 } else { 192 })).into_iter().filter(|x| x.error).collect();
             assert!(problems.is_empty(), "{}: {problems:?}", p.name);
-            assert!(found.to_bytes().is_ok(), "{}", p.name);
+            assert_eq!(found.screen.is_some(), p.screen, "{}", p.name);
+            assert_eq!((found.encoders.len(), found.sliders.len(), found.grid_keys()), (p.encoders, p.sliders, p.keys()), "{}", p.name);
+            let back = Descriptor::from_bytes(&found.to_bytes().unwrap()).unwrap();
+            assert_eq!((back.sliders, back.encoders), (found.sliders.clone(), found.encoders.clone()), "{}", p.name);
         }
     }
 
     #[test]
-    fn a_direct_wired_deck_with_sliders_is_found_in_the_order_pressed() {
-        let mut d = Detect::new(prefab("Mini"), 1);
-        assert_eq!(d.mode(), 1);
-        assert!(!d.connection(5, 255), "a press while a slider is asked for is not taken");
-        assert!(d.moved(26));
+    fn every_range_has_an_m_and_a_p_model() {
+        for (i, range) in RANGES.iter().enumerate() {
+            let chips: Vec<Chip> = PREFABS.iter().filter(|p| p.range == i).map(|p| p.chip).collect();
+            assert_eq!(chips, [Chip::ProMicro, Chip::Pico], "{}", range.name);
+        }
+        assert!(PREFABS.iter().all(|p| p.board_name.len() <= 20));
+    }
+
+    #[test]
+    fn a_direct_wired_deck_is_found_in_the_order_pressed() {
+        let mut d = Detect::new(model("Nano P"));
         assert_eq!(d.mode(), 2);
         for pin in [7, 8, 9, 10, 11, 12] {
             assert!(d.connection(pin, 255));
             assert!(!d.connection(pin, 255), "the same key again is not the next one");
         }
-        assert_eq!(d.step(), None);
         let found = d.descriptor().unwrap();
         assert_eq!(found.keys, Keys::Direct(vec![7, 8, 9, 10, 11, 12]));
-        assert_eq!(found.sliders, [Slider { pin: 26, invert: false }]);
         assert_eq!(found.grid, (2, 3));
-        assert!(found.check(Chip::Pico, None).iter().all(|p| !p.error), "{:?}", found.check(Chip::Pico, None));
+    }
+
+    #[test]
+    fn sliders_come_first_and_only_movement_counts_for_them() {
+        let mut d = Detect::new(model("Mix P"));
+        assert_eq!(d.mode(), 1);
+        assert!(!d.connection(5, 255), "a press while a slider is asked for is not taken");
+        for pin in [28, 26, 27] {
+            assert!(d.moved(pin));
+            assert!(!d.moved(pin), "the same slider again is not the next one");
+        }
+        assert_eq!(d.mode(), 0);
+        let found = d.descriptor().unwrap();
+        assert_eq!(found.sliders.iter().map(|s| s.pin).collect::<Vec<_>>(), [28, 26, 27]);
+        assert_eq!((found.grid_keys(), found.role), (0, ROLE_DECK));
     }
 
     #[test]
     fn a_matrix_is_sorted_into_rows_and_columns_however_the_keys_are_ordered() {
         for diodes in [true, false] {
-            let mut d = Detect::new(prefab("Mini"), 0);
+            let mut d = Detect::new(model("Nano M"));
             let (rows, cols) = ([2u8, 3], [4u8, 5, 6]);
             for r in rows {
                 for c in cols {
@@ -422,16 +444,15 @@ mod tests {
 
     #[test]
     fn a_skipped_matrix_key_is_drawn_below_and_a_tangle_is_refused() {
-        let mut d = Detect::new(prefab("Mini"), 0);
+        let mut d = Detect::new(model("Nano M"));
         for (r, c) in [(2, 4), (2, 5), (3, 4)] {
             assert!(d.connection(r, c));
         }
         d.skip();
         d.skip();
         d.skip();
-        let found = d.descriptor().unwrap();
-        assert_eq!(found.layout, [(0, 0), (0, 1), (0, 2), (2, 0)]);
-        let mut d = Detect::new(prefab("Mini"), 0);
+        assert_eq!(d.descriptor().unwrap().layout, [(0, 0), (0, 1), (0, 2), (2, 0)]);
+        let mut d = Detect::new(model("Nano M"));
         for (r, c) in [(2, 3), (3, 4), (4, 2)] {
             d.connection(r, c);
         }
@@ -439,29 +460,25 @@ mod tests {
     }
 
     #[test]
-    fn dials_take_their_two_contacts_in_order_and_then_their_push() {
-        let mut d = Detect::new(prefab("Stream Deck +"), 0);
-        for pin in 0..8 {
-            d.connection(pin, 255);
+    fn knobs_take_their_two_contacts_in_order_and_then_their_push() {
+        let mut d = Detect::new(model("Classic P"));
+        for i in 0..15u8 {
+            assert!(d.connection(i / 5, 6 + i % 5));
         }
-        assert!(!d.connection(8, 255), "one contact is half a click");
-        assert!(d.connection(9, 255));
-        assert!(!d.connection(8, 255), "still turning");
-        assert!(d.connection(10, 255));
-        // The second dial is left out, turn and push together.
-        d.skip();
-        assert_eq!(d.step(), Some(Step::Turn(2)));
-        d.undo();
-        assert_eq!(d.step(), Some(Step::Turn(1)));
-        d.skip();
-        d.connection(11, 255);
-        d.connection(12, 255);
-        d.skip();
+        assert!(!d.connection(11, 255), "one contact is half a click");
+        assert!(d.connection(12, 255));
+        assert!(!d.connection(11, 255), "still turning");
+        assert!(d.connection(13, 255));
+        // The second knob is left out, turn and push together.
         d.skip();
         assert_eq!(d.step(), None);
+        d.undo();
+        assert_eq!(d.step(), Some(Step::Turn(1)));
+        d.connection(14, 255);
+        d.connection(15, 255);
+        d.skip();
         let found = d.descriptor().unwrap();
-        assert_eq!(found.encoders.len(), 2);
-        assert_eq!((found.encoders[0].a, found.encoders[0].b, found.encoders[0].button), (8, 9, 10));
-        assert_eq!((found.encoders[1].a, found.encoders[1].b, found.encoders[1].button), (11, 12, NONE));
+        assert_eq!((found.encoders[0].a, found.encoders[0].b, found.encoders[0].button), (11, 12, 13));
+        assert_eq!((found.encoders[1].a, found.encoders[1].b, found.encoders[1].button), (14, 15, NONE));
     }
 }

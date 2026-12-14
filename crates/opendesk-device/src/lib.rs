@@ -115,7 +115,7 @@ impl Caps {
                 _ => {} // unknown token: ignore
             }
         }
-        if c.keys == 0 || c.slot_size < 16 {
+        if (c.keys == 0 && c.sliders == 0 && c.encoders == 0) || c.slot_size < 16 {
             return Err("the device reported no keys or an invalid slot size".into());
         }
         Ok(c)

@@ -227,8 +227,8 @@ struct Style {
     detect: prefab::Detect,
     board: String,
     chip: Chip,
-    /// The board's setup and action space before, when it was running the normal firmware.
-    old: Option<(Desc, usize)>,
+    /// The board's room for actions, when it was running the normal firmware.
+    slots: Option<usize>,
     phase: StylePhase,
     /// What to write once the normal firmware is back.
     result: Option<Desc>,
@@ -740,42 +740,50 @@ impl App {
             let ui = self.ui();
             let b = ui.global::<Backend>();
             if st.style.is_none() {
-                let board = Self::style_board(&st);
-                let rows: Vec<StyleRow> = prefab::PREFABS
+                let stranded = !st.setup_boards.is_empty();
+                b.set_style_range(-1);
+                b.set_style_stage(0);
+                b.set_style_stranded(stranded);
+                b.set_style_note(if stranded { "A board is still on the setup firmware. Pick its model to carry on, or put the normal firmware back." } else { "" }.into());
+                let ranges: Vec<RangeRow> = prefab::RANGES
                     .iter()
-                    .map(|p| {
-                        // The Pro Micro keeps 34 actions at most.
-                        let ok = board.as_ref().is_some_and(|(_, chip, _)| *chip != Chip::ProMicro || p.slots() <= 34);
-                        let detail = if board.as_ref().is_some_and(|(_, chip, _)| *chip == Chip::ProMicro && p.slots() > 34) {
-                            format!("{} (too many for a Pro Micro)", p.summary())
-                        } else {
-                            p.summary()
-                        };
-                        StyleRow { name: p.name.into(), detail: detail.into(), ok }
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let render = prefab::PREFABS.iter().find(|p| p.range == i).map_or(0, |p| p.render);
+                        RangeRow { name: r.name.into(), detail: r.detail.into(), render: render as i32 }
                     })
                     .collect();
-                b.set_style_list(ModelRc::from(Rc::new(VecModel::from(rows))));
-                b.set_style_stage(0);
-                b.set_style_stranded(board.as_ref().is_some_and(|b| b.2));
-                b.set_style_note(
-                    match &board {
-                        None => "Plug in the board you are building on. It needs OpenDesk firmware: a new board gets it on the Devices page first.",
-                        Some((_, _, true)) => "This board is still on the setup firmware. Pick a style to carry on, or put the normal firmware back.",
-                        _ => "",
-                    }
-                    .into(),
-                );
+                b.set_style_ranges(ModelRc::from(Rc::new(VecModel::from(ranges))));
             }
             b.set_style_open(true);
         }
         self.style_refresh();
     }
 
+    /// Shows the two models of a range, and which of them the connected board can become.
+    fn style_pick_range(&self, range: i32) {
+        let st = self.st.borrow();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let board = Self::style_board(&st);
+        let models: Vec<ModelRow> = prefab::PREFABS
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.range as i32 == range)
+            .map(|(i, p)| {
+                let ok = board.as_ref().is_some_and(|(_, chip, _)| *chip == p.chip);
+                let need = if p.chip == Chip::ProMicro { "Plug in a Pro Micro to set this one up." } else { "Plug in a Pico to set this one up." };
+                ModelRow { index: i as i32, name: p.name.into(), detail: p.detail.into(), note: if ok { "Set up on the connected board" } else { need }.into(), render: p.render as i32, ok }
+            })
+            .collect();
+        b.set_style_models(ModelRc::from(Rc::new(VecModel::from(models))));
+        b.set_style_range(range);
+    }
+
     fn style_start(&self, i: i32) {
         let Some(p) = usize::try_from(i).ok().and_then(|i| prefab::PREFABS.get(i)) else { return };
-        let sliders = self.ui().global::<Backend>().get_style_sliders().clamp(0, 4) as usize;
         let Some((id, chip, on_setup)) = Self::style_board(&self.st.borrow()) else { return };
-        if self.st.borrow().style.is_some() || (chip == Chip::ProMicro && p.slots() > 34) {
+        if self.st.borrow().style.is_some() || chip != p.chip {
             return;
         }
         if !on_setup {
@@ -791,12 +799,12 @@ impl App {
         }
         {
             let mut st = self.st.borrow_mut();
-            let old = st.devs.iter().find(|d| d.id == id).map(|d| (d.desc.clone(), d.caps.slots));
+            let slots = st.devs.iter().find(|d| d.id == id).map(|d| d.caps.slots);
             st.style = Some(Style {
-                detect: prefab::Detect::new(p, sliders),
+                detect: prefab::Detect::new(p),
                 board: id.clone(),
                 chip,
-                old,
+                slots,
                 phase: if on_setup { StylePhase::Watching } else { StylePhase::Installing },
                 result: None,
             });
@@ -829,6 +837,20 @@ impl App {
         b.set_style_stage(stage);
         b.set_style_text(text.into());
         let p = d.prefab;
+        let found = |step: prefab::Step| {
+            let at = d.steps.iter().position(|s| *s == step)?;
+            d.got.get(at).filter(|g| **g != prefab::Got::Skipped)
+        };
+        let mut progress = Vec::new();
+        if p.sliders > 0 {
+            progress.push(format!("Sliders {} of {}", (0..p.sliders).filter(|&i| found(prefab::Step::Slider(i)).is_some()).count(), p.sliders));
+        }
+        if p.encoders > 0 {
+            progress.push(format!("Knobs {} of {}", (0..p.encoders).filter(|&i| found(prefab::Step::Turn(i)).is_some()).count(), p.encoders));
+        }
+        b.set_style_model(p.name.into());
+        b.set_style_render(p.render as i32);
+        b.set_style_progress(progress.join("   ").into());
         let keys: Vec<LearnKey> = (0..p.keys())
             .map(|i| {
                 let at = d.steps.iter().position(|step| *step == prefab::Step::Key(i)).unwrap_or(0);
@@ -841,7 +863,6 @@ impl App {
                 LearnKey { row: row as i32, col: col as i32, number: i as i32 + 1, state }
             })
             .collect();
-        b.set_style_rows(keys.iter().map(|k| k.row + 1).max().unwrap_or(0));
         show_rows(b.get_style_keys(), keys, |model| b.set_style_keys(model));
     }
 
@@ -880,26 +901,8 @@ impl App {
         let outcome = {
             let mut st = self.st.borrow_mut();
             let Some(s) = st.style.as_mut().filter(|s| s.phase == StylePhase::Watching && s.detect.step().is_none()) else { return };
-            s.detect.descriptor().and_then(|found| {
-                let mut desc = found.clone();
-                let mut slots = None;
-                // What the board had besides its controls (name, screen, buzzer, pages) is kept where it still fits.
-                if let Some((old, n)) = &s.old {
-                    desc.name = old.name.clone();
-                    desc.pages = old.pages;
-                    desc.indicator = old.indicator.clone();
-                    desc.screen = old.screen.clone();
-                    desc.more_screens = old.more_screens.clone();
-                    desc.buzzer = old.buzzer.clone();
-                    slots = Some(*n);
-                    if desc.screen.is_some() {
-                        desc.role = old.role;
-                    }
-                }
-                if desc.check(s.chip, slots).iter().any(|p| p.error) {
-                    desc = found;
-                }
-                if let Some(p) = desc.check(s.chip, slots).into_iter().find(|p| p.error) {
+            s.detect.descriptor().and_then(|desc| {
+                if let Some(p) = desc.check(s.chip, s.slots).into_iter().find(|p| p.error) {
                     return Err(p.text);
                 }
                 s.result = Some(desc);
@@ -1953,7 +1956,7 @@ impl App {
             }
         }
         if !st.setup_boards.is_empty() && st.style.is_none() {
-            notes.push("A board is still on the setup firmware. Open Deck styles on the Devices page to finish or put it back.".into());
+            notes.push("A board is still on the setup firmware. Choose Models on the Devices page to finish or put it back.".into());
         }
         if !st.designs.is_empty() {
             notes.push(format!("{} unfinished device draft(s) on the Devices page.", st.designs.len()).into());
@@ -4925,6 +4928,8 @@ fn main() {
         let a = app.clone();
         b.on_style_start(move |i| a.style_start(i));
         let a = app.clone();
+        b.on_style_pick_range(move |i| a.style_pick_range(i));
+        let a = app.clone();
         b.on_style_skip(move || a.style_change(false));
         let a = app.clone();
         b.on_style_undo(move || a.style_change(true));
@@ -5112,6 +5117,15 @@ fn main() {
     if args.iter().any(|a| a == "--demo") {
         #[allow(unused_mut)]
         let mut found = demo_deck(&mut app.st.borrow_mut().cfg);
+        // `--demo-mix` makes it a deck of sliders only, with no keys or knobs.
+        if args.iter().any(|a| a == "--demo-mix") {
+            found.caps.keys = 0;
+            found.caps.encoders = 0;
+            found.slots.clear();
+            found.desc.keys = opendesk_device::descriptor::Keys::Direct(Vec::new());
+            found.desc.encoders.clear();
+            found.desc.grid = (0, 0);
+        }
         // `--demo-display` makes the demo deck a Media Display with a 16x8 character screen.
         if args.iter().any(|a| a == "--demo-display") {
             found.caps.role = 2;
@@ -5212,19 +5226,23 @@ fn main() {
             let _ = tx.send(Msg::Device(DevMsg::Rotate("DEMO".into(), 1, -3)));
         });
     }
-    // `--demo-style N` opens the deck styles; with `--demo-found K` that style is being detected with K controls found.
+    // `--demo-style` opens "What are you building?"; `--demo-range N` shows that range; `--demo-model N --demo-found K`
+    // shows model N being detected with K keys found.
     if args.iter().any(|a| a == "--demo-style") {
         let a = app.clone();
         let number = |flag: &str| args.iter().position(|x| x == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
-        let (style, found) = (number("--demo-style").unwrap_or(0), number("--demo-found"));
+        let (range, model, found) = (number("--demo-range"), number("--demo-model"), number("--demo-found").unwrap_or(0));
         Timer::single_shot(Duration::from_millis(1500), move || {
             a.style_show();
-            if let (Some(found), Some(p)) = (found, prefab::PREFABS.get(style)) {
-                let mut detect = prefab::Detect::new(p, 0);
+            if let Some(range) = range {
+                a.style_pick_range(range as i32);
+            }
+            if let Some(p) = model.and_then(|m| prefab::PREFABS.get(m)) {
+                let mut detect = prefab::Detect::new(p);
                 for pin in 0..found.min(p.keys()) {
                     detect.connection(pin as u8, 255);
                 }
-                a.st.borrow_mut().style = Some(Style { detect, board: "DEMO".into(), chip: Chip::Pico, old: None, phase: StylePhase::Watching, result: None });
+                a.st.borrow_mut().style = Some(Style { detect, board: "DEMO".into(), chip: p.chip, slots: None, phase: StylePhase::Watching, result: None });
                 a.style_refresh();
             }
         });

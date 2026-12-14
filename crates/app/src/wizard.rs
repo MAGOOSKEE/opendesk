@@ -1062,6 +1062,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_deck_without_keys_but_with_sliders_survives_the_editor() {
+        for (chip, pins) in [(Chip::ProMicro, [18u8, 19]), (Chip::Pico, [26, 27])] {
+            let mut d = rich(chip);
+            d.keys = Keys::Direct(Vec::new());
+            d.more_keys.clear();
+            d.layout.clear();
+            d.grid = (0, 0);
+            d.role = ROLE_DECK;
+            d.encoders.clear();
+            d.screen = None;
+            d.more_screens.clear();
+            d.indicator = Indicator::None;
+            d.buzzer = None;
+            d.pages = 1;
+            d.sliders = pins.iter().map(|&pin| opendesk_device::descriptor::Slider { pin, invert: false }).collect();
+            let back = Form::from_descriptor(&d, chip).to_descriptor().unwrap();
+            assert_eq!((back.grid_keys(), &back.sliders), (0, &d.sliders), "{chip:?}");
+            let problems: Vec<_> = back.check(chip, None).into_iter().filter(|p| p.error).collect();
+            assert!(problems.is_empty(), "{chip:?}: {problems:?}");
+        }
+    }
+
+    #[test]
     fn an_upside_down_oled_survives_writing_and_reading_back() {
         let mut f = Form::from_descriptor(&rich(Chip::Pico), Chip::Pico);
         f.set_screen(Some(1));

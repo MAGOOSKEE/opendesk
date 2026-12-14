@@ -120,7 +120,7 @@ class FakeSerial:
                     screens.append(sc)
             elif tag == 10 and n >= 2:
                 used.append(v[0])
-        if ngrid == 0 and not (role == 2 and nenc >= 1):
+        if ngrid == 0 and not sliders and not (role == 2 and nenc >= 1):
             return "keys"
         if ngrid == 0 and grid not in (None, (0, 0)):
             return "grid"

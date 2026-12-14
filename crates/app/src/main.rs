@@ -37,7 +37,7 @@ use opendesk_device::{Chip, Descriptor as Desc};
 use opendesk_device::{
     max_text, Action, Caps, Descriptor, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, PAGE_GOTO, PAGE_NEXT, PAGE_PREV,
 };
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -580,7 +580,7 @@ impl App {
                 selected: i == st.cur,
             })
             .collect();
-        b.set_devices(ModelRc::from(Rc::new(VecModel::from(infos))));
+        show_rows(b.get_devices(), infos, |model| b.set_devices(model));
         b.set_connected(!st.devs.is_empty());
         b.set_has_device(!st.devs.is_empty());
         b.set_draft_count(st.dev().map_or(0, |d| d.draft_orig.len()) as i32);
@@ -617,7 +617,7 @@ impl App {
 
         let grid = dev.desc.grid_keys();
         let keys: Vec<KeyInfo> = (0..grid).map(|i| self.tile(&st, dev, i, (i + 1).to_string())).collect();
-        b.set_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        show_rows(b.get_keys(), keys, |model| b.set_keys(model));
 
         // Each encoder: counter-clockwise, push (when it has a button), clockwise.
         let buttons = dev.encoder_buttons();
@@ -633,15 +633,15 @@ impl App {
             }
             extras.push(self.tile(&st, dev, dev.caps.keys + 2 * e, format!("E{n} R")));
         }
-        b.set_extras(ModelRc::from(Rc::new(VecModel::from(extras))));
+        show_rows(b.get_extras(), extras, |model| b.set_extras(model));
 
         let pages: Vec<PageInfo> = (0..dev.caps.pages)
             .map(|p| PageInfo { label: format!("Page {}", p + 1).into(), active: p == dev.page })
             .collect();
-        b.set_pages(ModelRc::from(Rc::new(VecModel::from(pages))));
+        show_rows(b.get_pages(), pages, |model| b.set_pages(model));
         let mut targets: Vec<SharedString> = vec!["Next page".into(), "Previous page".into()];
         targets.extend((0..dev.caps.pages).map(|p| SharedString::from(format!("Go to page {}", p + 1))));
-        b.set_page_targets(ModelRc::from(Rc::new(VecModel::from(targets))));
+        show_rows(b.get_page_targets(), targets, |model| b.set_page_targets(model));
 
         b.set_selected(st.sel.map_or(-1, |i| i as i32));
         b.set_selected_name(st.sel.map(|i| dev.input_name(i)).unwrap_or_default().into());
@@ -657,7 +657,7 @@ impl App {
                 }
             })
             .collect();
-        b.set_encoder_rows(ModelRc::from(Rc::new(VecModel::from(enc_rows))));
+        show_rows(b.get_encoder_rows(), enc_rows, |model| b.set_encoder_rows(model));
         drop(st);
         drop(ui);
         self.refresh_sliders();
@@ -686,7 +686,7 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        ui.global::<Backend>().set_sliders(ModelRc::from(Rc::new(VecModel::from(list))));
+        show_rows(ui.global::<Backend>().get_sliders(), list, |model| ui.global::<Backend>().set_sliders(model));
     }
 
     // ---- what is set up, and what it has ----
@@ -930,7 +930,7 @@ impl App {
             .iter()
             .map(|d| DeviceInfo { name: st.cfg.display_name(&d.id, &d.caps.name).into(), detail: d.port.as_str().into(), selected: Some(&d.id) == st.test_dev.as_ref() })
             .collect();
-        b.set_test_decks(ModelRc::from(Rc::new(VecModel::from(decks))));
+        show_rows(b.get_test_decks(), decks, |model| b.set_test_decks(model));
         b.set_test_mutes(st.test_dev().is_some_and(|d| d.caps.mute));
         let Some(d) = st.test_dev() else {
             b.set_test_keys(ModelRc::default());
@@ -983,9 +983,9 @@ impl App {
                 }
             })
             .collect();
-        b.set_test_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
-        b.set_test_encoders(ModelRc::from(Rc::new(VecModel::from(encoders))));
-        b.set_test_sliders(ModelRc::from(Rc::new(VecModel::from(sliders))));
+        show_rows(b.get_test_keys(), keys, |model| b.set_test_keys(model));
+        show_rows(b.get_test_encoders(), encoders, |model| b.set_test_encoders(model));
+        show_rows(b.get_test_sliders(), sliders, |model| b.set_test_sliders(model));
     }
 
     fn test_calibrate(&self, encoder: bool, index: i32, low: f32, high: f32, log: bool) {
@@ -1190,7 +1190,7 @@ impl App {
         };
         b.set_learn_text(text.into());
         b.set_learn_done(l.done);
-        b.set_learn_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        show_rows(b.get_learn_keys(), keys, |model| b.set_learn_keys(model));
     }
 
     fn learn_note(&self, text: &str) {
@@ -1394,7 +1394,7 @@ impl App {
             status("Home Assistant", setup.ha, !failed(discovery::Source::HomeAssistant), found(discovery::Source::HomeAssistant, "Set up"), 3),
             status("Philips Hue", setup.hue, !failed(discovery::Source::Hue), found(discovery::Source::Hue, "Paired"), 4),
         ];
-        b.set_statuses(ModelRc::from(Rc::new(VecModel::from(statuses))));
+        show_rows(b.get_statuses(), statuses, |model| b.set_statuses(model));
 
         let decks: Vec<DeckArt> = st
             .devs
@@ -1431,7 +1431,7 @@ impl App {
                 }
             })
             .collect();
-        b.set_decks(ModelRc::from(Rc::new(VecModel::from(decks))));
+        show_rows(b.get_decks(), decks, |model| b.set_decks(model));
     }
 
     // ---- the editor ----
@@ -3824,6 +3824,22 @@ impl App {
     }
 }
 
+/// Fills a list in the window. Rows are updated where they are when the count has not changed: replacing the list
+/// would rebuild every control in it, and a click or a drag in progress would be lost.
+fn show_rows<T: Clone + PartialEq + 'static>(shown: ModelRc<T>, rows: Vec<T>, replace: impl FnOnce(ModelRc<T>)) {
+    if let Some(model) = shown.as_any().downcast_ref::<VecModel<T>>() {
+        if model.row_count() == rows.len() {
+            for (i, row) in rows.into_iter().enumerate() {
+                if model.row_data(i).as_ref() != Some(&row) {
+                    model.set_row_data(i, row);
+                }
+            }
+            return;
+        }
+    }
+    replace(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
 /// The half second a flashing mark is lit in.
 fn blink_now() -> bool {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| (t.as_millis() / 500) % 2 == 0)
@@ -4563,4 +4579,20 @@ fn main() {
         std::thread::sleep(Duration::from_millis(800));
     }
     drop(instance);
+}
+
+#[cfg(test)]
+mod show_rows_tests {
+    use super::*;
+
+    #[test]
+    fn a_list_of_the_same_length_is_updated_in_place() {
+        let shown: ModelRc<i32> = ModelRc::from(Rc::new(VecModel::from(vec![1, 2])));
+        let mut replaced = None;
+        show_rows(shown.clone(), vec![1, 5], |m| replaced = Some(m));
+        assert!(replaced.is_none(), "the same list stays");
+        assert_eq!(shown.iter().collect::<Vec<_>>(), [1, 5]);
+        show_rows(shown, vec![1, 5, 9], |m| replaced = Some(m));
+        assert_eq!(replaced.map(|m| m.row_count()), Some(3));
+    }
 }

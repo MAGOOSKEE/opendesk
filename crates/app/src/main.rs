@@ -3559,10 +3559,11 @@ impl App {
         match st.devs.get(sel) {
             Some(d) => {
                 let current = d.caps.protocol >= 2 && flasher::firmware_is_current(&d.caps.fw);
+                let older = format!("This board runs {}, older than this app's {}. The newer one can say which OpenDesk model it is.", d.caps.fw, flasher::BUNDLED);
                 let text = if d.caps.protocol < 2 {
                     "Original firmware (version 1). Update to name the deck, set up pages, encoders, sliders, screens and lights from this window. Key assignments on the board are reset to the defaults."
                 } else if !current {
-                    "An older OpenDesk firmware 2. The version bundled with this app adds more than one screen, menu sounds, light fill modes, a boot logo and screens without keys."
+                    older.as_str()
                 } else {
                     "The OpenDesk firmware bundled with this app."
                 };

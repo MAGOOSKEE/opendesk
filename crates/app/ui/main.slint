@@ -209,6 +209,11 @@ export global Backend {
     in property <[LearnKey]> learn-keys;
     callback learn-start(bool);
     callback learn-cancel();
+    in property <bool> learn-done;
+    in property <string> learn-note;
+    callback learn-skip();
+    callback learn-undo();
+    callback learn-write();
     // Guided device setup: 0 closed, otherwise the step
     in-out property <int> device-step;
     in property <int> wiz-key-count;
@@ -3457,6 +3462,7 @@ export component MainWindow inherits Window {
                         border-radius: 5px;
                         border-width: 1px;
                         border-color: #2a2e36;
+                        visible: buttons.picked >= 0 || (Math.mod(slot, max(board.across, 1)) < Backend.wiz-grid-cols && Math.floor(slot / max(board.across, 1)) < Backend.wiz-grid-rows);
                         TouchArea {
                             clicked => {
                                 if (buttons.picked >= 0) {
@@ -3609,8 +3615,21 @@ export component MainWindow inherits Window {
             border-radius: 7px;
             border-width: 1px;
             border-color: Theme.rule;
-            background: k.state == 1 ? Theme.accent : (k.state == 2 ? Theme.ok : Theme.field);
+            background: k.state == 1 ? Theme.accent : (k.state == 2 ? Theme.ok : (k.state == 3 ? Theme.warn : Theme.field));
             Text { text: k.number; color: k.state == 0 ? Theme.dim : Theme.accent-ink; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        Text { x: 0px; y: 370px; width: 672px; text: Backend.learn-note; color: Theme.warn; font-size: 13px; wrap: word-wrap; }
+        HorizontalLayout {
+            x: 0px;
+            y: 406px;
+            width: 672px;
+            height: 34px;
+            spacing: 8px;
+            if !Backend.learn-done: Chip { text: "Skip this button"; clicked => { Backend.learn-skip(); } }
+            Chip { text: "Undo last"; clicked => { Backend.learn-undo(); } }
+            Rectangle { }
+            Chip { text: "Cancel"; clicked => { Backend.learn-cancel(); } }
+            if Backend.learn-done: Chip { text: "Write to board"; active: true; clicked => { Backend.learn-write(); } }
         }
     }
 

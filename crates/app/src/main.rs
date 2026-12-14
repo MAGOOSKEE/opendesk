@@ -15,6 +15,7 @@ mod gpu;
 mod icons;
 mod integrations;
 mod keys;
+mod learn;
 mod obs;
 mod printsheet;
 mod tray;
@@ -213,7 +214,11 @@ struct Learn {
     /// The pins of the temporary setup, when the pins themselves are being found.
     probe: Option<Vec<u8>>,
     places: Vec<(u8, u8)>,
-    got: Vec<usize>,
+    got: learn::Got,
+    /// The board's own setup, put back if learning with a temporary one is given up.
+    original: Desc,
+    /// Every place has been asked for; what is left is writing the result.
+    done: bool,
 }
 
 /// A device made in the app. It may or may not have been written to a board.
@@ -1006,6 +1011,7 @@ impl App {
         let Some((dev, name, _)) = self.wiz_write_plan() else {
             return self.toast("Plug in the board this is for, with OpenDesk firmware, first.");
         };
+        let Some(original) = self.st.borrow().devs.iter().find(|d| d.id == dev).map(|d| d.desc.clone()) else { return };
         let probe = if pins_too {
             if !can_pins {
                 return self.toast("Finding pins works when every button has its own pin, in one group.");
@@ -1035,7 +1041,7 @@ impl App {
             }
             None
         };
-        self.st.borrow_mut().learn = Some(Learn { dev, probe, places: desc.positions(), got: Vec::new() });
+        self.st.borrow_mut().learn = Some(Learn { dev, probe, places: desc.positions(), got: Vec::new(), original, done: false });
         self.ui().global::<Backend>().set_learn_open(true);
         self.learn_show();
     }
@@ -1049,60 +1055,114 @@ impl App {
         let keys: Vec<LearnKey> = order
             .iter()
             .enumerate()
-            .map(|(n, &(r, c))| LearnKey { row: r as i32, col: c as i32, number: n as i32 + 1, state: if n < l.got.len() { 2 } else if n == l.got.len() { 1 } else { 0 } })
+            .map(|(n, &(r, c))| {
+                let state = match l.got.get(n) {
+                    Some(Some(_)) => 2,
+                    Some(None) => 3,
+                    None if n == l.got.len() => 1,
+                    None => 0,
+                };
+                LearnKey { row: r as i32, col: c as i32, number: n as i32 + 1, state }
+            })
             .collect();
         let ui = self.ui();
         let b = ui.global::<Backend>();
-        b.set_learn_text(format!("Press the highlighted button on your deck ({} of {}).", l.got.len() + 1, order.len()).into());
+        let skipped = l.got.iter().filter(|g| g.is_none()).count();
+        let text = if !l.done {
+            format!("Press the highlighted button on your deck ({} of {}).", l.got.len() + 1, order.len())
+        } else if skipped == 0 {
+            "All buttons learned. Write it to the board to keep it.".to_string()
+        } else {
+            format!("Finished, with {skipped} skipped. {}", if l.probe.is_some() { "Skipped buttons are left out." } else { "Skipped buttons keep a free place." })
+        };
+        b.set_learn_text(text.into());
+        b.set_learn_done(l.done);
         b.set_learn_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+    }
+
+    fn learn_note(&self, text: &str) {
+        self.ui().global::<Backend>().set_learn_note(text.into());
     }
 
     /// A press while learning. True when it was taken for that.
     fn learn_press(&self, dev: &str, input: usize) -> bool {
-        let done = {
+        let note = {
             let mut st = self.st.borrow_mut();
-            let Some(l) = st.learn.as_mut().filter(|l| l.dev == dev) else { return false };
+            let Some(l) = st.learn.as_mut().filter(|l| l.dev == dev && !l.done) else { return false };
             let limit = l.probe.as_ref().map_or(l.places.len(), Vec::len);
-            if input >= limit || l.got.contains(&input) {
-                return true;
+            if input >= limit {
+                "That is not one of the buttons being learned.".to_string()
+            } else if let Some(n) = l.got.iter().position(|g| *g == Some(input)) {
+                format!("That one is already number {}.", n + 1)
+            } else {
+                l.got.push(Some(input));
+                String::new()
             }
-            l.got.push(input);
-            if l.got.len() == l.places.len() { st.learn.take() } else { None }
         };
-        match done {
-            Some(l) => self.learn_finish(l),
-            None => self.learn_show(),
-        }
+        self.learn_note(&note);
+        self.learn_advance();
         true
     }
 
-    fn learn_finish(&self, l: Learn) {
-        self.ui().global::<Backend>().set_learn_open(false);
-        let mut order = l.places.clone();
-        order.sort();
-        self.wiz_form(|f, _| match &l.probe {
-            Some(pins) => {
-                let found: Vec<u8> = l.got.iter().map(|&i| pins[i]).collect();
-                f.set_learned_pins(&found, &order);
+    fn learn_skip(&self) {
+        if let Some(l) = self.st.borrow_mut().learn.as_mut().filter(|l| !l.done) {
+            l.got.push(None);
+        }
+        self.learn_note("");
+        self.learn_advance();
+    }
+
+    fn learn_undo(&self) {
+        if let Some(l) = self.st.borrow_mut().learn.as_mut() {
+            l.got.pop();
+            l.done = false;
+        }
+        self.learn_note("");
+        self.learn_show();
+    }
+
+    /// Once every place is answered, puts the result in the form. Nothing is written here: this runs from the
+    /// message timer, where a dialog box must not be opened.
+    fn learn_advance(&self) {
+        let result = {
+            let mut st = self.st.borrow_mut();
+            let Some(l) = st.learn.as_mut() else { return };
+            if !l.done && l.got.len() >= l.places.len() {
+                l.done = true;
+                let mut order = l.places.clone();
+                order.sort();
+                Some((order, l.got.clone(), l.probe.clone()))
+            } else {
+                None
             }
-            None => {
-                let mut layout = l.places.clone();
-                for (n, &key) in l.got.iter().enumerate() {
-                    layout[key] = order[n];
+        };
+        if let Some((order, got, probe)) = result {
+            self.wiz_form(|f, _| match &probe {
+                Some(pins) => {
+                    let (found, places) = learn::found_pins(&order, &got, pins);
+                    f.set_learned_pins(&found, &places);
                 }
-                f.layout = layout;
-            }
-        });
-        self.wiz_show();
-        self.toast("All buttons learned. Write it to the board to keep it.");
-        self.wiz_write();
+                None => f.layout = learn::mapped_layout(&order, &got),
+            });
+            self.wiz_show();
+        }
+        self.learn_show();
+    }
+
+    /// The "Write to board" button of the learning window.
+    fn learn_write(&self) {
+        if self.wiz_write() {
+            self.st.borrow_mut().learn = None;
+            self.ui().global::<Backend>().set_learn_open(false);
+        }
     }
 
     fn learn_cancel(&self) {
-        let probed = self.st.borrow_mut().learn.take().is_some_and(|l| l.probe.is_some());
+        let learn = self.st.borrow_mut().learn.take();
         self.ui().global::<Backend>().set_learn_open(false);
-        if probed {
-            self.toast("The board still has the temporary setup: write your setup to restore it.");
+        if let Some(l) = learn.filter(|l| l.probe.is_some()) {
+            let _ = self.cmd.send(Cmd::WriteDescriptor { dev: l.dev, desc: l.original });
+            self.toast("Putting the board's own setup back...");
         }
     }
 
@@ -3218,13 +3278,16 @@ impl App {
         Some((d.id.clone(), st.cfg.display_name(&d.id, &d.caps.name), desc))
     }
 
-    fn wiz_write(&self) {
+    /// Asks, then writes the setup to the board. True when it was sent.
+    fn wiz_write(&self) -> bool {
         let Some((dev, name, desc)) = self.wiz_write_plan() else {
-            return self.toast("Connect a board with OpenDesk firmware and the same chip to write this to.");
+            self.toast("Connect a board with OpenDesk firmware and the same chip to write this to.");
+            return false;
         };
         let old = self.st.borrow().devs.iter().any(|d| d.id == dev && d.caps.groups == 0 && d.caps.chip_kind().is_some_and(|c| desc.needs_groups_firmware(c)));
         if old {
-            return self.toast("This setup needs firmware 2.3. Choose Update firmware on the Devices page first.");
+            self.toast("This setup needs firmware 2.3. Choose Update firmware on the Devices page first.");
+            return false;
         }
         let answer = rfd::MessageDialog::new()
             .set_title("Write to device")
@@ -3236,7 +3299,9 @@ impl App {
         if answer == rfd::MessageDialogResult::Yes {
             let _ = self.cmd.send(Cmd::WriteDescriptor { dev, desc });
             self.toast("Writing...");
+            return true;
         }
+        false
     }
 
     fn wiz_factory(&self) {
@@ -4013,6 +4078,12 @@ fn main() {
         let a = app.clone();
         b.on_learn_cancel(move || a.learn_cancel());
         let a = app.clone();
+        b.on_learn_skip(move || a.learn_skip());
+        let a = app.clone();
+        b.on_learn_undo(move || a.learn_undo());
+        let a = app.clone();
+        b.on_learn_write(move || a.learn_write());
+        let a = app.clone();
         b.on_print_cycle(move |i| a.print_cycle(i));
         let a = app.clone();
         b.on_print_make(move |w, h, g, colour, all| a.print_make(&w, &h, &g, colour, all));
@@ -4083,7 +4154,9 @@ fn main() {
         let a = app.clone();
         b.on_wiz_choice(move |k, v| a.wiz_choice(&k, v));
         let a = app.clone();
-        b.on_wiz_write(move || a.wiz_write());
+        b.on_wiz_write(move || {
+            a.wiz_write();
+        });
         let a = app.clone();
         b.on_wiz_revert(move || a.wiz_revert());
         let a = app.clone();
@@ -4230,6 +4303,20 @@ fn main() {
             }
         });
     }
+    // `--demo-learn 14` opens the press-each-button window and presses that many keys (screenshots and checks).
+    if let Some(n) = args.iter().position(|a| a == "--demo-learn").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()) {
+        let a = app.clone();
+        Timer::single_shot(Duration::from_millis(1500), move || {
+            let Some(desc) = a.st.borrow().dev().map(|d| d.desc.clone()) else { return };
+            a.st.borrow_mut().learn = Some(Learn { dev: "DEMO".into(), probe: None, places: desc.positions(), got: Vec::new(), original: desc, done: false });
+            a.ui().global::<Backend>().set_learn_open(true);
+            a.learn_show();
+            for key in 0..n {
+                a.learn_press("DEMO", key);
+            }
+            a.learn_press("DEMO", 0);
+        });
+    }
     if args.iter().any(|a| a == "--demo-quick") {
         let a = app.clone();
         Timer::single_shot(Duration::from_millis(1500), move || {
@@ -4288,5 +4375,9 @@ fn main() {
         ui.show().expect("show");
     }
     slint::run_event_loop_until_quit().expect("event loop");
+    if app.st.borrow().learn.as_ref().is_some_and(|l| l.probe.is_some()) {
+        app.learn_cancel();
+        std::thread::sleep(Duration::from_millis(800));
+    }
     drop(instance);
 }

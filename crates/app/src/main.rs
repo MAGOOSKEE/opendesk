@@ -606,6 +606,7 @@ impl App {
                     format!("{} v1 firmware", d.port)
                 }
                 .into(),
+                render: 0,
                 selected: i == st.cur,
             })
             .collect();
@@ -1383,7 +1384,7 @@ impl App {
         let decks: Vec<DeviceInfo> = st
             .devs
             .iter()
-            .map(|d| DeviceInfo { name: st.cfg.display_name(&d.id, &d.caps.name).into(), detail: d.port.as_str().into(), selected: Some(&d.id) == st.test_dev.as_ref() })
+            .map(|d| DeviceInfo { name: st.cfg.display_name(&d.id, &d.caps.name).into(), detail: d.port.as_str().into(), selected: Some(&d.id) == st.test_dev.as_ref(), render: 0 })
             .collect();
         show_rows(b.get_test_decks(), decks, |model| b.set_test_decks(model));
         b.set_test_mutes(st.test_dev().is_some_and(|d| d.caps.mute));
@@ -2001,6 +2002,7 @@ impl App {
                     knobs: ModelRc::from(Rc::new(VecModel::from((0..d.desc.encoders.len()).map(|e| knob_angle(d.turned.get(e).copied().unwrap_or(0))).collect::<Vec<f32>>()))),
                     sliders: ModelRc::from(Rc::new(VecModel::from(d.sliders.iter().map(|v| *v as f32 / 1023.0).collect::<Vec<f32>>()))),
                     screen: d.desc.screen.is_some(),
+                    render: prefab::render_for(d.caps.model, d.caps.chip_kind()) as i32,
                 }
             })
             .collect();
@@ -3552,6 +3554,7 @@ impl App {
                     name: st.cfg.display_name(&d.id, &d.caps.name).into(),
                     detail: d.port.as_str().into(),
                     selected: i == st.wiz_sel,
+                    render: prefab::render_for(d.caps.model, d.caps.chip_kind()) as i32,
                 })
                 .collect();
             entries.extend(st.designs.iter().enumerate().map(|(i, d)| {
@@ -3561,7 +3564,7 @@ impl App {
                     .map(|f| f.name.clone())
                     .or_else(|| st.cfg.designs.iter().find(|(id, _, _)| *id == d.id).and_then(|(_, _, bytes)| Desc::from_bytes(bytes).ok()).map(|x| x.name))
                     .unwrap_or_else(|| "Design".into());
-                DeviceInfo { name: format!("{name} (draft)").into(), detail: d.chip.name().into(), selected: st.devs.len() + i == st.wiz_sel }
+                DeviceInfo { name: format!("{name} (draft)").into(), detail: d.chip.name().into(), selected: st.devs.len() + i == st.wiz_sel, render: draft_render(&st, d) }
             }));
             b.set_wiz_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
         }
@@ -3857,11 +3860,11 @@ impl App {
             .devs
             .iter()
             .enumerate()
-            .map(|(i, d)| DeviceInfo { name: st.cfg.display_name(&d.id, &d.caps.name).into(), detail: d.port.as_str().into(), selected: i == st.wiz_sel })
+            .map(|(i, d)| DeviceInfo { name: st.cfg.display_name(&d.id, &d.caps.name).into(), detail: d.port.as_str().into(), selected: i == st.wiz_sel, render: prefab::render_for(d.caps.model, d.caps.chip_kind()) as i32 })
             .collect();
         entries.extend(st.designs.iter().enumerate().map(|(i, d)| {
             let name = st.forms.get(&d.id).map(|f| f.name.clone()).unwrap_or_else(|| "Design".into());
-            DeviceInfo { name: format!("{name} (draft)").into(), detail: d.chip.name().into(), selected: st.devs.len() + i == st.wiz_sel }
+            DeviceInfo { name: format!("{name} (draft)").into(), detail: d.chip.name().into(), selected: st.devs.len() + i == st.wiz_sel, render: draft_render(&st, d) }
         }));
         b.set_wiz_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
     }
@@ -4482,6 +4485,12 @@ const WELCOMES: [&str; 10] = [
 /// Where the mark on a drawn knob points, in degrees from the top. Most encoders click 20 times a turn.
 fn knob_angle(turned: i32) -> f32 {
     (turned.rem_euclid(20) * 18) as f32
+}
+
+/// The picture for a design that is not on a board yet.
+fn draft_render(st: &State, d: &Design) -> i32 {
+    let tag = st.forms.get(&d.id).map(|f| f.model).unwrap_or_else(|| st.cfg.designs.iter().find(|(id, _, _)| *id == d.id).and_then(|(_, _, bytes)| Desc::from_bytes(bytes).ok()).and_then(|x| x.model));
+    prefab::render_for(tag, Some(d.chip)) as i32
 }
 
 /// The half second a flashing mark is lit in.
@@ -5117,6 +5126,11 @@ fn main() {
     if args.iter().any(|a| a == "--demo") {
         #[allow(unused_mut)]
         let mut found = demo_deck(&mut app.st.borrow_mut().cfg);
+        // `--demo-is N` makes the demo deck say it is model range N (0 Classic to 4 Nano); `--demo-custom` adds to it.
+        if let Some(range) = args.iter().position(|a| a == "--demo-is").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u8>().ok()) {
+            found.caps.chip = "rp2040".into();
+            found.caps.model = Some(opendesk_device::descriptor::ModelTag { range, custom: args.iter().any(|a| a == "--demo-custom") });
+        }
         // `--demo-mix` makes it a deck of sliders only, with no keys or knobs.
         if args.iter().any(|a| a == "--demo-mix") {
             found.caps.keys = 0;

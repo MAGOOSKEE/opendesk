@@ -55,6 +55,19 @@ pub fn model(range: u8, chip: Chip) -> Option<&'static Prefab> {
     PREFABS.iter().find(|p| p.range == range as usize && p.chip == chip)
 }
 
+/// The question mark shown for a board that is not a known model (see `Art.renders` in main.slint).
+pub const UNKNOWN_RENDER: usize = 9;
+
+/// The model a board or design is, when it says so and has nothing of its own added.
+pub fn known(tag: Option<ModelTag>, chip: Option<Chip>) -> Option<&'static Prefab> {
+    model(tag.filter(|t| !t.custom)?.range, chip?)
+}
+
+/// Which picture stands for it.
+pub fn render_for(tag: Option<ModelTag>, chip: Option<Chip>) -> usize {
+    known(tag, chip).map_or(UNKNOWN_RENDER, |p| p.render)
+}
+
 /// Marks a tagged setup Custom when it has more controls than its model, and as the model again when it does not.
 pub fn retag(d: &mut Descriptor, chip: Chip) {
     let Some(tag) = d.model else { return };
@@ -425,6 +438,16 @@ mod tests {
         d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5, flip: false });
         retag(&mut d, p.chip);
         assert!(d.model.unwrap().custom, "a screen a Mix does not have");
+    }
+
+    #[test]
+    fn only_a_model_as_it_comes_gets_its_own_picture() {
+        let tag = ModelTag { range: 4, custom: false };
+        assert_eq!(render_for(Some(tag), Some(Chip::Pico)), 8);
+        assert_eq!(render_for(Some(tag), Some(Chip::ProMicro)), 7);
+        assert_eq!(render_for(Some(ModelTag { custom: true, ..tag }), Some(Chip::Pico)), UNKNOWN_RENDER);
+        assert_eq!(render_for(None, Some(Chip::Pico)), UNKNOWN_RENDER);
+        assert!(known(Some(tag), None).is_none());
     }
 
     #[test]

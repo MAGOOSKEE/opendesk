@@ -64,6 +64,8 @@ export struct DeviceInfo {
     name: string,
     detail: string,
     selected: bool,
+    // Which of Art.renders stands for it.
+    render: int,
 }
 
 export struct PageInfo {
@@ -231,6 +233,7 @@ export struct DeckArt {
     knobs: [float],
     sliders: [float],
     screen: bool,
+    render: int,
 }
 
 export global Backend {
@@ -981,109 +984,127 @@ component Tile inherits Rectangle {
     }
 }
 
+// The models' renders, all to one scale; the last is for a board that is not a known model.
+global Art {
+    out property <[image]> renders: [
+        @image-url("../../../assets/renders/classic.png"),
+        @image-url("../../../assets/renders/live-m.png"),
+        @image-url("../../../assets/renders/live-p.png"),
+        @image-url("../../../assets/renders/live-m-lite.png"),
+        @image-url("../../../assets/renders/live-p-lite.png"),
+        @image-url("../../../assets/renders/mix-m.png"),
+        @image-url("../../../assets/renders/mix-p.png"),
+        @image-url("../../../assets/renders/nano-m.png"),
+        @image-url("../../../assets/renders/nano-p.png"),
+        @image-url("../../../assets/renders/unknown.png"),
+    ];
+}
+
 // A picture of a connected deck, drawn from what it has.
 component DeckPicture inherits Rectangle {
     in property <DeckArt> deck;
     in property <length> cell: 44px;
+    // Shrinks everything but the keys, whose size is `cell`.
+    in property <float> shrink: 1.0;
     private property <int> columns: max(root.deck.cols, 1);
     private property <int> key-rows: root.deck.keys.length == 0 ? 0 : max(root.deck.rows, 1);
-    private property <length> face: max(root.columns * root.cell, root.deck.encoders * 56px, root.cell * 4.5, root.deck.screen ? 170px : 0px);
-    private property <length> screen-h: !root.deck.screen ? 0px : (root.key-rows == 0 ? 110px : 78px);
-    private property <length> knob-h: root.deck.encoders > 0 ? 56px : 0px;
-    private property <length> side: root.deck.sliders.length * 30px;
+    private property <length> face: max(root.columns * root.cell, root.deck.encoders * (56px * root.shrink), root.cell * 4.5, root.deck.screen ? (170px * root.shrink) : (0px * root.shrink));
+    private property <length> screen-h: !root.deck.screen ? (0px * root.shrink) : (root.key-rows == 0 ? (110px * root.shrink) : (78px * root.shrink));
+    private property <length> knob-h: root.deck.encoders > 0 ? (56px * root.shrink) : (0px * root.shrink);
+    private property <length> side: root.deck.sliders.length * (30px * root.shrink);
 
-    width: root.face + root.side + 32px;
-    height: max(root.screen-h + root.knob-h + root.key-rows * root.cell + 32px, 140px);
+    width: root.face + root.side + (32px * root.shrink);
+    height: max(root.screen-h + root.knob-h + root.key-rows * root.cell + (32px * root.shrink), (140px * root.shrink));
     background: #1d1f22;
-    border-radius: 12px;
-    border-width: 2px;
+    border-radius: (12px * root.shrink);
+    border-width: (2px * root.shrink);
     border-color: #33363b;
 
     for n in 4: Rectangle {
-        x: Math.mod(n, 2) == 0 ? 5px : root.width - 12px;
-        y: n < 2 ? 5px : root.height - 12px;
-        width: 7px;
-        height: 7px;
-        border-radius: 3.5px;
+        x: Math.mod(n, 2) == 0 ? (5px * root.shrink) : root.width - (12px * root.shrink);
+        y: n < 2 ? (5px * root.shrink) : root.height - (12px * root.shrink);
+        width: (7px * root.shrink);
+        height: (7px * root.shrink);
+        border-radius: (3.5px * root.shrink);
         background: #54585f;
-        Rectangle { x: 1px; y: 3px; width: 5px; height: 1px; background: #1d1f22; }
+        Rectangle { x: (1px * root.shrink); y: (3px * root.shrink); width: (5px * root.shrink); height: (1px * root.shrink); background: #1d1f22; }
     }
 
     if root.deck.screen: Rectangle {
-        x: 16px;
-        y: 16px;
+        x: (16px * root.shrink);
+        y: (16px * root.shrink);
         width: root.face;
-        height: root.screen-h - 8px;
-        border-radius: 6px;
+        height: root.screen-h - (8px * root.shrink);
+        border-radius: (6px * root.shrink);
         background: #04070c;
-        border-width: 1px;
+        border-width: (1px * root.shrink);
         border-color: #2a2e36;
         Text {
             visible: !root.deck.has-picture;
             text: "OpenDesk";
             color: #7fd4ff;
             font-family: "Consolas";
-            font-size: 14px;
+            font-size: (14px * root.shrink);
             horizontal-alignment: center;
             vertical-alignment: center;
         }
         if root.deck.has-picture: Image {
-            x: 3px;
-            y: 3px;
-            width: parent.width - 6px;
-            height: parent.height - 6px;
+            x: (3px * root.shrink);
+            y: (3px * root.shrink);
+            width: parent.width - (6px * root.shrink);
+            height: parent.height - (6px * root.shrink);
             source: root.deck.picture;
             image-fit: contain;
             // Blocky when enlarged, smoothed when it has to shrink.
-            image-rendering: self.height > 64px ? ImageRendering.pixelated : ImageRendering.smooth;
+            image-rendering: self.height > (64px * root.shrink) ? ImageRendering.pixelated : ImageRendering.smooth;
         }
     }
 
     for n in root.deck.encoders: Rectangle {
-        x: 16px + n * (root.face / max(root.deck.encoders, 1)) + (root.face / max(root.deck.encoders, 1) - self.width) / 2;
-        y: 16px + root.screen-h + 4px;
-        width: 44px;
-        height: 44px;
-        border-radius: 22px;
+        x: (16px * root.shrink) + n * (root.face / max(root.deck.encoders, 1)) + (root.face / max(root.deck.encoders, 1) - self.width) / 2;
+        y: (16px * root.shrink) + root.screen-h + (4px * root.shrink);
+        width: (44px * root.shrink);
+        height: (44px * root.shrink);
+        border-radius: (22px * root.shrink);
         background: #101113;
         // Knurling around the edge
         for t in 16: Rectangle {
-            x: 20.5px + 19px * Math.cos(t * 22.5deg);
-            y: 20.5px + 19px * Math.sin(t * 22.5deg);
-            width: 3px;
-            height: 3px;
-            border-radius: 1.5px;
+            x: (20.5px * root.shrink) + (19px * root.shrink) * Math.cos(t * 22.5deg);
+            y: (20.5px * root.shrink) + (19px * root.shrink) * Math.sin(t * 22.5deg);
+            width: (3px * root.shrink);
+            height: (3px * root.shrink);
+            border-radius: (1.5px * root.shrink);
             background: #5b6068;
         }
         Rectangle {
-            x: 8px;
-            y: 8px;
-            width: 28px;
-            height: 28px;
-            border-radius: 14px;
+            x: (8px * root.shrink);
+            y: (8px * root.shrink);
+            width: (28px * root.shrink);
+            height: (28px * root.shrink);
+            border-radius: (14px * root.shrink);
             background: #3b3f45;
         }
         // The mark on the knob goes round as the real one is turned.
         for turn in [n < root.deck.knobs.length ? root.deck.knobs[n] : 0]: Rectangle {
-            x: 22px + 10px * Math.sin(turn * 1deg) - self.width / 2;
-            y: 22px - 10px * Math.cos(turn * 1deg) - self.height / 2;
-            width: 6px;
-            height: 6px;
-            border-radius: 3px;
+            x: (22px * root.shrink) + (10px * root.shrink) * Math.sin(turn * 1deg) - self.width / 2;
+            y: (22px * root.shrink) - (10px * root.shrink) * Math.cos(turn * 1deg) - self.height / 2;
+            width: (6px * root.shrink);
+            height: (6px * root.shrink);
+            border-radius: (3px * root.shrink);
             background: #e6e8ec;
         }
     }
 
     for k[i] in root.deck.keys: Rectangle {
-        x: 16px + (root.face - root.columns * root.cell) / 2 + k.col * root.cell + 3px;
-        y: 16px + root.screen-h + root.knob-h + k.row * root.cell + 3px;
-        width: root.cell - 6px;
-        height: root.cell - 6px;
-        border-radius: 5px;
+        x: (16px * root.shrink) + (root.face - root.columns * root.cell) / 2 + k.col * root.cell + (3px * root.shrink);
+        y: (16px * root.shrink) + root.screen-h + root.knob-h + k.row * root.cell + (3px * root.shrink);
+        width: root.cell - (6px * root.shrink);
+        height: root.cell - (6px * root.shrink);
+        border-radius: (5px * root.shrink);
         background: k.pressed ? Theme.accent : (k.icon-has-bg ? k.icon-bg : #2a2c30);
-        border-width: 1px;
+        border-width: (1px * root.shrink);
         border-color: #43474d;
-        drop-shadow-offset-y: 3px;
+        drop-shadow-offset-y: (3px * root.shrink);
         drop-shadow-color: #050506;
         if k.has-icon: Image {
             x: (parent.width - self.width) / 2;
@@ -1097,32 +1118,66 @@ component DeckPicture inherits Rectangle {
         if !k.has-icon: Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: 12px;
-            height: 3px;
-            border-radius: 1px;
+            width: (12px * root.shrink);
+            height: (3px * root.shrink);
+            border-radius: (1px * root.shrink);
             background: Theme.kind-color(k.kind);
         }
     }
 
     for v[s] in root.deck.sliders: Rectangle {
-        x: 16px + root.face + s * 30px + 12px;
-        y: 16px;
-        width: 14px;
-        height: parent.height - 32px;
+        x: (16px * root.shrink) + root.face + s * (30px * root.shrink) + (12px * root.shrink);
+        y: (16px * root.shrink);
+        width: (14px * root.shrink);
+        height: parent.height - (32px * root.shrink);
         Rectangle {
-            x: 5px;
-            width: 4px;
+            x: (5px * root.shrink);
+            width: (4px * root.shrink);
             height: parent.height;
-            border-radius: 2px;
+            border-radius: (2px * root.shrink);
             background: #0b0c0e;
         }
         Rectangle {
-            x: 0px;
+            x: (0px * root.shrink);
             y: (1 - v) * (parent.height - self.height);
-            width: 14px;
-            height: 22px;
-            border-radius: 4px;
+            width: (14px * root.shrink);
+            height: (22px * root.shrink);
+            border-radius: (4px * root.shrink);
             background: #c9ced8;
+        }
+    }
+}
+
+// A deck's tile: its render, fading to the live drawing of what it is doing while the pointer is on it.
+component DeckTile inherits Rectangle {
+    in property <int> render;
+    in property <DeckArt> deck;
+    in property <bool> live;
+    in property <bool> hovered;
+    in property <float> art-scale: 0.8;
+    in property <float> live-shrink: 1.0;
+    in property <length> key: 34px;
+    property <bool> show-live: root.live && root.hovered;
+    clip: true;
+    Image {
+        property <image> picture: Art.renders[root.render];
+        source: self.picture;
+        width: self.picture.width * 1px * root.art-scale;
+        height: self.picture.height * 1px * root.art-scale;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        opacity: root.show-live ? 0 : 1;
+        animate opacity { duration: 220ms; }
+    }
+    if root.live: Rectangle {
+        opacity: root.show-live ? 1 : 0;
+        animate opacity { duration: 220ms; }
+        DeckPicture {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            shrink: root.live-shrink;
+            cell: root.key;
+            deck: root.deck;
         }
     }
 }
@@ -1709,20 +1764,18 @@ export component MainWindow inherits Window {
                             Card {
                                 border-color: open-deck.has-hover ? Theme.accent : Theme.rule;
                             }
-                            Rectangle {
+                            DeckTile {
                                 x: 8px;
                                 y: 8px;
                                 width: 264px;
                                 height: 236px;
-                                clip: true;
-                                DeckPicture {
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    // Small enough for the whole deck to fit the tile.
-                                    // Room left for the keys once the screen and knobs have theirs.
-                                    cell: d.keys.length == 0 ? 34px : max(14px, min(34px, 170px / max(d.cols, 1), ((d.screen ? 204px - 78px : 168px) - (d.encoders > 0 ? 56px : 0px)) / max(d.rows, 1)));
-                                    deck: d;
-                                }
+                                render: d.render;
+                                deck: d;
+                                live: true;
+                                hovered: open-deck.has-hover;
+                                // Small enough for the whole deck to fit the tile.
+                                // Room left for the keys once the screen and knobs have theirs.
+                                key: d.keys.length == 0 ? 34px : max(14px, min(34px, 170px / max(d.cols, 1), ((d.screen ? 204px - 78px : 168px) - (d.encoders > 0 ? 56px : 0px)) / max(d.rows, 1)));
                             }
                             Text { x: 14px; y: 252px; width: parent.width - 28px; text: d.name; color: Theme.text; font-size: 14px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
                             Text { x: 14px; y: 276px; width: parent.width - 28px; text: d.detail; color: Theme.dim; font-size: 11px; horizontal-alignment: center; overflow: elide; }
@@ -2664,19 +2717,50 @@ export component MainWindow inherits Window {
             width: parent.width;
             height: parent.height;
 
-            // Connected decks and drafts, plus buttons to create a new device
+            // Connected decks and drafts, as tiles
+            Flickable {
+                x: 0px;
+                y: 66px;
+                width: parent.width;
+                height: 140px;
+                content-width: max(self.width, Backend.wiz-entries.length * 158px);
+                for d[i] in Backend.wiz-entries: Rectangle {
+                    x: i * 158px;
+                    y: 0px;
+                    width: 150px;
+                    height: 136px;
+                    border-radius: 10px;
+                    border-width: d.selected ? 2px : 1px;
+                    border-color: d.selected ? Theme.accent : (tile-touch.has-hover ? Theme.dim : Theme.rule);
+                    background: Theme.card;
+                    DeckTile {
+                        property <DeckArt> none;
+                        x: 4px;
+                        y: 4px;
+                        width: parent.width - 8px;
+                        height: 104px;
+                        render: d.render;
+                        live: i < Backend.decks.length;
+                        deck: i < Backend.decks.length ? Backend.decks[i] : none;
+                        hovered: tile-touch.has-hover;
+                        art-scale: 0.37;
+                        live-shrink: 0.36;
+                        key: i < Backend.decks.length ? min(15px, 84px / max(Backend.decks[i].cols, 1), 52px / max(Backend.decks[i].rows, 1)) : 12px;
+                    }
+                    Text { x: 6px; y: 112px; width: parent.width - 12px; text: d.name; color: Theme.text; font-size: 12px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                    tile-touch := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { Backend.wiz-select(i); }
+                    }
+                }
+            }
+
             HorizontalLayout {
                 x: 0px;
-                y: 70px;
+                y: 214px;
                 height: 34px;
                 spacing: 6px;
                 alignment: start;
-                for d[i] in Backend.wiz-entries: Chip {
-                    text: d.name;
-                    active: d.selected;
-                    clicked => { Backend.wiz-select(i); }
-                }
-                Rectangle { width: 10px; }
                 Chip { text: "+ New Pro Micro deck"; tone: Theme.ok; clicked => { Backend.wiz-new(0); } }
                 Chip { text: "+ New Pico deck"; tone: Theme.ok; clicked => { Backend.wiz-new(1); } }
                 Chip { text: "Guided setup"; active: true; clicked => { Backend.device-step = 1; } }
@@ -2687,7 +2771,7 @@ export component MainWindow inherits Window {
 
             HorizontalLayout {
                 x: 0px;
-                y: 112px;
+                y: 254px;
                 height: 34px;
                 spacing: 6px;
                 alignment: start;
@@ -2697,7 +2781,7 @@ export component MainWindow inherits Window {
 
             if !Backend.wiz-available: Card {
                 x: 0px;
-                y: 158px;
+                y: 298px;
                 width: min(parent.width, 600px);
                 height: 260px;
                 VerticalLayout {
@@ -2716,7 +2800,7 @@ export component MainWindow inherits Window {
 
             if Backend.wiz-available && devices-page.tab == 0: ScrollView {
                 x: 0px;
-                y: 158px;
+                y: 298px;
                 width: 540px + 16px;
                 height: parent.height - self.y;
                 content-width: 540px;
@@ -2844,7 +2928,7 @@ export component MainWindow inherits Window {
 
             if Backend.wiz-available && devices-page.tab == 0: Card {
                 x: 540px + 16px + 24px;
-                y: 158px;
+                y: 298px;
                 width: parent.width - self.x;
                 height: parent.height - self.y;
                 ScrollView {
@@ -2941,7 +3025,7 @@ export component MainWindow inherits Window {
 
             if Backend.wiz-available && devices-page.tab == 1: ScrollView {
                 x: 0px;
-                y: 158px;
+                y: 298px;
                 width: min(parent.width - 340px, 480px) + 16px;
                 height: parent.height - self.y;
                 content-width: min(parent.width - 340px, 480px);
@@ -3025,7 +3109,7 @@ export component MainWindow inherits Window {
 
             if Backend.wiz-available && devices-page.tab == 1: Card {
                 x: min(parent.width - 340px, 480px) + 16px + 24px;
-                y: 158px;
+                y: 298px;
                 width: parent.width - self.x;
                 height: parent.height - self.y;
                 if !Backend.sp-available: Text {
@@ -3954,17 +4038,6 @@ export component MainWindow inherits Window {
 
     // ---- Learning which button is which ----
     if Backend.style-open: Modal {
-        property <[image]> renders: [
-            @image-url("../../../assets/renders/classic.png"),
-            @image-url("../../../assets/renders/live-m.png"),
-            @image-url("../../../assets/renders/live-p.png"),
-            @image-url("../../../assets/renders/live-m-lite.png"),
-            @image-url("../../../assets/renders/live-p-lite.png"),
-            @image-url("../../../assets/renders/mix-m.png"),
-            @image-url("../../../assets/renders/mix-p.png"),
-            @image-url("../../../assets/renders/nano-m.png"),
-            @image-url("../../../assets/renders/nano-p.png"),
-        ];
         width: parent.width;
         height: parent.height;
         // Each page asks or says its own thing.
@@ -3991,7 +4064,7 @@ export component MainWindow inherits Window {
                 border-radius: 10px;
                 background: range-pick.has-hover ? Theme.field : #1b1e24;
                 Image {
-                    property <image> picture: renders[r.render];
+                    property <image> picture: Art.renders[r.render];
                     source: self.picture;
                     width: self.picture.width * 0.6px;
                     height: self.picture.height * 0.6px;
@@ -4021,7 +4094,7 @@ export component MainWindow inherits Window {
                 border-radius: 10px;
                 background: model-pick.has-hover && m.ok ? Theme.field : #1b1e24;
                 Image {
-                    property <image> picture: renders[m.render];
+                    property <image> picture: Art.renders[m.render];
                     source: self.picture;
                     width: self.picture.width * 1px;
                     height: self.picture.height * 1px;
@@ -4063,7 +4136,7 @@ export component MainWindow inherits Window {
             height: parent.height;
             Text { x: 0px; y: 0px; width: 672px; text: Backend.style-text; color: Backend.style-stage == 4 ? Theme.warn : Theme.text; font-size: 15px; wrap: word-wrap; }
             Image {
-                property <image> picture: renders[Backend.style-render];
+                property <image> picture: Art.renders[Backend.style-render];
                 source: self.picture;
                 width: self.picture.width * 1px;
                 height: self.picture.height * 1px;

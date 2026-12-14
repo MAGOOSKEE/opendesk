@@ -48,10 +48,10 @@ macOS and Linux builds come from CI and are **untested on real hardware**.
 
 ## Build the deck
 
-The easy way: wire the board, plug it in and choose **Devices > Update firmware** in OpenDesk (or **Install on a new
-board** after double-tapping a Pro Micro's reset button or holding BOOTSEL on a Pico). The firmware is bundled; see
-[`firmware/bin`](firmware/bin/README.md). Then describe the keys, encoders, sliders, lights, screen and buzzer on the
-Devices page and write it to the board.
+The easy way: wire the board and choose **Devices > Create New +** in OpenDesk. A brand new board gets the firmware
+there: double-tap a Pro Micro's reset button, or hold BOOTSEL while plugging in a Pico, first. The firmware is bundled;
+see [`firmware/bin`](firmware/bin/README.md). Pick a model, or Custom to describe the keys, encoders, sliders, lights,
+screen and buzzer yourself.
 
 By hand, the original 15-key Pro Micro firmware: each key wired between a pin and GND, pin order in
 [`firmware/deck/deck.ino`](firmware/deck/deck.ino) (`PINS`).
@@ -103,7 +103,7 @@ Each comes as an M (Pro Micro) and a P (Raspberry Pi Pico).
 | Mix | 4 sliders | 3 sliders |
 | Nano | 6 MX keys | 6 MX keys |
 
-They have no fixed pinout. Under Devices, **Models**, choose yours, then press, turn and move each control and
+They have no fixed pinout. Under Devices, **Create New +**, choose yours, then press, turn and move each control and
 OpenDesk learns the wiring. It installs a small setup firmware for this and puts the normal one back afterwards.
 
 ## Plugins

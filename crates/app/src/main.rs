@@ -201,6 +201,10 @@ struct State {
     cap_sizes: HashMap<usize, (u8, u8)>,
     learn: Option<Learn>,
     style: Option<Style>,
+    /// The board to open the test on when it next connects.
+    test_after: Option<String>,
+    /// A new board being given firmware, to be taken through the guided setup.
+    pending_guided: Option<Chip>,
     /// Boards running the setup firmware. They are not decks and are not listed with them.
     setup_boards: Vec<(String, Chip)>,
     /// What the plugins folder held when last read: a plugin, or the folder's name and why it could not be read.
@@ -754,6 +758,8 @@ impl App {
                         RangeRow { name: r.name.into(), detail: r.detail.into(), render: render as i32 }
                     })
                     .collect();
+                let mut ranges = ranges;
+                ranges.push(RangeRow { name: "Custom".into(), detail: "Anything you wire yourself".into(), render: prefab::UNKNOWN_RENDER as i32 });
                 b.set_style_ranges(ModelRc::from(Rc::new(VecModel::from(ranges))));
             }
             b.set_style_open(true);
@@ -761,33 +767,102 @@ impl App {
         self.style_refresh();
     }
 
-    /// Shows the two models of a range, and which of them the connected board can become.
+    /// The chip of a board waiting in its bootloader, so never used with OpenDesk or being repaired.
+    fn waiting_board() -> Option<Chip> {
+        if flasher::busy() {
+            None
+        } else {
+            flasher::waiting_board()
+        }
+    }
+
+    /// Shows the two models of a range (the one past the last is Custom), and what can be done with each now.
     fn style_pick_range(&self, range: i32) {
         let st = self.st.borrow();
         let ui = self.ui();
         let b = ui.global::<Backend>();
         let board = Self::style_board(&st);
-        let models: Vec<ModelRow> = prefab::PREFABS
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.range as i32 == range)
-            .map(|(i, p)| {
-                let ok = board.as_ref().is_some_and(|(_, chip, _)| *chip == p.chip);
-                let need = if p.chip == Chip::ProMicro { "Plug in a Pro Micro to set this one up." } else { "Plug in a Pico to set this one up." };
-                ModelRow { index: i as i32, name: p.name.into(), detail: p.detail.into(), note: if ok { "Set up on the connected board" } else { need }.into(), render: p.render as i32, ok }
-            })
-            .collect();
+        let waiting = Self::waiting_board();
+        let note = |chip: Chip, custom: bool| -> (String, bool) {
+            if waiting == Some(chip) {
+                ("A new board is waiting. Set it up.".to_string(), true)
+            } else if board.as_ref().is_some_and(|(_, c, _)| *c == chip) {
+                ("Set up on the connected board".to_string(), true)
+            } else {
+                let how = if chip == Chip::ProMicro { "Plug in a Pro Micro. A new one: double-tap reset first." } else { "Plug in a Pico. A new one: hold BOOTSEL while plugging it in." };
+                (if custom { "No board yet: design it now, write it later.".to_string() } else { how.to_string() }, custom)
+            }
+        };
+        let row = |index: i32, name: &str, detail: &str, render: usize, chip: Chip| {
+            let (note, ok) = note(chip, index < 0);
+            ModelRow { index, name: name.into(), detail: detail.into(), note: note.into(), render: render as i32, ok }
+        };
+        let models: Vec<ModelRow> = if range as usize == prefab::RANGES.len() {
+            vec![
+                row(-1, "Pro Micro", "Your own layout. Guided setup takes you through the buttons, knobs, sliders, lights and screen.", prefab::UNKNOWN_RENDER, Chip::ProMicro),
+                row(-2, "Raspberry Pi Pico", "Your own layout, with more pins and room for bigger screens.", prefab::UNKNOWN_RENDER, Chip::Pico),
+            ]
+        } else {
+            prefab::PREFABS.iter().enumerate().filter(|(_, p)| p.range as i32 == range).map(|(i, p)| row(i as i32, p.name, p.detail, p.render, p.chip)).collect()
+        };
         b.set_style_models(ModelRc::from(Rc::new(VecModel::from(models))));
         b.set_style_range(range);
     }
 
-    fn style_start(&self, i: i32) {
-        let Some(p) = usize::try_from(i).ok().and_then(|i| prefab::PREFABS.get(i)) else { return };
-        let Some((id, chip, on_setup)) = Self::style_board(&self.st.borrow()) else { return };
-        if self.st.borrow().style.is_some() || chip != p.chip {
+    fn confirm_new_board(chip: Chip) -> bool {
+        let kind = if chip == Chip::ProMicro { "Pro Micro" } else { "Pico" };
+        rfd::MessageDialog::new()
+            .set_title("Set up a new board")
+            .set_description(format!("Install OpenDesk firmware on the {kind} that is waiting in its bootloader? Do not unplug it until it is back."))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
+    }
+
+    /// Custom: a new board gets the firmware first; then the guided setup.
+    fn create_custom(&self, chip: Chip) {
+        if Self::waiting_board() == Some(chip) {
+            if !Self::confirm_new_board(chip) {
+                return;
+            }
+            self.st.borrow_mut().pending_guided = Some(chip);
+            let _ = self.cmd.send(Cmd::FlashNew);
+            self.toast("Installing OpenDesk firmware. The guided setup opens when the board is back.");
+            self.ui().global::<Backend>().set_style_open(false);
             return;
         }
-        if !on_setup {
+        {
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            b.set_style_open(false);
+            b.set_page(2);
+        }
+        // The board is already chosen, so the guided setup opens on its second step.
+        self.guided_start(i32::from(chip == Chip::Pico));
+        self.ui().global::<Backend>().set_device_step(2);
+    }
+
+    fn style_start(&self, i: i32) {
+        if i < 0 {
+            return self.create_custom(if i == -1 { Chip::ProMicro } else { Chip::Pico });
+        }
+        let Some(p) = prefab::PREFABS.get(i as usize) else { return };
+        if self.st.borrow().style.is_some() {
+            return;
+        }
+        // A board waiting in its bootloader is the one meant; it gets the setup firmware straight away.
+        let new = Self::waiting_board() == Some(p.chip);
+        let board = Self::style_board(&self.st.borrow()).filter(|(_, chip, _)| *chip == p.chip);
+        let (id, on_setup) = match (new, board) {
+            (true, _) => (String::new(), false),
+            (false, Some((id, _, on_setup))) => (id, on_setup),
+            (false, None) => return,
+        };
+        if new {
+            if !Self::confirm_new_board(p.chip) {
+                return;
+            }
+        } else if !on_setup {
             let answer = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Info)
                 .set_title("Set up by pressing each control")
@@ -804,7 +879,7 @@ impl App {
             st.style = Some(Style {
                 detect: prefab::Detect::new(p),
                 board: id.clone(),
-                chip,
+                chip: p.chip,
                 slots,
                 phase: if on_setup { StylePhase::Watching } else { StylePhase::Installing },
                 result: None,
@@ -814,7 +889,7 @@ impl App {
             let mode = self.st.borrow().style.as_ref().map_or(0, |s| s.detect.mode());
             let _ = self.cmd.send(Cmd::Probe { dev: id, mode });
         } else {
-            let _ = self.cmd.send(Cmd::FlashSetup(id));
+            let _ = self.cmd.send(if new { Cmd::FlashNewSetup } else { Cmd::FlashSetup(id) });
         }
         self.style_note("");
         self.style_refresh();
@@ -997,6 +1072,8 @@ impl App {
         };
         self.ui().global::<Backend>().set_style_open(false);
         if let Some(desc) = write {
+            // Once it is back from that, straight into the test.
+            self.st.borrow_mut().test_after = Some(id.to_string());
             let _ = self.cmd.send(Cmd::WriteDescriptor { dev: id.to_string(), desc });
             self.toast("Writing the new setup to the board. It restarts once more.");
         }
@@ -1957,7 +2034,7 @@ impl App {
             }
         }
         if !st.setup_boards.is_empty() && st.style.is_none() {
-            notes.push("A board is still on the setup firmware. Choose Models on the Devices page to finish or put it back.".into());
+            notes.push("A board is still on the setup firmware. Choose Create New + on the Devices page to finish or put it back.".into());
         }
         if !st.designs.is_empty() {
             notes.push(format!("{} unfinished device draft(s) on the Devices page.", st.designs.len()).into());
@@ -3165,7 +3242,7 @@ impl App {
 
     fn wiz_note_for_unavailable(&self, st: &State) -> String {
         if self.wiz_entry_count(st) == 0 {
-            return "No device yet. Plug in a deck running OpenDesk firmware, or create a new device above.".into();
+            return "No device yet. Plug in a deck running OpenDesk firmware, or choose Create New +.".into();
         }
         let sel = st.wiz_sel.min(self.wiz_entry_count(st) - 1);
         if let Some(d) = st.devs.get(sel) {
@@ -3492,10 +3569,10 @@ impl App {
                 b.set_fw_text(format!("{text} Installing restarts the deck and takes about ten seconds.").into());
                 b.set_fw_can(d.caps.chip_kind().is_some());
                 b.set_fw_current(current);
-                b.set_fw_label(if current { "Reinstall firmware" } else { "Update firmware" }.into());
+                b.set_fw_label(if current { "Repair Firmware" } else { "Update firmware" }.into());
             }
             None => {
-                b.set_fw_text("Install OpenDesk firmware on a Pro Micro or Pico. Put the board in its bootloader first: double-tap reset on a Pro Micro, or hold BOOTSEL while plugging in a Pico. Only a board waiting in its bootloader is touched.".into());
+                b.set_fw_text("A brand new board gets its firmware from Create New +.".into());
                 b.set_fw_can(false);
                 b.set_fw_current(false);
             }
@@ -3521,20 +3598,6 @@ impl App {
         if answer == rfd::MessageDialogResult::Yes {
             let _ = self.cmd.send(Cmd::Flash(dev));
             self.toast("Starting the firmware update...");
-        }
-    }
-
-    fn fw_new(&self) {
-        let answer = rfd::MessageDialog::new()
-            .set_title("Install firmware on a new board")
-            .set_description(
-                "Install OpenDesk firmware on the board that is waiting in its bootloader?\n\nPro Micro: double-tap its reset button. Pico: hold BOOTSEL while plugging it in.\nOnly that board is touched.",
-            )
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if answer == rfd::MessageDialogResult::Yes {
-            let _ = self.cmd.send(Cmd::FlashNew);
-            self.toast("Looking for the board...");
         }
     }
 
@@ -3570,6 +3633,17 @@ impl App {
         }
 
         let shown = self.wiz_form(|form, _| (form.clone(), form.chip));
+        {
+            // A model as it comes is shown and named at the top of the side view.
+            let st = self.st.borrow();
+            let sel = st.wiz_sel.min(self.wiz_entry_count(&st).saturating_sub(1));
+            let known = match st.devs.get(sel) {
+                Some(d) => prefab::known(d.caps.model, d.caps.chip_kind()),
+                None => shown.as_ref().and_then(|(f, chip)| prefab::known(f.model, Some(*chip))),
+            };
+            b.set_side_model(known.map_or("", |p| p.name).into());
+            b.set_side_render(known.map_or(prefab::UNKNOWN_RENDER, |p| p.render) as i32);
+        }
         let Some((form, chip)) = shown else {
             b.set_wiz_available(false);
             let note = self.wiz_note_for_unavailable(&self.st.borrow());
@@ -4050,28 +4124,6 @@ impl App {
         false
     }
 
-    fn wiz_factory(&self) {
-        let (sel, devs_len) = {
-            let st = self.st.borrow();
-            (st.wiz_sel, st.devs.len())
-        };
-        if sel >= devs_len {
-            return self.toast("A draft has no board to reset. Select a connected deck.");
-        }
-        let (dev, name) = {
-            let st = self.st.borrow();
-            (st.devs[sel].id.clone(), st.cfg.display_name(&st.devs[sel].id, &st.devs[sel].caps.name))
-        };
-        let answer = rfd::MessageDialog::new()
-            .set_title("Factory reset")
-            .set_description(format!("Erase the stored wiring setup of \"{name}\" and restart it with the built-in default?"))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if answer == rfd::MessageDialogResult::Yes {
-            let _ = self.cmd.send(Cmd::FactoryDescriptor(dev));
-        }
-    }
-
     fn wiz_test_screen(&self) {
         let dev = {
             let st = self.st.borrow();
@@ -4159,7 +4211,19 @@ impl App {
                 self.load_slider_editor();
                 self.load_encoder_editor();
                 self.wiz_show();
+                let test = self.st.borrow_mut().test_after.take_if(|id| *id == arrived);
+                if test.is_some() {
+                    self.test_start(test);
+                }
                 self.style_board_back(&arrived);
+                let guided = {
+                    let mut st = self.st.borrow_mut();
+                    let chip = st.devs.iter().find(|d| d.id == arrived).and_then(|d| d.caps.chip_kind());
+                    st.pending_guided.take_if(|c| Some(*c) == chip)
+                };
+                if let Some(chip) = guided {
+                    self.create_custom(chip);
+                }
             }
             DevMsg::Probe(id, a, b) => self.style_saw(&id, |d| d.connection(a, b)),
             DevMsg::Moved(id, pin) => self.style_saw(&id, |d| d.moved(pin)),
@@ -4781,6 +4845,8 @@ fn main() {
             learn: None,
             style: None,
             setup_boards: Vec::new(),
+            test_after: None,
+            pending_guided: None,
             plugins: Vec::new(),
             teach: None,
             test_dev: None,
@@ -4855,8 +4921,6 @@ fn main() {
         b.on_wiz_screen_add(move || a.wiz_screen_add());
         let a = app.clone();
         b.on_wiz_screen_remove(move |k| a.wiz_screen_remove(k));
-        let a = app.clone();
-        b.on_fw_new(move || a.fw_new());
         let a = app.clone();
         b.on_sp_select(move |i| a.sp_select(i));
         let a = app.clone();
@@ -5062,8 +5126,6 @@ fn main() {
         });
         let a = app.clone();
         b.on_wiz_revert(move || a.wiz_revert());
-        let a = app.clone();
-        b.on_wiz_factory(move || a.wiz_factory());
         let a = app.clone();
         b.on_wiz_test_screen(move || a.wiz_test_screen());
         let a = app.clone();

@@ -11,7 +11,6 @@ pub enum Cmd {
     Reset(String),
     SetPage { dev: String, page: usize },
     WriteDescriptor { dev: String, desc: Descriptor },
-    FactoryDescriptor(String),
     ScreenTest(String),
     /// Play a UI sound on a deck's buzzer (see `docs/PROTOCOL-v2.md`).
     Sound { dev: String, id: u8 },
@@ -25,6 +24,8 @@ pub enum Cmd {
     FlashNew,
     /// Install the setup firmware on this deck, to find its wiring.
     FlashSetup(String),
+    /// Install the setup firmware on the one board waiting in its bootloader.
+    FlashNewSetup,
     /// Tell a board on the setup firmware what to look for.
     Probe { dev: String, mode: u8 },
     /// Draw on a screen for the Media Display role.
@@ -181,10 +182,6 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             let id = dev.clone();
             run_on(decks, &id, tx, move |d| d.write_descriptor(&desc).map(|_| Msg::Rebooting(dev)));
         }
-        Cmd::FactoryDescriptor(dev) => {
-            let id = dev.clone();
-            run_on(decks, &id, tx, move |d| d.factory_reset_descriptor().map(|_| Msg::Rebooting(dev)));
-        }
         Cmd::Probe { dev, mode } => run_quiet(decks, &dev, tx, move |d| d.probe(mode)),
         cmd @ (Cmd::Flash(_) | Cmd::FlashSetup(_)) => {
             let image = if matches!(cmd, Cmd::FlashSetup(_)) { crate::flasher::Image::Setup } else { crate::flasher::Image::Normal };
@@ -209,15 +206,16 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
                 }
             }
         }
-        Cmd::FlashNew => {
+        cmd @ (Cmd::FlashNew | Cmd::FlashNewSetup) => {
+            let image = if matches!(cmd, Cmd::FlashNewSetup) { crate::flasher::Image::Setup } else { crate::flasher::Image::Normal };
             let Some(busy) = crate::flasher::BusyGuard::new() else {
                 let _ = tx.send(Msg::Failed("A board is already being flashed.".into()));
                 return;
             };
             match crate::flasher::waiting_board() {
-                Some(chip) => spawn_flash(busy, chip, None, crate::flasher::Image::Normal, tx.clone()),
+                Some(chip) => spawn_flash(busy, chip, None, image, tx.clone()),
                 None => {
-                    let _ = tx.send(Msg::Failed(
+                    let _ = tx.send(Msg::FlashFailed(
                         "No single board is waiting in bootloader mode. On a Pro Micro double-tap reset; on a Pico hold BOOTSEL while plugging it in.".into(),
                     ));
                 }

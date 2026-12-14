@@ -4494,6 +4494,9 @@ fn main() {
     }
 
     // `--tab 3` opens that tab of the Integrations page (screenshots).
+    if args.iter().any(|a| a == "--screen-tab") {
+        ui.global::<Backend>().set_dev_tab(1);
+    }
     if let Some(t) = args.iter().position(|a| a == "--tab").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
         ui.global::<Backend>().set_int_tab(t);
     }

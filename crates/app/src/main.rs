@@ -196,6 +196,9 @@ struct State {
     /// Keycaps that are not single size on the printout: input to (width, height) in caps.
     cap_sizes: HashMap<usize, (u8, u8)>,
     learn: Option<Learn>,
+    /// The deck being tested, and the draft the guided setup made for itself.
+    test_dev: Option<String>,
+    guided_draft: Option<String>,
     /// Icon being edited for the selected key: `None` means automatic.
     ed_icon: Option<icons::IconSpec>,
     /// Slider selected for editing, and its latest unsent value (sent at most ten times a second).
@@ -230,6 +233,11 @@ struct Design {
 impl State {
     fn dev(&self) -> Option<&Dev> {
         self.devs.get(self.cur)
+    }
+
+    fn test_dev(&self) -> Option<&Dev> {
+        let id = self.test_dev.as_ref()?;
+        self.devs.iter().find(|d| &d.id == id)
     }
 
     fn dev_mut(&mut self) -> Option<&mut Dev> {
@@ -908,15 +916,27 @@ impl App {
             return;
         }
         let st = self.st.borrow();
-        let Some(d) = st.dev() else {
+        let decks: Vec<DeviceInfo> = st
+            .devs
+            .iter()
+            .map(|d| DeviceInfo { name: st.cfg.display_name(&d.id, &d.caps.name).into(), detail: d.port.as_str().into(), selected: Some(&d.id) == st.test_dev.as_ref() })
+            .collect();
+        b.set_test_decks(ModelRc::from(Rc::new(VecModel::from(decks))));
+        b.set_test_mutes(st.test_dev().is_some_and(|d| d.caps.mute));
+        let Some(d) = st.test_dev() else {
             b.set_test_keys(ModelRc::default());
             b.set_test_encoders(ModelRc::default());
             b.set_test_sliders(ModelRc::default());
             return;
         };
-        let keys: Vec<TestKey> = (0..d.caps.keys)
-            .map(|i| TestKey { name: d.input_name(i).into(), down: d.down.get(i).copied().unwrap_or(false) })
+        // Where they sit on the deck. Encoder buttons show with their encoder.
+        let places = d.desc.positions();
+        let keys: Vec<TestKey> = places
+            .iter()
+            .enumerate()
+            .map(|(i, &(row, col))| TestKey { name: (i + 1).to_string().into(), row: row as i32, col: col as i32, down: d.down.get(i).copied().unwrap_or(false) })
             .collect();
+        b.set_test_rows(places.iter().map(|p| p.0 as i32 + 1).max().unwrap_or(0));
         let buttons = d.encoder_buttons();
         let encoders: Vec<TestEncoder> = (0..d.desc.encoders.len())
             .map(|e| {
@@ -962,7 +982,7 @@ impl App {
     fn test_calibrate(&self, encoder: bool, index: i32, low: f32, high: f32, log: bool) {
         {
             let mut st = self.st.borrow_mut();
-            let Some(id) = st.dev().map(|d| d.id.clone()) else { return };
+            let Some(id) = st.test_dev.clone() else { return };
             let c = calib::Calib::new(low.round().clamp(0.0, 100.0) as u8, high.round().clamp(0.0, 100.0) as u8, log);
             if encoder {
                 st.cfg.set_encoder_calib(&id, index.max(0) as usize, c);
@@ -979,7 +999,7 @@ impl App {
     fn test_travel(&self, index: i32, end: i32, bend: f32) {
         {
             let mut st = self.st.borrow_mut();
-            let Some((id, raw)) = st.dev().map(|d| (d.id.clone(), d.sliders.get(index.max(0) as usize).copied().unwrap_or(0))) else { return };
+            let Some((id, raw)) = st.test_dev().map(|d| (d.id.clone(), d.sliders.get(index.max(0) as usize).copied().unwrap_or(0))) else { return };
             let key = (id, index.max(0) as usize);
             let t = st.cfg.travel.get(&key).copied().unwrap_or_default();
             let t = match end {
@@ -993,6 +1013,89 @@ impl App {
         }
         self.refresh_test();
         self.refresh_sliders();
+    }
+
+    fn testing(&self) -> bool {
+        self.ui().global::<Backend>().get_test_open()
+    }
+
+    /// Tells the deck being tested or learned to type nothing, where its firmware can.
+    fn sync_mute(&self) {
+        let st = self.st.borrow();
+        let tested = st.test_dev.clone().filter(|_| self.testing());
+        let learning = st.learn.as_ref().filter(|l| !l.done).map(|l| l.dev.clone());
+        for d in &st.devs {
+            let on = tested.as_ref() == Some(&d.id) || learning.as_ref() == Some(&d.id);
+            let _ = self.cmd.send(Cmd::Mute { dev: d.id.clone(), on });
+        }
+    }
+
+    /// Opens the test for one deck: the one with this id, else the one chosen on the Devices page.
+    fn test_start(&self, id: Option<String>) {
+        let id = id.or_else(|| {
+            let st = self.st.borrow();
+            st.devs.get(st.wiz_sel).map(|d| d.id.clone())
+        });
+        let Some(id) = id else { return self.toast("Choose a connected device to test.") };
+        self.st.borrow_mut().test_dev = Some(id);
+        self.ui().global::<Backend>().set_test_open(true);
+        self.sync_mute();
+        self.refresh_test();
+    }
+
+    fn test_pick(&self, i: i32) {
+        let id = self.st.borrow().devs.get(i.max(0) as usize).map(|d| d.id.clone());
+        if id.is_some() {
+            self.st.borrow_mut().test_dev = id;
+            self.sync_mute();
+            self.refresh_test();
+        }
+    }
+
+    fn test_close(&self) {
+        self.ui().global::<Backend>().set_test_open(false);
+        self.st.borrow_mut().test_dev = None;
+        self.sync_mute();
+    }
+
+    // ---- the guided setup's own draft ----
+
+    fn guided_start(&self, chip: i32) {
+        self.guided_end(false);
+        self.wiz_new(chip);
+        let draft = self.st.borrow().designs.last().map(|d| d.id.clone());
+        self.st.borrow_mut().guided_draft = draft;
+        self.wiz_choice("clear", 0);
+    }
+
+    /// Leaves the guided setup. Its draft is thrown away unless it is to be kept.
+    fn guided_end(&self, keep: bool) {
+        self.ui().global::<Backend>().set_device_step(0);
+        {
+            let mut st = self.st.borrow_mut();
+            let Some(id) = st.guided_draft.take().filter(|_| !keep) else { return };
+            st.designs.retain(|d| d.id != id);
+            st.cfg.designs.retain(|(i, _, _)| *i != id);
+            st.forms.remove(&id);
+            st.cfg.save();
+            st.wiz_sel = 0;
+        }
+        self.wiz_show();
+    }
+
+    /// From the last step: test the board the setup was written to.
+    fn guided_test(&self) {
+        let Some((dev, _, _)) = self.wiz_write_plan() else {
+            return self.toast("Plug in the board and write the setup to it first.");
+        };
+        self.guided_end(false);
+        self.test_start(Some(dev));
+    }
+
+    /// Empties the chosen device in the window. The board changes only when it is written.
+    fn wipe_device(&self) {
+        self.wiz_choice("clear", 0);
+        self.toast("Emptied here. The board keeps its setup until you write a new one.");
     }
 
     // ---- learning which button is which ----
@@ -1043,6 +1146,7 @@ impl App {
         };
         self.st.borrow_mut().learn = Some(Learn { dev, probe, places: desc.positions(), got: Vec::new(), original, done: false });
         self.ui().global::<Backend>().set_learn_open(true);
+        self.sync_mute();
         self.learn_show();
     }
 
@@ -1145,6 +1249,7 @@ impl App {
                 None => f.layout = learn::mapped_layout(&order, &got),
             });
             self.wiz_show();
+            self.sync_mute();
         }
         self.learn_show();
     }
@@ -1160,6 +1265,7 @@ impl App {
     fn learn_cancel(&self) {
         let learn = self.st.borrow_mut().learn.take();
         self.ui().global::<Backend>().set_learn_open(false);
+        self.sync_mute();
         if let Some(l) = learn.filter(|l| l.probe.is_some()) {
             let _ = self.cmd.send(Cmd::WriteDescriptor { dev: l.dev, desc: l.original });
             self.toast("Putting the board's own setup back...");
@@ -3401,6 +3507,7 @@ impl App {
                     t.set_tooltip("OpenDesk: deck connected");
                 }
                 self.apply_brightness();
+                self.sync_mute();
                 self.refresh_ui();
                 self.load_editor();
                 self.load_slider_editor();
@@ -3432,6 +3539,10 @@ impl App {
                             *x = true;
                         }
                     }
+                }
+                if self.testing() {
+                    self.refresh_ui();
+                    return;
                 }
                 // The push button of an encoder selects the chosen line while the screen has the encoders.
                 let takes = {
@@ -3474,6 +3585,9 @@ impl App {
                     }
                 }
                 self.refresh_test();
+                if self.testing() {
+                    return;
+                }
                 let input = {
                     let st = self.st.borrow();
                     st.devs.iter().find(|d| d.id == id).map(|d| d.caps.keys + 2 * e + usize::from(n < 0))
@@ -3501,6 +3615,7 @@ impl App {
                 }
             }
             DevMsg::Slider(id, i, v) => {
+                let testing = self.testing();
                 let mut changed_current = false;
                 {
                     let mut st = self.st.borrow_mut();
@@ -3513,12 +3628,14 @@ impl App {
                             changed_current = pos == cur;
                         }
                     }
-                    st.slider_pending.insert((id.clone(), i), v);
+                    if !testing {
+                        st.slider_pending.insert((id.clone(), i), v);
+                    }
                 }
                 if changed_current {
                     self.refresh_sliders();
-                    self.refresh_test();
                 }
+                self.refresh_test();
             }
             DevMsg::Page(id, p) => {
                 let is_current = {
@@ -3937,6 +4054,8 @@ fn main() {
             pc_choices: Vec::new(),
             cap_sizes: HashMap::new(),
             learn: None,
+            test_dev: None,
+            guided_draft: None,
             ed_icon: None,
             picker_tab: 0,
             sel_slider: None,
@@ -4079,6 +4198,20 @@ fn main() {
         b.on_learn_cancel(move || a.learn_cancel());
         let a = app.clone();
         b.on_learn_skip(move || a.learn_skip());
+        let a = app.clone();
+        b.on_test_start(move || a.test_start(None));
+        let a = app.clone();
+        b.on_test_pick(move |i| a.test_pick(i));
+        let a = app.clone();
+        b.on_test_close(move || a.test_close());
+        let a = app.clone();
+        b.on_guided_start(move |c| a.guided_start(c));
+        let a = app.clone();
+        b.on_guided_end(move |keep| a.guided_end(keep));
+        let a = app.clone();
+        b.on_guided_test(move || a.guided_test());
+        let a = app.clone();
+        b.on_wipe_device(move || a.wipe_device());
         let a = app.clone();
         b.on_learn_undo(move || a.learn_undo());
         let a = app.clone();
@@ -4283,8 +4416,7 @@ fn main() {
                 }
                 "--demo-test" => {
                     b.set_page(2);
-                    b.set_test_open(true);
-                    a.refresh_test();
+                    a.test_start(Some("DEMO".into()));
                 }
                 _ => {
                     b.set_page(2);

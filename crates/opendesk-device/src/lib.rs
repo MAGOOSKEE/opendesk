@@ -44,6 +44,8 @@ pub struct Caps {
     pub screens: Vec<u8>,
     /// Button groups the firmware can scan (2.3); 0 on older firmware.
     pub groups: usize,
+    /// The board can be told to stop typing while the app tests it (2.3).
+    pub mute: bool,
     /// Text cells (columns, rows) of every screen, screen 0 first (v2.2). Empty when the firmware only reports `cols` and `rows`.
     pub cells: Vec<(usize, usize)>,
     /// The firmware plays UI sounds on request (`BS`).
@@ -95,6 +97,7 @@ impl Caps {
                 "rows" => c.rows = num(),
                 "screens" => c.screens = v.split(',').filter_map(|s| s.parse().ok()).collect(),
                 "groups" => c.groups = v.parse().unwrap_or(0),
+                "mute" => c.mute = v == "1",
                 "scr" => {
                     c.cells = v
                         .split(',')
@@ -397,6 +400,14 @@ impl Deck {
 
     /// Plays a UI sound (see `docs/PROTOCOL-v2.md`): 1 click, 2 tick, 3 confirm, 4 back, 5 error, 6 boot.
     /// A device without sound support quietly does nothing.
+    /// Stops or lets the board type its actions. Does nothing on firmware that cannot.
+    pub fn mute(&mut self, on: bool) -> Result<(), Error> {
+        if !self.caps.mute {
+            return Ok(());
+        }
+        self.request(&format!("MU {}", on as u8), "OK", Duration::from_millis(300)).map(|_| ())
+    }
+
     pub fn sound(&mut self, id: u8) -> Result<(), Error> {
         if !self.caps.sounds {
             return Ok(());

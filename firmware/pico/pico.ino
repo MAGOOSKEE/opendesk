@@ -394,7 +394,11 @@ static void pageAction(uint16_t code) {
   if (changed) emitP();
 }
 
+// v2.3 `MU 1`: the app is testing the controls, so pressing and turning type nothing.
+static bool muted = false;
+
 static void runSlot(uint8_t input, bool down) {
+  if (muted && down) return;
   uint16_t idx = (uint16_t)page * inputsPerPage(cfg) + input;
   if (idx >= SLOT_COUNT) return;
   const Slot &s = *slotAt(idx);
@@ -726,7 +730,7 @@ static void cmdHello() {
   os(" rows=");
   onum(cfg.nScr ? cfg.scr[0].rows : 0);
   os(" screens=" SCREENS_TOKEN " chip=" CHIP_NAME);
-  os(" groups=4");
+  os(" groups=4 mute=1");
   if (cfg.buzPin != NONE) os(" sounds=1");
   if (cfg.nScr) os(" boot=1");
   os(" nscr=");
@@ -927,6 +931,12 @@ static void handle(char *l) {
     if (!parseU(nextTok(p), hz) || !parseU(nextTok(p), ms)) { err("format"); return; }
     beep(hz, ms);
     ok();
+  } else if (!strcmp(cmd, "MU")) {
+    uint16_t on;
+    if (!parseU(nextTok(p), on)) { err("range"); return; }
+    if (on) releaseHeld();
+    muted = on != 0;
+    ok();
   } else if (!strcmp(cmd, "BS")) {
     uint16_t id;
     if (cfg.buzPin == NONE) { err("nobuzzer"); return; }
@@ -1026,7 +1036,7 @@ void loop() {
   bool dtr = Serial.dtr();
   if (dtr != wasDtr) {
     wasDtr = dtr;
-    if (dtr) onConnect(); else dtrLowAt = millis();
+    if (dtr) onConnect(); else { dtrLowAt = millis(); muted = false; }
   }
   scanKeys();
   pollEncoders();

@@ -299,3 +299,5 @@ Backward compatible for existing setups: a descriptor with one button group and 
 - Up to 8 encoders. The Pro Micro takes up to 9 sliders: A0 to A3 and pins 4, 6, 8, 9 and 10.
 - The hello adds `groups=4`. The app writes a setup that needs any of the above only to firmware that says so;
   older firmware would read repeated key tags as one.
+- `MU 1` stops the board typing its actions (keys, media, text, page changes) while events still arrive; `MU 0`, or
+  closing the port, ends it. The hello says `mute=1`.

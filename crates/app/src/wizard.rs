@@ -398,6 +398,16 @@ impl Form {
         self.sliders.clear();
         self.more.clear();
         self.layout.clear();
+        // Everything else a device can have goes too, so nothing is carried over from another one.
+        self.role = ROLE_DECK;
+        self.pages = 1;
+        self.indicator = 0;
+        self.led_pins.clear();
+        self.strip_pin.clear();
+        self.screen = None;
+        self.scr = Default::default();
+        self.extra.clear();
+        self.buzzer_pin.clear();
     }
 
     /// Pins a key could be wired to: everything no encoder, slider, light or screen uses.
@@ -1018,6 +1028,19 @@ mod tests {
         f.place_key(0, 0, 1);
         let d = f.to_descriptor().unwrap();
         assert_eq!((d.layout[0], d.layout[1]), ((0, 1), (0, 0)));
+    }
+
+    #[test]
+    fn wiping_leaves_nothing_behind() {
+        let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        f.set_screen(Some(1));
+        f.add_screen();
+        f.buzzer_pin = "GP9".into();
+        f.indicator = 3;
+        f.clear_inputs();
+        let d = f.to_descriptor().unwrap();
+        assert!(d.screen.is_none() && d.more_screens.is_empty() && d.buzzer.is_none() && d.encoders.is_empty());
+        assert_eq!((d.grid_keys(), d.pages), (0, 1));
     }
 
     #[test]

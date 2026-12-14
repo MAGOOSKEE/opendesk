@@ -17,6 +17,8 @@ pub enum Cmd {
     Sound { dev: String, id: u8 },
     /// Screen brightness or backlight, 0 to 255.
     Brightness { dev: String, level: u8 },
+    /// Stop or let a deck type its own actions (input testing).
+    Mute { dev: String, on: bool },
     /// Install the bundled firmware on this deck (it restarts, and is found again once it is back).
     Flash(String),
     /// Install it on the one board waiting in its bootloader, which may not run OpenDesk yet.
@@ -205,6 +207,7 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             }
         }
         Cmd::Sound { dev, id } => run_quiet(decks, &dev, tx, move |d| d.sound(id)),
+        Cmd::Mute { dev, on } => run_quiet(decks, &dev, tx, move |d| d.mute(on)),
         Cmd::Brightness { dev, level } => run_quiet(decks, &dev, tx, move |d| {
             for n in 0..d.caps.screen_count().max(1) {
                 d.brightness_of(n, level)?;

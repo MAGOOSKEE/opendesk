@@ -125,6 +125,8 @@ export struct StatusInfo {
 
 // Home page: what a connected deck has, to draw a picture of it.
 export struct TestKey {
+    row: int,
+    col: int,
     name: string,
     down: bool,
 }
@@ -190,6 +192,16 @@ export global Backend {
     in property <[TestEncoder]> test-encoders;
     in property <[TestSlider]> test-sliders;
     callback test-refresh();
+    in property <[DeviceInfo]> test-decks;
+    in property <bool> test-mutes;
+    in property <int> test-rows;
+    callback test-start();
+    callback test-pick(int);
+    callback test-close();
+    callback guided-start(int);
+    callback guided-end(bool);
+    callback guided-test();
+    callback wipe-device();
     callback test-calibrate(bool, int, float, float, bool);
     // Keycap printout
     in-out property <bool> print-open;
@@ -2474,7 +2486,7 @@ export component MainWindow inherits Window {
                 Chip { text: "+ New Pico deck"; tone: Theme.ok; clicked => { Backend.wiz-new(1); } }
                 Chip { text: "Guided setup"; active: true; clicked => { Backend.device-step = 1; } }
                 Chip { text: "Layout"; enabled: Backend.wiz-available; clicked => { Backend.device-step = 2; } }
-                Chip { text: "Test and calibrate"; enabled: Backend.has-device; clicked => { Backend.test-open = true; Backend.test-refresh(); } }
+                Chip { text: "Test and calibrate"; enabled: Backend.has-device && !Backend.wiz-is-draft; clicked => { Backend.test-start(); } }
             }
 
             if !Backend.wiz-available: Card {
@@ -2715,6 +2727,10 @@ export component MainWindow inherits Window {
                         if Backend.wiz-has-screen && !Backend.wiz-is-draft: Chip { text: "Test screen"; clicked => { Backend.wiz-test-screen(); } }
                         if !Backend.wiz-is-draft: Chip { text: "Reset device to defaults"; clicked => { Backend.wiz-factory(); } }
                         if Backend.wiz-is-draft: Chip { text: "Delete draft"; clicked => { Backend.wiz-delete(); } }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Chip { text: "Wipe device"; tone: Theme.danger; clicked => { Backend.wipe-device(); } }
                     }
                     Text {
                         text: "Writing restarts the deck, which takes a couple of seconds. Your key actions are kept.";
@@ -3212,7 +3228,7 @@ export component MainWindow inherits Window {
         title: "Test and calibrate";
         panel-width: 820px;
         panel-height: 600px;
-        close => { Backend.test-open = false; }
+        close => { Backend.test-close(); }
 
         ScrollView {
             x: 0px;
@@ -3225,20 +3241,31 @@ export component MainWindow inherits Window {
                 width: 756px;
                 spacing: 12px;
                 alignment: start;
-                Text { text: "Press, turn and slide: what OpenDesk receives shows here. Keys still do what they are set to do."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for d[i] in Backend.test-decks: Chip { text: d.name; active: d.selected; clicked => { Backend.test-pick(i); } }
+                }
+                Text {
+                    text: Backend.test-mutes ? "Press, turn and slide: nothing runs or types until you close this."
+                        : "Press, turn and slide: OpenDesk runs nothing until you close this. This board's firmware still types its own keys; firmware 2.3 stops that too.";
+                    color: Backend.test-mutes ? Theme.dim : Theme.warn;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
                 if Backend.test-keys.length > 0: Caption { text: "KEYS"; }
                 Rectangle {
-                    height: Math.ceil(Backend.test-keys.length / 8) * 46px;
-                    for k[i] in Backend.test-keys: Rectangle {
-                        x: Math.mod(i, 8) * 94px;
-                        y: Math.floor(i / 8) * 46px;
-                        width: 88px;
+                    height: Backend.test-rows * 46px;
+                    for k in Backend.test-keys: Rectangle {
+                        x: k.col * 50px;
+                        y: k.row * 46px;
+                        width: 44px;
                         height: 40px;
                         border-radius: 7px;
                         border-width: 1px;
                         border-color: Theme.rule;
                         background: k.down ? Theme.ok : Theme.field;
-                        Text { text: k.name; width: parent.width - 8px; x: 4px; color: k.down ? Theme.accent-ink : Theme.text; font-size: 10px; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: k.name; color: k.down ? Theme.accent-ink : Theme.text; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
                 for e[n] in Backend.test-encoders: Card {
@@ -3337,7 +3364,7 @@ export component MainWindow inherits Window {
             : Backend.device-step == 4 ? "Sliders" : Backend.device-step == 5 ? "Screen" : "Check and write";
         panel-width: 980px;
         panel-height: 610px;
-        close => { Backend.device-step = 0; }
+        close => { Backend.guided-end(false); }
 
         if Backend.device-step == 1: HorizontalLayout {
             x: 0px;
@@ -3372,8 +3399,7 @@ export component MainWindow inherits Window {
                 pick := TouchArea {
                     mouse-cursor: MouseCursor.pointer;
                     clicked => {
-                        Backend.wiz-new(i);
-                        Backend.wiz-choice("clear", 0);
+                        Backend.guided-start(i);
                         Backend.device-step = 2;
                     }
                 }
@@ -3582,6 +3608,7 @@ export component MainWindow inherits Window {
                 Chip { text: "Write to board"; active: Backend.wiz-ok && Backend.wiz-write-names.length > 0; enabled: Backend.wiz-ok && Backend.wiz-write-names.length > 0; clicked => { Backend.wiz-write(); } }
             }
             FirmwarePanel { }
+            Text { text: "Done throws this draft away; what was written to a board stays on it."; color: Theme.dim; font-size: 11px; wrap: word-wrap; }
         }
 
         if Backend.device-step > 1: HorizontalLayout {
@@ -3593,7 +3620,11 @@ export component MainWindow inherits Window {
             Chip { text: "Back"; enabled: Backend.device-step > 2; clicked => { Backend.device-step -= 1; } }
             Text { text: "Step " + (Backend.device-step - 1) + " of 5"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
             Rectangle { }
-            Chip { text: Backend.device-step == 6 ? "Done" : "Next"; active: true; clicked => { Backend.device-step = Backend.device-step == 6 ? 0 : Backend.device-step + 1; } }
+            if Backend.device-step == 6: Chip { text: "Keep as draft"; clicked => { Backend.guided-end(true); } }
+            if Backend.device-step == 6: Chip { text: "Test and calibrate"; enabled: Backend.wiz-write-names.length > 0 || !Backend.wiz-is-draft; clicked => { Backend.guided-test(); } }
+            Chip { text: Backend.device-step == 6 ? "Done" : "Next"; active: true; clicked => {
+                if (Backend.device-step == 6) { Backend.guided-end(false); } else { Backend.device-step += 1; }
+            } }
         }
     }
 

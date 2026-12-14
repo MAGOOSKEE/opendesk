@@ -341,7 +341,11 @@ static void pageAction(uint16_t code) {
   if (changed) emitP();
 }
 
+// v2.3 `MU 1`: the app is testing the controls, so pressing and turning type nothing.
+static bool muted = false;
+
 static void runSlot(uint8_t input, bool down) {
+  if (muted && down) return;
   uint16_t idx = (uint16_t)page * inputsPerPage(cfg) + input;
   if (idx >= SLOT_COUNT) return;
   Slot s;
@@ -657,7 +661,7 @@ static void cmdHello() {
   onum(cfg.nScr ? cfg.scr[0].cols : 0);
   osP(PSTR(" rows="));
   onum(cfg.nScr ? cfg.scr[0].rows : 0);
-  osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4 groups=4"));
+  osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4 groups=4 mute=1"));
   if (cfg.buzPin != NONE) osP(PSTR(" sounds=1"));      // BS is understood
   if (cfg.nScr) osP(PSTR(" boot=1"));   // logo and "App not found"
   osP(PSTR(" nscr="));                  // v2.2: how many screens, and the size of each
@@ -846,6 +850,12 @@ static void handle(char *l) {
     if (!parseU(nextTok(p), hz) || !parseU(nextTok(p), ms)) { err(PSTR("format")); return; }
     soundTone(hz, ms);
     ok();
+  } else if (!strcmp_P(cmd, PSTR("MU"))) {
+    uint16_t on;
+    if (!parseU(nextTok(p), on)) { err(PSTR("range")); return; }
+    if (on) releaseHeld();
+    muted = on != 0;
+    ok();
   } else if (!strcmp_P(cmd, PSTR("BS"))) {
     uint16_t id;
     if (cfg.buzPin == NONE) { err(PSTR("nobuzzer")); return; }
@@ -962,5 +972,6 @@ void loop() {
   bool dtr = Serial.dtr();
   if (dtr && !wasDtr) onConnect();
   wasDtr = dtr;
+  if (!dtr) muted = false;
   splashPoll(dtr);
 }

@@ -8,7 +8,7 @@ them, so a release needs no extra downloads.
 | `promicro-v2.hex` | Pro Micro (ATmega32U4, Caterina bootloader, USB 1B4F:9206) | `firmware/promicro` | 1200 baud touch, then the AVR109 protocol, read back and checked |
 | `pico-v2.uf2` | Raspberry Pi Pico (RP2040) | `firmware/pico` | 1200 baud touch (or BOOTSEL), then the UF2 file is copied to the drive |
 
-Both are firmware version **2.2** (see `docs/PROTOCOL-v2.md`). They hold the program only, not a bootloader, so a
+Both are firmware version **2.3** (see `docs/PROTOCOL-v2.md`). They hold the program only, not a bootloader, so a
 failed update never leaves a board that cannot be recovered: the bootloader stays in place.
 
 ## Rebuilding

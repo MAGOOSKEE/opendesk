@@ -42,6 +42,8 @@ pub struct Caps {
     pub cols: usize,
     pub rows: usize,
     pub screens: Vec<u8>,
+    /// Button groups the firmware can scan (2.3); 0 on older firmware.
+    pub groups: usize,
     /// Text cells (columns, rows) of every screen, screen 0 first (v2.2). Empty when the firmware only reports `cols` and `rows`.
     pub cells: Vec<(usize, usize)>,
     /// The firmware plays UI sounds on request (`BS`).
@@ -92,6 +94,7 @@ impl Caps {
                 "cols" => c.cols = num(),
                 "rows" => c.rows = num(),
                 "screens" => c.screens = v.split(',').filter_map(|s| s.parse().ok()).collect(),
+                "groups" => c.groups = v.parse().unwrap_or(0),
                 "scr" => {
                     c.cells = v
                         .split(',')

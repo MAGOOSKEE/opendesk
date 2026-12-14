@@ -287,3 +287,15 @@ The choice is kept until the next `TS` and is screen 0 after power up and after 
 
 Each screen of a Media Display shows either **what the controls have navigated to** (the usual interactive page) or a
 **fixed page** chosen in the app. Only navigated screens show the selection marker.
+
+## v2.3 additions: button groups, more encoders and sliders
+
+Backward compatible for existing setups: a descriptor with one button group and no layout is unchanged.
+
+- Tags 4 (direct keys) and 5 (matrix) may repeat, up to 4 button groups. Key indices run through the groups in the
+  order they appear, then the encoder push buttons. Each group has its own pins.
+- Tag 11 (layout): one byte per grid key, `row << 4 | column`, saying where the key sits. Only the app draws it. With
+  a layout, or with several groups, the grid of tag 3 only has to be large enough for every key.
+- Up to 8 encoders. The Pro Micro takes up to 9 sliders: A0 to A3 and pins 4, 6, 8, 9 and 10.
+- The hello adds `groups=4`. The app writes a setup that needs any of the above only to firmware that says so;
+  older firmware would read repeated key tags as one.

@@ -80,12 +80,54 @@ impl Calib {
     }
 }
 
+/// What a slider's own readings mean: where its travel really ends, and how to straighten its response. A
+/// logarithmic (audio) pot reads low for most of its travel; a positive bend lifts the middle to undo that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Travel {
+    pub min: u16,
+    pub max: u16,
+    /// -100 to 100; 0 leaves the readings as they are.
+    pub bend: i8,
+}
+
+impl Default for Travel {
+    fn default() -> Self {
+        Travel { min: 0, max: 1023, bend: 0 }
+    }
+}
+
+impl Travel {
+    pub fn new(min: u16, max: u16, bend: i32) -> Travel {
+        let min = min.min(1013);
+        Travel { min, max: max.clamp(min + 10, 1023), bend: bend.clamp(-100, 100) as i8 }
+    }
+
+    /// The position, 0.0 to 1.0, for a raw reading.
+    pub fn position(&self, raw: u16) -> f32 {
+        let x = (raw.saturating_sub(self.min) as f32 / (self.max - self.min).max(1) as f32).clamp(0.0, 1.0);
+        x.powf(2f32.powf(-(self.bend as f32) / 50.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+    }
+
+    #[test]
+    fn travel_trims_the_ends_and_bends_the_middle() {
+        assert_eq!(Travel::default().position(0), 0.0);
+        close(Travel::default().position(1023), 1.0);
+        let t = Travel::new(100, 900, 0);
+        close(t.position(50), 0.0);
+        close(t.position(500), 0.5);
+        close(t.position(1000), 1.0);
+        let lifted = Travel::new(0, 1023, 50);
+        assert!(lifted.position(256) > 0.45, "{}", lifted.position(256));
+        assert!(Travel::new(0, 1023, -50).position(512) < 0.3);
     }
 
     #[test]

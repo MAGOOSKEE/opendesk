@@ -55,6 +55,19 @@ pub enum Screen {
     Other { kind: u8, data: Vec<u8> },
 }
 
+impl Keys {
+    pub fn len(&self) -> usize {
+        match self {
+            Keys::Direct(p) => p.len(),
+            Keys::Matrix { rows, cols, .. } => rows.len() * cols.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 impl Screen {
     pub fn kind(&self) -> u8 {
         match self {
@@ -99,6 +112,10 @@ pub struct Descriptor {
     pub screen: Option<Screen>,
     /// Screens after the first (v2.2): screen 1, 2, 3. Empty on a device with one screen or none.
     pub more_screens: Vec<Screen>,
+    /// Button groups after the first (firmware 2.3): their keys follow the first group's.
+    pub more_keys: Vec<Keys>,
+    /// Where each grid key sits, as (row, column). Empty: left to right, top to bottom in `grid`.
+    pub layout: Vec<(u8, u8)>,
     pub buzzer: Option<Buzzer>,
 }
 
@@ -116,6 +133,8 @@ impl Descriptor {
             indicator: Indicator::None,
             screen: None,
             more_screens: vec![],
+            more_keys: vec![],
+            layout: vec![],
             buzzer: None,
         }
     }
@@ -125,12 +144,32 @@ impl Descriptor {
         self.screen.iter().chain(self.more_screens.iter()).collect()
     }
 
+    /// Every button group, the first one first.
+    pub fn groups(&self) -> impl Iterator<Item = &Keys> {
+        std::iter::once(&self.keys).chain(self.more_keys.iter())
+    }
+
     /// Keys in the grid.
     pub fn grid_keys(&self) -> usize {
-        match &self.keys {
-            Keys::Direct(p) => p.len(),
-            Keys::Matrix { rows, cols, .. } => rows.len() * cols.len(),
+        self.groups().map(Keys::len).sum()
+    }
+
+    /// Where each grid key sits, as (row, column).
+    pub fn positions(&self) -> Vec<(u8, u8)> {
+        let n = self.grid_keys();
+        if self.layout.len() == n {
+            return self.layout.clone();
         }
+        let across = self.grid.1.max(1) as usize;
+        (0..n).map(|i| ((i / across) as u8, (i % across) as u8)).collect()
+    }
+
+    /// Whether this uses something only firmware 2.3 understands.
+    pub fn needs_groups_firmware(&self, chip: Chip) -> bool {
+        !self.more_keys.is_empty()
+            || self.encoders.len() > 4
+            || self.sliders.len() > 4
+            || (chip == Chip::ProMicro && self.sliders.iter().any(|s| s.pin != NONE && !(18..=21).contains(&s.pin)))
     }
 
     /// Keys as the device counts them: grid keys plus encoder push buttons.
@@ -162,14 +201,20 @@ impl Descriptor {
         tlv(1, self.name.as_bytes());
         tlv(2, &[self.role]);
         tlv(3, &[self.grid.0, self.grid.1]);
-        match &self.keys {
-            Keys::Direct(p) => tlv(4, p),
-            Keys::Matrix { diode, rows, cols } => {
-                let mut v = vec![*diode, rows.len() as u8, cols.len() as u8];
-                v.extend_from_slice(rows);
-                v.extend_from_slice(cols);
-                tlv(5, &v);
+        for group in self.groups() {
+            match group {
+                Keys::Direct(p) => tlv(4, p),
+                Keys::Matrix { diode, rows, cols } => {
+                    let mut v = vec![*diode, rows.len() as u8, cols.len() as u8];
+                    v.extend_from_slice(rows);
+                    v.extend_from_slice(cols);
+                    tlv(5, &v);
+                }
             }
+        }
+        if !self.layout.is_empty() {
+            let v: Vec<u8> = self.layout.iter().map(|&(r, c)| (r.min(15) << 4) | c.min(15)).collect();
+            tlv(11, &v);
         }
         for e in &self.encoders {
             tlv(6, &[e.a, e.b, e.button, (e.reverse as u8) | ((e.half_steps as u8) << 1)]);
@@ -245,8 +290,11 @@ impl Descriptor {
             indicator: Indicator::None,
             screen: None,
             more_screens: vec![],
+            more_keys: vec![],
+            layout: vec![],
             buzzer: None,
         };
+        let mut groups: Vec<Keys> = Vec::new();
         let mut i = 0;
         while i + 2 <= body.len() {
             let (tag, n) = (body[i], body[i + 1] as usize);
@@ -256,11 +304,12 @@ impl Descriptor {
                 1 => d.name = String::from_utf8_lossy(v).into_owned(),
                 2 if !v.is_empty() => d.role = v[0],
                 3 if v.len() >= 2 => d.grid = (v[0], v[1]),
-                4 => d.keys = Keys::Direct(v.to_vec()),
+                4 if !v.is_empty() => groups.push(Keys::Direct(v.to_vec())),
+                11 => d.layout = v.iter().map(|&b| (b >> 4, b & 15)).collect(),
                 5 if v.len() >= 3 => {
                     let (nr, nc) = (v[1] as usize, v[2] as usize);
                     let pins = v.get(3..3 + nr + nc).ok_or("The matrix pin list is cut short.")?;
-                    d.keys = Keys::Matrix { diode: v[0], rows: pins[..nr].to_vec(), cols: pins[nr..].to_vec() };
+                    groups.push(Keys::Matrix { diode: v[0], rows: pins[..nr].to_vec(), cols: pins[nr..].to_vec() });
                 }
                 6 if v.len() >= 4 => d.encoders.push(Encoder { a: v[0], b: v[1], button: v[2], reverse: v[3] & 1 != 0, half_steps: v[3] & 2 != 0 }),
                 7 if v.len() >= 2 => d.sliders.push(Slider { pin: v[0], invert: v[1] & 1 != 0 }),
@@ -288,6 +337,11 @@ impl Descriptor {
                 _ => {} // unknown tag: skip, never fail
             }
         }
+        let mut groups = groups.into_iter();
+        if let Some(first) = groups.next() {
+            d.keys = first;
+        }
+        d.more_keys = groups.collect();
         Ok(d)
     }
 
@@ -309,27 +363,37 @@ impl Descriptor {
             }
         };
 
-        match &self.keys {
-            Keys::Direct(p) => {
-                p.iter().for_each(|&x| claim(x, "a key", &mut err));
-                // A media display has no keys of its own: its encoders (and their buttons) are its inputs.
-                let display_only = self.role == ROLE_DISPLAY && !self.encoders.is_empty();
-                if p.is_empty() && !display_only {
-                    err("Add at least one key.".into());
-                }
-                if self.grid.0 as usize * self.grid.1 as usize != p.len() {
-                    err(format!("The grid {}x{} does not match {} keys.", self.grid.0, self.grid.1, p.len()));
+        for group in self.groups() {
+            match group {
+                Keys::Direct(p) => p.iter().for_each(|&x| claim(x, "a key", &mut err)),
+                Keys::Matrix { rows, cols, .. } => {
+                    rows.iter().for_each(|&x| claim(x, "a matrix row", &mut err));
+                    cols.iter().for_each(|&x| claim(x, "a matrix column", &mut err));
+                    if rows.is_empty() || cols.is_empty() {
+                        err("A matrix needs at least one row and one column.".into());
+                    }
                 }
             }
-            Keys::Matrix { rows, cols, .. } => {
-                rows.iter().for_each(|&x| claim(x, "a matrix row", &mut err));
-                cols.iter().for_each(|&x| claim(x, "a matrix column", &mut err));
-                if rows.is_empty() || cols.is_empty() {
-                    err("A matrix needs at least one row and one column.".into());
-                }
-                if self.grid != (rows.len() as u8, cols.len() as u8) {
-                    err("The grid size must equal the matrix size.".into());
-                }
+        }
+        let keys = self.grid_keys();
+        // A media display has no keys of its own: its encoders (and their buttons) are its inputs.
+        if keys == 0 && !(self.role == ROLE_DISPLAY && !self.encoders.is_empty()) {
+            err("Add at least one key.".into());
+        }
+        if self.more_keys.len() >= 4 {
+            err("A device has at most 4 button groups.".into());
+        }
+        let cells = self.grid.0 as usize * self.grid.1 as usize;
+        if self.layout.is_empty() && self.more_keys.is_empty() {
+            match &self.keys {
+                Keys::Direct(p) if cells != p.len() => err(format!("The grid {}x{} does not match {} keys.", self.grid.0, self.grid.1, p.len())),
+                Keys::Matrix { rows, cols, .. } if self.grid != (rows.len() as u8, cols.len() as u8) => err("The grid size must equal the matrix size.".into()),
+                _ => {}
+            }
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            if self.layout.len() != keys || self.layout.iter().any(|&(r, c)| r >= self.grid.0 || c >= self.grid.1 || !seen.insert((r, c))) {
+                err("Every key needs its own place in the layout.".into());
             }
         }
         for e in &self.encoders {
@@ -438,10 +502,10 @@ impl Descriptor {
                 err(format!("A matrix can use at most {} row and column pins on a {}.", chip.max_matrix_lines(), chip.name()));
             }
         }
-        if self.encoders.len() > 4 {
-            err("A device has at most 4 encoders.".into());
+        if self.encoders.len() > 8 {
+            err("A device has at most 8 encoders.".into());
         }
-        if self.sliders.len() > chip.analog_pins().len().min(4) {
+        if self.sliders.len() > chip.analog_pins().len() {
             err(format!("A {} has only {} slider pins.", chip.name(), chip.analog_pins().len()));
         }
         if let Indicator::Strip { count, .. } = &self.indicator {
@@ -474,7 +538,7 @@ impl Descriptor {
         if self.role & ROLE_DISPLAY != 0 && self.screen.is_none() {
             out.push(Problem { error: false, text: "A Media Display needs a screen to show anything.".into() });
         }
-        if let Keys::Matrix { diode: 0, .. } = self.keys {
+        if self.groups().any(|g| matches!(g, Keys::Matrix { diode: 0, .. })) {
             out.push(Problem { error: false, text: "A matrix without diodes ghosts when several keys are held.".into() });
         }
         if self.pages > 1 && matches!(self.indicator, Indicator::None) {
@@ -563,7 +627,8 @@ impl Chip {
 
     pub fn analog_pins(&self) -> Vec<u8> {
         match self {
-            Chip::ProMicro => vec![18, 19, 20, 21],
+            // A0 to A3, then the digital pins that are also analog inputs (firmware 2.3).
+            Chip::ProMicro => vec![18, 19, 20, 21, 4, 6, 8, 9, 10],
             Chip::Pico => vec![26, 27, 28],
         }
     }
@@ -674,8 +739,26 @@ mod tests {
             indicator: Indicator::Leds { pins: vec![19, 20, 21], active_low: true, fill: true },
             screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 }),
             more_screens: vec![],
+            more_keys: vec![],
+            layout: vec![],
             buzzer: Some(Buzzer { pin: 0, beep_on_page: true, sounds: true }),
         }
+    }
+
+    #[test]
+    fn button_groups_and_a_layout_round_trip() {
+        let mut d = Descriptor::factory_promicro();
+        d.keys = Keys::Matrix { diode: 1, rows: vec![4, 5], cols: vec![6, 7, 8] };
+        d.more_keys = vec![Keys::Direct(vec![9, 10])];
+        d.layout = vec![(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 4), (1, 4)];
+        d.grid = (2, 5);
+        let back = Descriptor::from_bytes(&d.to_bytes().unwrap()).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(back.grid_keys(), 8);
+        assert!(d.check(Chip::ProMicro, None).iter().all(|p| !p.error), "{:?}", d.check(Chip::ProMicro, None));
+        assert!(d.needs_groups_firmware(Chip::ProMicro));
+        d.layout[7] = (0, 0);
+        assert!(d.check(Chip::ProMicro, None).iter().any(|p| p.text.contains("own place")));
     }
 
     #[test]
@@ -757,6 +840,8 @@ mod tests {
             indicator: Indicator::None,
             screen: Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5 }),
             more_screens: vec![],
+            more_keys: vec![],
+            layout: vec![],
             buzzer: None,
         };
         let enc = |a, b, btn| Encoder { a, b, button: btn, reverse: false, half_steps: false };
@@ -848,7 +933,7 @@ mod tests {
     #[test]
     fn sliders_need_analog_pins_and_i2c_pins_are_reserved() {
         let mut d = Descriptor::factory_promicro();
-        d.sliders = vec![Slider { pin: 9, invert: false }];
+        d.sliders = vec![Slider { pin: 5, invert: false }];
         d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 2, scl: 3 });
         let p = d.check(Chip::ProMicro, None);
         assert!(p.iter().any(|x| x.text.contains("cannot read a slider")));

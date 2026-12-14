@@ -194,6 +194,7 @@ struct State {
     pc_choices: Vec<discovery::Choice>,
     /// Keycaps that are not single size on the printout: input to (width, height) in caps.
     cap_sizes: HashMap<usize, (u8, u8)>,
+    learn: Option<Learn>,
     /// Icon being edited for the selected key: `None` means automatic.
     ed_icon: Option<icons::IconSpec>,
     /// Slider selected for editing, and its latest unsent value (sent at most ten times a second).
@@ -204,6 +205,15 @@ struct State {
     enc_pending: HashMap<(String, usize), i32>,
     slider_pending: HashMap<(String, usize), u16>,
     volume: Sender<volume::Cmd>,
+}
+
+/// Buttons being pressed one at a time so the app learns which is which.
+struct Learn {
+    dev: String,
+    /// The pins of the temporary setup, when the pins themselves are being found.
+    probe: Option<Vec<u8>>,
+    places: Vec<(u8, u8)>,
+    got: Vec<usize>,
 }
 
 /// A device made in the app. It may or may not have been written to a board.
@@ -279,8 +289,11 @@ impl App {
             _ => (None, false),
         };
         let title = live.map(str::to_string).unwrap_or(title);
+        let (row, col) = dev.desc.positions().get(input).copied().unwrap_or((0, 0));
         let look = self.effective_icon(st, dev, input).and_then(|s| self.look(&s));
         KeyInfo {
+            row: row as i32,
+            col: col as i32,
             title: if label.is_empty() { title } else { label.to_string() }.into(),
             subtitle: sub.into(),
             kind,
@@ -601,7 +614,7 @@ impl App {
                 extras.push(self.tile(&st, dev, *k, format!("E{n} PUSH")));
             } else {
                 // Keep three tiles per encoder so the rows line up: a quiet placeholder.
-                extras.push(KeyInfo { title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, draft: false, warn: false, caption: format!("E{n}").into(), input: -1, icon_text: "".into(), icon: slint::Image::default(), has_icon: false, icon_is_image: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false, icon_bg2: icons::color("1B1E24"), icon_has_grad: false, icon_border: icons::color("FFFFFF"), icon_has_border: false, icon_scale: 0.4 });
+                extras.push(KeyInfo { row: 0, col: 0, title: "No button".into(), subtitle: "".into(), kind: 0, pressed: false, selected: false, draft: false, warn: false, caption: format!("E{n}").into(), input: -1, icon_text: "".into(), icon: slint::Image::default(), has_icon: false, icon_is_image: false, icon_fg: icons::color("FFFFFF"), icon_bg: icons::color("1B1E24"), icon_has_bg: false, icon_bg2: icons::color("1B1E24"), icon_has_grad: false, icon_border: icons::color("FFFFFF"), icon_has_border: false, icon_scale: 0.4 });
             }
             extras.push(self.tile(&st, dev, dev.caps.keys + 2 * e, format!("E{n} R")));
         }
@@ -650,7 +663,7 @@ impl App {
                         let m = st.cfg.slider(&d.id, i);
                         SliderInfo {
                             name: format!("Slider {}", i + 1).into(),
-                            value: *v as f32 / 1023.0,
+                            value: st.cfg.travel.get(&(d.id.clone(), i)).copied().unwrap_or_default().position(*v),
                             selected: st.sel_slider == Some(i),
                             mapping: integrations::slider_summary(&m.kind, &m.arg).into(),
                         }
@@ -918,8 +931,22 @@ impl App {
             .enumerate()
             .map(|(s, raw)| {
                 let c = st.cfg.slider_calib(&d.id, s);
-                let position = *raw as f32 / 1023.0;
-                TestSlider { raw: *raw as i32, position, level: c.level(position), low: c.min as f32, high: c.max as f32, log: c.log }
+                let t = st.cfg.travel.get(&(d.id.clone(), s)).copied().unwrap_or_default();
+                let position = t.position(*raw);
+                // What is sent across the whole travel of the pot, for the graph.
+                let curve: Vec<f32> = (0..=32u16).map(|k| c.level(t.position((k as u32 * 1023 / 32) as u16))).collect();
+                TestSlider {
+                    raw: *raw as i32,
+                    position,
+                    level: c.level(position),
+                    low: c.min as f32,
+                    high: c.max as f32,
+                    log: c.log,
+                    min: t.min as i32,
+                    max: t.max as i32,
+                    bend: t.bend as f32,
+                    curve: ModelRc::from(Rc::new(VecModel::from(curve))),
+                }
             })
             .collect();
         b.set_test_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
@@ -940,6 +967,143 @@ impl App {
             st.cfg.save();
         }
         self.refresh_test();
+    }
+
+    /// Where a slider's travel ends and how its response bends. `end`: 1 takes the reading now as the bottom,
+    /// 2 as the top, 3 goes back to the plain readings, 0 only changes the bend.
+    fn test_travel(&self, index: i32, end: i32, bend: f32) {
+        {
+            let mut st = self.st.borrow_mut();
+            let Some((id, raw)) = st.dev().map(|d| (d.id.clone(), d.sliders.get(index.max(0) as usize).copied().unwrap_or(0))) else { return };
+            let key = (id, index.max(0) as usize);
+            let t = st.cfg.travel.get(&key).copied().unwrap_or_default();
+            let t = match end {
+                1 => calib::Travel::new(raw, t.max, t.bend as i32),
+                2 => calib::Travel::new(t.min, raw, t.bend as i32),
+                3 => calib::Travel::default(),
+                _ => calib::Travel::new(t.min, t.max, bend.round() as i32),
+            };
+            st.cfg.travel.insert(key, t);
+            st.cfg.save();
+        }
+        self.refresh_test();
+        self.refresh_sliders();
+    }
+
+    // ---- learning which button is which ----
+
+    fn learn_start(&self, pins_too: bool) {
+        if self.wiz_form(|f, _| f.to_descriptor().map(|d| (d, f.chip, f.can_learn_pins(), f.free_key_pins()))).is_none() {
+            return self.toast("Pick a device first.");
+        }
+        let Some(Ok((desc, chip, can_pins, free))) = self.wiz_form(|f, _| f.to_descriptor().map(|d| (d, f.chip, f.can_learn_pins(), f.free_key_pins()))) else {
+            return self.toast("Finish the setup first: something is not a valid pin.");
+        };
+        let total = desc.grid_keys();
+        if total == 0 {
+            return self.toast("Add some buttons first.");
+        }
+        let Some((dev, name, _)) = self.wiz_write_plan() else {
+            return self.toast("Plug in the board this is for, with OpenDesk firmware, first.");
+        };
+        let probe = if pins_too {
+            if !can_pins {
+                return self.toast("Finding pins works when every button has its own pin, in one group.");
+            }
+            // Every free pin becomes a button for a moment. Pins are only read, never driven.
+            let mut p = desc.clone();
+            let mut pins = free;
+            pins.truncate(if chip == Chip::ProMicro { 18 } else { 29 });
+            p.grid = (1, pins.len() as u8);
+            p.keys = opendesk_device::descriptor::Keys::Direct(pins.clone());
+            p.layout.clear();
+            p.pages = 1;
+            p.indicator = opendesk_device::descriptor::Indicator::None;
+            let answer = rfd::MessageDialog::new()
+                .set_title("Find the button pins")
+                .set_description(format!("This writes a temporary setup to \"{name}\" so every free pin reports presses, then asks you to press each button. Continue?"))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return;
+            }
+            let _ = self.cmd.send(Cmd::WriteDescriptor { dev: dev.clone(), desc: p });
+            Some(pins)
+        } else {
+            if !self.st.borrow().devs.iter().any(|d| d.id == dev && d.desc.grid_keys() == total) {
+                return self.toast("Write this setup to the board first, then learn the positions.");
+            }
+            None
+        };
+        self.st.borrow_mut().learn = Some(Learn { dev, probe, places: desc.positions(), got: Vec::new() });
+        self.ui().global::<Backend>().set_learn_open(true);
+        self.learn_show();
+    }
+
+    fn learn_show(&self) {
+        let st = self.st.borrow();
+        let Some(l) = &st.learn else { return };
+        // Places are asked for row by row.
+        let mut order: Vec<(u8, u8)> = l.places.clone();
+        order.sort();
+        let keys: Vec<LearnKey> = order
+            .iter()
+            .enumerate()
+            .map(|(n, &(r, c))| LearnKey { row: r as i32, col: c as i32, number: n as i32 + 1, state: if n < l.got.len() { 2 } else if n == l.got.len() { 1 } else { 0 } })
+            .collect();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        b.set_learn_text(format!("Press the highlighted button on your deck ({} of {}).", l.got.len() + 1, order.len()).into());
+        b.set_learn_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+    }
+
+    /// A press while learning. True when it was taken for that.
+    fn learn_press(&self, dev: &str, input: usize) -> bool {
+        let done = {
+            let mut st = self.st.borrow_mut();
+            let Some(l) = st.learn.as_mut().filter(|l| l.dev == dev) else { return false };
+            let limit = l.probe.as_ref().map_or(l.places.len(), Vec::len);
+            if input >= limit || l.got.contains(&input) {
+                return true;
+            }
+            l.got.push(input);
+            if l.got.len() == l.places.len() { st.learn.take() } else { None }
+        };
+        match done {
+            Some(l) => self.learn_finish(l),
+            None => self.learn_show(),
+        }
+        true
+    }
+
+    fn learn_finish(&self, l: Learn) {
+        self.ui().global::<Backend>().set_learn_open(false);
+        let mut order = l.places.clone();
+        order.sort();
+        self.wiz_form(|f, _| match &l.probe {
+            Some(pins) => {
+                let found: Vec<u8> = l.got.iter().map(|&i| pins[i]).collect();
+                f.set_learned_pins(&found, &order);
+            }
+            None => {
+                let mut layout = l.places.clone();
+                for (n, &key) in l.got.iter().enumerate() {
+                    layout[key] = order[n];
+                }
+                f.layout = layout;
+            }
+        });
+        self.wiz_show();
+        self.toast("All buttons learned. Write it to the board to keep it.");
+        self.wiz_write();
+    }
+
+    fn learn_cancel(&self) {
+        let probed = self.st.borrow_mut().learn.take().is_some_and(|l| l.probe.is_some());
+        self.ui().global::<Backend>().set_learn_open(false);
+        if probed {
+            self.toast("The board still has the temporary setup: write your setup to restore it.");
+        }
     }
 
     // ---- the keycap printout ----
@@ -1060,7 +1224,8 @@ impl App {
         let decks: Vec<DeckArt> = st
             .devs
             .iter()
-            .map(|d| {
+            .enumerate()
+            .map(|(index, d)| {
                 let (rows, cols) = d.desc.grid;
                 let keys: Vec<KeyInfo> = (0..d.desc.grid_keys()).map(|i| self.tile(st, d, i, String::new())).collect();
                 let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
@@ -1078,6 +1243,7 @@ impl App {
                     parts.push("screen".to_string());
                 }
                 DeckArt {
+                    index: index as i32,
                     name: st.cfg.display_name(&d.id, &d.caps.name).into(),
                     detail: parts.join(", ").into(),
                     port: d.port.as_str().into(),
@@ -1539,17 +1705,20 @@ impl App {
 
     /// Sends the latest slider positions to what they control. Called ten times a second.
     fn flush_sliders(&self) {
-        let (pending, st_volume, mappings): (Vec<((String, usize), u16)>, Sender<volume::Cmd>, Vec<(PcAction, calib::Calib)>) = {
+        let (pending, st_volume, mappings): (Vec<((String, usize), u16)>, Sender<volume::Cmd>, Vec<(PcAction, calib::Calib, f32)>) = {
             let mut st = self.st.borrow_mut();
             if st.slider_pending.is_empty() {
                 return;
             }
             let pending: Vec<_> = st.slider_pending.drain().collect();
-            let mappings = pending.iter().map(|((d, i), _)| (st.cfg.slider(d, *i), st.cfg.slider_calib(d, *i))).collect();
+            let mappings = pending
+                .iter()
+                .map(|((d, i), v)| (st.cfg.slider(d, *i), st.cfg.slider_calib(d, *i), st.cfg.travel.get(&(d.clone(), *i)).copied().unwrap_or_default().position(*v)))
+                .collect();
             (pending, st.volume.clone(), mappings)
         };
-        for (((_, _), v), (m, calib)) in pending.into_iter().zip(mappings) {
-            let level = calib.level((v as f32 / 1023.0).clamp(0.0, 1.0));
+        for (_, (m, calib, position)) in pending.into_iter().zip(mappings) {
+            let level = calib.level(position);
             match m.kind.as_str() {
                 "volume.master" => drop(st_volume.send(volume::Cmd::Set(level))),
                 "obs.input" if !m.arg.trim().is_empty() => {
@@ -2659,6 +2828,22 @@ impl App {
         b.set_wiz_screen_index(wizard::choice_index(&form).and_then(|c| choices.iter().position(|&i| i == c)).map_or(0, |i| i as i32 + 1));
         b.set_wiz_has_screen(form.screen.is_some());
         b.set_wiz_key_count(form.key_total() as i32);
+        {
+            let mut copy = form.clone();
+            let groups: Vec<GroupRow> = (0..=form.more.len())
+                .map(|g| {
+                    let (matrix, rows, cols) = copy.group_shape(g);
+                    GroupRow { matrix, rows: rows as i32, cols: cols as i32 }
+                })
+                .collect();
+            b.set_wiz_groups(ModelRc::from(Rc::new(VecModel::from(groups))));
+            let (places, grid) = form.to_descriptor().map_or((Vec::new(), (0, 0)), |d| (d.positions(), d.grid));
+            let keys: Vec<LearnKey> = places.iter().enumerate().map(|(i, &(r, c))| LearnKey { row: r as i32, col: c as i32, number: i as i32 + 1, state: 0 }).collect();
+            b.set_wiz_layout(ModelRc::from(Rc::new(VecModel::from(keys))));
+            b.set_wiz_grid_rows(grid.0 as i32);
+            b.set_wiz_grid_cols(grid.1 as i32);
+            b.set_wiz_can_find_pins(form.can_learn_pins());
+        }
         let listed = |s: &str| s.split(',').filter(|x| !x.trim().is_empty()).count() as i32;
         b.set_wiz_row_count(listed(&form.matrix_rows));
         b.set_wiz_col_count(listed(&form.matrix_cols));
@@ -2922,6 +3107,23 @@ impl App {
             "rows" => f.change_matrix(true, v == 1),
             "cols" => f.change_matrix(false, v == 1),
             "enc" => f.change_encoders(v == 1),
+            "addgroup" => f.add_group(v == 1),
+            "delgroup" => {
+                f.remove_group();
+                Ok(())
+            }
+            k if k.starts_with("g:") => {
+                let mut at = k[2..].split(':');
+                let (g, what) = (at.next().and_then(|x| x.parse().ok()).unwrap_or(0), at.next());
+                f.change_group(g, what == Some("rows"), v == 1)
+            }
+            k if k.starts_with("place:") => {
+                let n: Vec<usize> = k[6..].split(':').filter_map(|x| x.parse().ok()).collect();
+                if let [key, row, col] = n[..] {
+                    f.place_key(key, row as u8, col as u8);
+                }
+                Ok(())
+            }
             "slider" => f.change_sliders(v == 1),
             _ => {
                 wiz_set(f, kind, v, &kinds_for_screen);
@@ -3020,6 +3222,10 @@ impl App {
         let Some((dev, name, desc)) = self.wiz_write_plan() else {
             return self.toast("Connect a board with OpenDesk firmware and the same chip to write this to.");
         };
+        let old = self.st.borrow().devs.iter().any(|d| d.id == dev && d.caps.groups == 0 && d.caps.chip_kind().is_some_and(|c| desc.needs_groups_firmware(c)));
+        if old {
+            return self.toast("This setup needs firmware 2.3. Choose Update firmware on the Devices page first.");
+        }
         let answer = rfd::MessageDialog::new()
             .set_title("Write to device")
             .set_description(format!(
@@ -3151,6 +3357,9 @@ impl App {
                 self.wiz_show();
             }
             DevMsg::Down(id, i) => {
+                if self.learn_press(&id, i) {
+                    return;
+                }
                 {
                     let mut st = self.st.borrow_mut();
                     if let Some(d) = st.devs.iter_mut().find(|d| d.id == id) {
@@ -3662,6 +3871,7 @@ fn main() {
             enc_ids: Vec::new(),
             pc_choices: Vec::new(),
             cap_sizes: HashMap::new(),
+            learn: None,
             ed_icon: None,
             picker_tab: 0,
             sel_slider: None,
@@ -3796,6 +4006,12 @@ fn main() {
         b.on_test_calibrate(move |enc, i, low, high, log| a.test_calibrate(enc, i, low, high, log));
         let a = app.clone();
         b.on_print_start(move || a.refresh_print_keys());
+        let a = app.clone();
+        b.on_test_travel(move |i, end, bend| a.test_travel(i, end, bend));
+        let a = app.clone();
+        b.on_learn_start(move |pins| a.learn_start(pins));
+        let a = app.clone();
+        b.on_learn_cancel(move || a.learn_cancel());
         let a = app.clone();
         b.on_print_cycle(move |i| a.print_cycle(i));
         let a = app.clone();
@@ -4005,6 +4221,9 @@ fn main() {
                         for _ in 0..times {
                             a.wiz_choice(kind, 1);
                         }
+                    }
+                    if step == 2 {
+                        a.wiz_choice("addgroup", 1);
                     }
                     b.set_device_step(step);
                 }

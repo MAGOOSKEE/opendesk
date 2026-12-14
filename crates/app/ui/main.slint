@@ -21,6 +21,9 @@ export struct SpRow {
 }
 
 export struct KeyInfo {
+    // Where the key sits on the deck.
+    row: int,
+    col: int,
     title: string,
     subtitle: string,
     // 0 none, 1 shortcut, 2 media, 3 text, 4 PC action
@@ -135,6 +138,10 @@ export struct TestEncoder {
 }
 
 export struct TestSlider {
+    min: int,
+    max: int,
+    bend: float,
+    curve: [float],
     raw: int,
     position: float,
     level: float,
@@ -149,7 +156,22 @@ export struct PrintKey {
     h: int,
 }
 
+export struct GroupRow {
+    matrix: bool,
+    rows: int,
+    cols: int,
+}
+
+// A key in a layout: state 0 waiting, 1 press it now, 2 done.
+export struct LearnKey {
+    row: int,
+    col: int,
+    number: int,
+    state: int,
+}
+
 export struct DeckArt {
+    index: int,
     name: string,
     detail: string,
     port: string,
@@ -176,6 +198,17 @@ export global Backend {
     callback print-start();
     callback print-cycle(int);
     callback print-make(string, string, string, bool, bool);
+    callback test-travel(int, int, float);
+    in property <[GroupRow]> wiz-groups;
+    in property <[LearnKey]> wiz-layout;
+    in property <int> wiz-grid-rows;
+    in property <int> wiz-grid-cols;
+    in property <bool> wiz-can-find-pins;
+    in-out property <bool> learn-open;
+    in property <string> learn-text;
+    in property <[LearnKey]> learn-keys;
+    callback learn-start(bool);
+    callback learn-cancel();
     // Guided device setup: 0 closed, otherwise the step
     in-out property <int> device-step;
     in property <int> wiz-key-count;
@@ -848,10 +881,10 @@ component Tile inherits Rectangle {
 // A picture of a connected deck, drawn from what it has.
 component DeckPicture inherits Rectangle {
     in property <DeckArt> deck;
-    private property <length> cell: 44px;
+    in property <length> cell: 44px;
     private property <int> columns: max(root.deck.cols, 1);
-    private property <int> key-rows: root.deck.keys.length == 0 ? 0 : Math.ceil(root.deck.keys.length / root.columns);
-    private property <length> face: max(root.columns * root.cell, root.deck.encoders * 56px, 200px);
+    private property <int> key-rows: root.deck.keys.length == 0 ? 0 : max(root.deck.rows, 1);
+    private property <length> face: max(root.columns * root.cell, root.deck.encoders * 56px, root.cell * 4.5);
     private property <length> screen-h: !root.deck.screen ? 0px : (root.key-rows == 0 ? 110px : 52px);
     private property <length> knob-h: root.deck.encoders > 0 ? 56px : 0px;
     private property <length> side: root.deck.sliders.length * 30px;
@@ -920,8 +953,8 @@ component DeckPicture inherits Rectangle {
     }
 
     for k[i] in root.deck.keys: Rectangle {
-        x: 16px + (root.face - root.columns * root.cell) / 2 + Math.mod(i, root.columns) * root.cell + 3px;
-        y: 16px + root.screen-h + root.knob-h + Math.floor(i / root.columns) * root.cell + 3px;
+        x: 16px + (root.face - root.columns * root.cell) / 2 + k.col * root.cell + 3px;
+        y: 16px + root.screen-h + root.knob-h + k.row * root.cell + 3px;
         width: root.cell - 6px;
         height: root.cell - 6px;
         border-radius: 5px;
@@ -1052,14 +1085,32 @@ component Steps inherits Card {
 component Stepper inherits HorizontalLayout {
     in property <string> label;
     in property <int> value;
+    in property <length> label-width: 150px;
     callback less();
     callback more();
     spacing: 10px;
     alignment: start;
-    Text { text: root.label; color: Theme.text; font-size: 14px; vertical-alignment: center; width: 150px; }
+    Text { text: root.label; color: Theme.text; font-size: 14px; vertical-alignment: center; width: root.label-width; }
     Chip { text: "-"; width: 40px; enabled: root.value > 0; clicked => { root.less(); } }
     Text { text: root.value; color: Theme.text; font-size: 18px; font-weight: 700; width: 36px; horizontal-alignment: center; vertical-alignment: center; }
     Chip { text: "+"; width: 40px; clicked => { root.more(); } }
+}
+
+// The header of a part that can be folded away.
+component Fold inherits Rectangle {
+    in property <string> title;
+    in property <string> summary;
+    in property <bool> open;
+    callback toggle();
+    height: 36px;
+    border-radius: Theme.r-md;
+    background: fold-area.has-hover ? Theme.field-hi : Theme.field;
+    Text { x: 12px; text: (root.open ? "-  " : "+  ") + root.title; color: Theme.text; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+    Text { x: parent.width - self.width - 12px; width: parent.width - 180px; text: root.summary; color: Theme.dim; font-size: 11px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+    fold-area := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.toggle(); }
+    }
 }
 
 component Page inherits Rectangle {
@@ -1461,7 +1512,7 @@ export component MainWindow inherits Window {
                                 y: 12px;
                                 width: 20px;
                                 height: 20px;
-                                source: s.tab == 0 ? @image-url("../../../assets/icons/material/videocam.svg") : s.tab == 1 ? @image-url("../../../assets/icons/material/headphones.svg") : s.tab == 2 ? @image-url("../../../assets/icons/material/light_mode.svg") : s.tab == 3 ? @image-url("../../../assets/icons/material/home.svg") : @image-url("../../../assets/icons/material/lightbulb.svg");
+                                source: s.tab == 0 ? @image-url("../../../assets/brands/obsstudio.svg") : s.tab == 1 ? @image-url("../../../assets/brands/discord.svg") : s.tab == 2 ? @image-url("../../../assets/brands/elgato.svg") : s.tab == 3 ? @image-url("../../../assets/brands/homeassistant.svg") : @image-url("../../../assets/brands/philipshue.svg");
                                 colorize: s.state == 0 ? Theme.dim : Theme.text;
                             }
                             Rectangle {
@@ -1495,21 +1546,50 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    for d in Backend.decks: Card {
-                        height: picture.height + 96px;
-                        Text { x: 20px; y: 16px; text: d.name; color: Theme.text; font-size: 16px; font-weight: 700; }
-                        Text { x: 20px; y: 42px; text: d.detail + "  -  " + d.port; color: Theme.dim; font-size: 12px; }
-                        Chip {
-                            x: parent.width - self.width - 16px;
-                            y: 16px;
-                            width: 100px;
-                            text: "Edit keys";
-                            clicked => { Backend.page = 0; }
+                    if Backend.decks.length > 0: pager := Rectangle {
+                        height: 282px + (self.pages > 1 ? 44px : 0px);
+                        property <int> per-page: max(1, Math.floor(self.width / 290px));
+                        property <int> pages: Math.ceil(Backend.decks.length / self.per-page);
+                        property <int> page: 0;
+                        for d[i] in Backend.decks: Rectangle {
+                            visible: Math.floor(i / pager.per-page) == min(pager.page, pager.pages - 1);
+                            x: Math.mod(i, pager.per-page) * 290px;
+                            y: 0px;
+                            width: 280px;
+                            height: 272px;
+                            Card {
+                                border-color: open-deck.has-hover ? Theme.accent : Theme.rule;
+                            }
+                            Rectangle {
+                                x: 8px;
+                                y: 8px;
+                                width: 264px;
+                                height: 200px;
+                                clip: true;
+                                DeckPicture {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    // Small enough for the whole deck to fit the tile.
+                                    cell: min(34px, 170px / max(d.cols, 1), 90px / max(d.rows, 1));
+                                    deck: d;
+                                }
+                            }
+                            Text { x: 14px; y: 216px; width: parent.width - 28px; text: d.name; color: Theme.text; font-size: 14px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                            Text { x: 14px; y: 240px; width: parent.width - 28px; text: d.detail; color: Theme.dim; font-size: 11px; horizontal-alignment: center; overflow: elide; }
+                            open-deck := TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                clicked => { Backend.select-device(d.index); Backend.page = 0; }
+                            }
                         }
-                        picture := DeckPicture {
-                            x: (parent.width - self.width) / 2;
-                            y: 76px;
-                            deck: d;
+                        if self.pages > 1: HorizontalLayout {
+                            x: 0px;
+                            y: 282px;
+                            height: 34px;
+                            spacing: 8px;
+                            alignment: center;
+                            Chip { text: "<"; width: 44px; enabled: pager.page > 0; clicked => { pager.page -= 1; } }
+                            Text { text: (pager.page + 1) + " of " + pager.pages; color: Theme.dim; vertical-alignment: center; }
+                            Chip { text: ">"; width: 44px; enabled: pager.page < pager.pages - 1; clicked => { pager.page += 1; } }
                         }
                     }
                 }
@@ -1613,8 +1693,8 @@ export component MainWindow inherits Window {
 
                 // Key grid
                 for k[i] in Backend.keys: Tile {
-                    x: Math.mod(i, max(Backend.cols, 1)) * (tile + 10px);
-                    y: gy + Math.floor(i / max(Backend.cols, 1)) * (tile + 10px);
+                    x: k.col * (tile + 10px);
+                    y: gy + k.row * (tile + 10px);
                     size: tile;
                     info: k;
                     clicked => { Backend.select(k.input); }
@@ -2075,11 +2155,11 @@ export component MainWindow inherits Window {
                 height: 34px;
                 spacing: 6px;
                 alignment: start;
-                Chip { icon: @image-url("../../../assets/icons/material/videocam.svg"); text: "OBS Studio"; active: Backend.int-tab == 0; clicked => { Backend.int-tab = 0; } }
-                Chip { icon: @image-url("../../../assets/icons/material/headphones.svg"); text: "Discord"; active: Backend.int-tab == 1; clicked => { Backend.int-tab = 1; } }
-                Chip { icon: @image-url("../../../assets/icons/material/light_mode.svg"); text: "Key Light"; active: Backend.int-tab == 2; clicked => { Backend.int-tab = 2; } }
-                Chip { icon: @image-url("../../../assets/icons/material/home.svg"); text: "Home Assistant"; active: Backend.int-tab == 3; clicked => { Backend.int-tab = 3; } }
-                Chip { icon: @image-url("../../../assets/icons/material/lightbulb.svg"); text: "Hue"; active: Backend.int-tab == 4; clicked => { Backend.int-tab = 4; } }
+                Chip { icon: @image-url("../../../assets/brands/obsstudio.svg"); text: "OBS Studio"; active: Backend.int-tab == 0; clicked => { Backend.int-tab = 0; } }
+                Chip { icon: @image-url("../../../assets/brands/discord.svg"); text: "Discord"; active: Backend.int-tab == 1; clicked => { Backend.int-tab = 1; } }
+                Chip { icon: @image-url("../../../assets/brands/elgato.svg"); text: "Key Light"; active: Backend.int-tab == 2; clicked => { Backend.int-tab = 2; } }
+                Chip { icon: @image-url("../../../assets/brands/homeassistant.svg"); text: "Home Assistant"; active: Backend.int-tab == 3; clicked => { Backend.int-tab = 3; } }
+                Chip { icon: @image-url("../../../assets/brands/philipshue.svg"); text: "Hue"; active: Backend.int-tab == 4; clicked => { Backend.int-tab = 4; } }
             }
 
             // OBS
@@ -2388,6 +2468,7 @@ export component MainWindow inherits Window {
                 Chip { text: "+ New Pro Micro deck"; tone: Theme.ok; clicked => { Backend.wiz-new(0); } }
                 Chip { text: "+ New Pico deck"; tone: Theme.ok; clicked => { Backend.wiz-new(1); } }
                 Chip { text: "Guided setup"; active: true; clicked => { Backend.device-step = 1; } }
+                Chip { text: "Layout"; enabled: Backend.wiz-available; clicked => { Backend.device-step = 2; } }
                 Chip { text: "Test and calibrate"; enabled: Backend.has-device; clicked => { Backend.test-open = true; Backend.test-refresh(); } }
             }
 
@@ -2419,12 +2500,15 @@ export component MainWindow inherits Window {
                 content-height: form.preferred-height + 20px;
 
                 form := VerticalLayout {
+                    property <int> open: 1;
                     x: 0px;
                     y: 0px;
                     width: 540px;
                     spacing: 12px;
 
-                    Caption { text: "DEVICE"; }
+                    Fold { title: "Name and role"; open: form.open == 1; toggle => { form.open = form.open == 1 ? 0 : 1; } }
+                    if form.open == 1: VerticalLayout {
+                        spacing: 12px;
                     FieldList { fields: Backend.wiz-f0; section: 0; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
                     Caption { text: "ROLE"; }
                     HorizontalLayout {
@@ -2441,6 +2525,10 @@ export component MainWindow inherits Window {
                         font-size: 12px;
                         wrap: word-wrap;
                     }
+                    }
+                    Fold { title: "Buttons"; open: form.open == 2; toggle => { form.open = form.open == 2 ? 0 : 2; } }
+                    if form.open == 2: VerticalLayout {
+                        spacing: 12px;
                     if Backend.wiz-role != 1: VerticalLayout {
                         spacing: 12px;
                         Caption { text: "KEYS"; }
@@ -2460,7 +2548,10 @@ export component MainWindow inherits Window {
                         FieldList { fields: Backend.wiz-f1; section: 1; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
                     }
 
-                    Caption { text: "ROTARY ENCODERS"; }
+                    }
+                    Fold { title: "Rotary encoders"; open: form.open == 3; toggle => { form.open = form.open == 3 ? 0 : 3; } }
+                    if form.open == 3: VerticalLayout {
+                        spacing: 12px;
                     FieldList { fields: Backend.wiz-f2; section: 2; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
                     HorizontalLayout {
                         spacing: 6px;
@@ -2469,14 +2560,20 @@ export component MainWindow inherits Window {
                         Chip { text: "Two counts per click"; active: Backend.wiz-enc-half; clicked => { Backend.wiz-choice("enchalf", Backend.wiz-enc-half ? 0 : 1); } }
                     }
 
-                    Caption { text: "SLIDERS"; }
+                    }
+                    Fold { title: "Sliders"; open: form.open == 4; toggle => { form.open = form.open == 4 ? 0 : 4; } }
+                    if form.open == 4: VerticalLayout {
+                        spacing: 12px;
                     FieldList { fields: Backend.wiz-f3; section: 3; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
                     HorizontalLayout {
                         alignment: start;
                         Chip { text: "Invert"; active: Backend.wiz-slider-invert; clicked => { Backend.wiz-choice("sliderinv", Backend.wiz-slider-invert ? 0 : 1); } }
                     }
 
-                    Caption { text: "PAGES"; }
+                    }
+                    Fold { title: "Pages and page lights"; open: form.open == 5; toggle => { form.open = form.open == 5 ? 0 : 5; } }
+                    if form.open == 5: VerticalLayout {
+                        spacing: 12px;
                     HorizontalLayout {
                         spacing: 6px;
                         alignment: start;
@@ -2507,7 +2604,10 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Caption { text: "SCREEN"; }
+                    }
+                    Fold { title: "Screen"; open: form.open == 6; toggle => { form.open = form.open == 6 ? 0 : 6; } }
+                    if form.open == 6: VerticalLayout {
+                        spacing: 12px;
                     ComboBox {
                         model: Backend.wiz-screen-names;
                         current-index: Backend.wiz-screen-index;
@@ -2534,13 +2634,17 @@ export component MainWindow inherits Window {
                         Chip { text: "+ Add another screen"; tone: Theme.ok; clicked => { Backend.wiz-screen-add(); } }
                     }
 
-                    Caption { text: "BUZZER"; }
+                    }
+                    Fold { title: "Buzzer"; open: form.open == 7; toggle => { form.open = form.open == 7 ? 0 : 7; } }
+                    if form.open == 7: VerticalLayout {
+                        spacing: 12px;
                     FieldList { fields: Backend.wiz-f6; section: 6; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
                     HorizontalLayout {
                         spacing: 6px;
                         alignment: start;
                         Chip { text: "Click on page change"; active: Backend.wiz-beep; clicked => { Backend.wiz-choice("beep", Backend.wiz-beep ? 0 : 1); } }
                         Chip { text: "Sounds in menus"; active: Backend.wiz-sounds; clicked => { Backend.wiz-choice("sounds", Backend.wiz-sounds ? 0 : 1); } }
+                    }
                     }
                 }
             }
@@ -2614,8 +2718,11 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                     }
                     if Backend.sp-available: ScreenPagesPanel { }
+                    property <bool> pins-open: false;
                     FirmwarePanel { }
-                    Caption { text: "PINS"; }
+                    Fold { title: "Pin map"; open: rcol.pins-open; toggle => { rcol.pins-open = !rcol.pins-open; } }
+                    if rcol.pins-open: VerticalLayout {
+                    spacing: 10px;
                     Text {
                         text: "Click a pin field on the left, then click pins on the board to add or remove them.";
                         color: Theme.dim;
@@ -2638,6 +2745,7 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                     }
                     }
+                    }
                 }
             }
         }
@@ -2658,16 +2766,17 @@ export component MainWindow inherits Window {
                 content-height: ocol.preferred-height + 20px;
                 ocol := VerticalLayout {
                     width: min(parent.width, 600px) - 16px;
-                    spacing: 14px;
+                    property <int> open: 2;
+                    spacing: 8px;
                     alignment: start;
 
-                    Card {
+                    Fold { title: "Decks"; summary: "Screen, knob feedback, sounds"; open: ocol.open == 1; toggle => { ocol.open = ocol.open == 1 ? 0 : 1; } }
+                    if ocol.open == 1: Card {
                         height: dcol.preferred-height;
                         dcol := VerticalLayout {
                             padding: 20px;
                             spacing: 12px;
                             alignment: start;
-                            Caption { text: "DECKS"; }
                             if !Backend.has-screen: Text {
                                 text: "Screen brightness appears here when a deck with a screen is connected.";
                                 color: Theme.dim;
@@ -2714,13 +2823,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Card {
+                    Fold { title: "Startup"; summary: "Start with the computer, tray"; open: ocol.open == 2; toggle => { ocol.open = ocol.open == 2 ? 0 : 2; } }
+                    if ocol.open == 2: Card {
                         height: scol.preferred-height;
                         scol := VerticalLayout {
                             padding: 20px;
                             spacing: 14px;
                             alignment: start;
-                            Caption { text: "STARTUP"; }
                             Switch {
                                 text: "Start with the computer";
                                 checked <=> Backend.autostart;
@@ -2734,13 +2843,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Card {
+                    Fold { title: "Backup"; summary: "Export and import"; open: ocol.open == 3; toggle => { ocol.open = ocol.open == 3 ? 0 : 3; } }
+                    if ocol.open == 3: Card {
                         height: bcol.preferred-height;
                         bcol := VerticalLayout {
                             padding: 20px;
                             spacing: 10px;
                             alignment: start;
-                            Caption { text: "BACKUP"; }
                             Text {
                                 text: "Save every deck's keys, names, labels and actions to one file. Passwords and secrets are left out, so the file is safe to keep.";
                                 color: Theme.dim;
@@ -2756,13 +2865,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Card {
+                    Fold { title: "About"; summary: "Version and licence"; open: ocol.open == 4; toggle => { ocol.open = ocol.open == 4 ? 0 : 4; } }
+                    if ocol.open == 4: Card {
                         height: acol.preferred-height;
                         acol := VerticalLayout {
                             padding: 20px;
                             spacing: 8px;
                             alignment: start;
-                            Caption { text: "ABOUT"; }
                             Text { text: "OpenDesk " + Backend.version; color: Theme.text; font-size: 15px; font-weight: 700; }
                             Text {
                                 text: "An open-source way to build and run macro decks and mixers on Windows, macOS and Linux. Free for noncommercial use under the PolyForm Noncommercial License 1.0.0.";
@@ -2874,6 +2983,7 @@ export component MainWindow inherits Window {
                             Text { text: "Third-party software"; color: Theme.text; font-size: 17px; font-weight: 700; }
                             CreditLine { name: "Slint"; url: "https://slint.dev"; note: "The interface toolkit. Slint Royalty-free License 2.0."; }
                             CreditLine { name: "Material Symbols"; url: "https://fonts.google.com/icons"; note: "Key and sidebar icons, by Google. Apache License 2.0."; }
+                            CreditLine { name: "Simple Icons"; url: "https://simpleicons.org"; note: "The integration logos. CC0 1.0; the marks belong to their owners."; }
                             CreditLine { name: "Lexend"; url: "https://github.com/googlefonts/lexend"; note: "The typeface, copyright 2019 The Lexend Project Authors. SIL Open Font License 1.1."; }
                             CreditLine { name: "Rust libraries"; url: "https://crates.io"; note: "serialport, tungstenite, ureq, sysinfo, tray-icon, auto-launch, rfd and others, each under its own licence."; }
                             CreditLine { name: "Board firmware"; url: "https://github.com/earlephilhower/arduino-pico"; note: "Arduino core for AVR, arduino-pico, Adafruit libraries and HID-Project."; }
@@ -3157,27 +3267,56 @@ export component MainWindow inherits Window {
                     }
                 }
                 for s[n] in Backend.test-sliders: Card {
-                    height: 176px;
+                    height: 252px;
                     Text { x: 14px; y: 10px; text: "Slider " + (n + 1); color: Theme.text; font-weight: 700; }
+                    // What is sent, across the whole travel of the pot. The line marks where it is now.
                     Rectangle {
                         x: 14px;
-                        y: 44px;
-                        width: 150px;
-                        height: 10px;
-                        border-radius: 5px;
-                        background: Theme.field-hi;
-                        Rectangle { x: 0px; width: parent.width * s.position; height: parent.height; border-radius: 5px; background: Theme.accent; }
+                        y: 36px;
+                        width: 165px;
+                        height: 130px;
+                        background: #0b0c0e;
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        Rectangle { x: parent.width * s.raw / 1023; y: 0px; width: 1px; height: parent.height; background: Theme.warn; }
+                        for v[k] in s.curve: Rectangle {
+                            x: k * (parent.width - 5px) / 32;
+                            y: (1 - v) * (parent.height - 5px);
+                            width: 5px;
+                            height: 5px;
+                            border-radius: 2.5px;
+                            background: Theme.accent;
+                        }
                     }
-                    Text { x: 14px; y: 64px; text: "Raw " + s.raw + " of 1023"; color: Theme.dim; font-size: 11px; }
-                    Text { x: 14px; y: 82px; text: "Sends " + Math.round(s.level * 100) + "%"; color: Theme.text; font-size: 13px; }
-                    CalibEditor {
-                        x: 190px;
-                        y: 8px;
-                        width: parent.width - 204px;
-                        low: s.low;
-                        high: s.high;
-                        log: s.log;
-                        edited => { Backend.test-calibrate(false, n, self.low, self.high, self.log); }
+                    Text { x: 14px; y: 170px; text: "Raw " + s.raw + "  (travel " + s.min + " to " + s.max + ")"; color: Theme.dim; font-size: 11px; }
+                    Text { x: 14px; y: 188px; text: "Sends " + Math.round(s.level * 100) + "%"; color: Theme.text; font-size: 13px; }
+                    VerticalLayout {
+                        x: 195px;
+                        y: 10px;
+                        width: parent.width - 210px;
+                        height: parent.height - 20px;
+                        spacing: 6px;
+                        alignment: start;
+                        Caption { text: "CURVE: DRAG RIGHT FOR A LOG (AUDIO) POT"; }
+                        Slider {
+                            minimum: -100;
+                            maximum: 100;
+                            value: s.bend;
+                            released(v) => { Backend.test-travel(n, 0, self.value); }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Chip { text: "Bottom is here"; clicked => { Backend.test-travel(n, 1, 0); } }
+                            Chip { text: "Top is here"; clicked => { Backend.test-travel(n, 2, 0); } }
+                            Chip { text: "Reset"; clicked => { Backend.test-travel(n, 3, 0); } }
+                        }
+                        CalibEditor {
+                            low: s.low;
+                            high: s.high;
+                            log: s.log;
+                            edited => { Backend.test-calibrate(false, n, self.low, self.high, self.log); }
+                        }
                     }
                 }
             }
@@ -3224,7 +3363,7 @@ export component MainWindow inherits Window {
                     for p in 10: Rectangle { x: 96px; y: 24px + p * 17px; width: 9px; height: 9px; border-radius: 4.5px; background: #d9b86a; }
                 }
                 Text { x: 0px; width: parent.width; y: 262px; text: board; color: Theme.text; font-size: 15px; font-weight: 700; horizontal-alignment: center; }
-                Text { x: 0px; width: parent.width; y: 286px; text: i == 0 ? "Small, 4 slider pins" : "More pins and screens, 3 slider pins"; color: Theme.dim; font-size: 11px; horizontal-alignment: center; }
+                Text { x: 0px; width: parent.width; y: 286px; text: i == 0 ? "Small, 9 slider pins" : "More pins and screens, 3 slider pins"; color: Theme.dim; font-size: 11px; horizontal-alignment: center; }
                 pick := TouchArea {
                     mouse-cursor: MouseCursor.pointer;
                     clicked => {
@@ -3257,52 +3396,110 @@ export component MainWindow inherits Window {
             }
         }
 
-        if Backend.device-step == 2: VerticalLayout {
+        if Backend.device-step == 2: ScrollView {
             x: 0px;
             y: 0px;
-            width: 580px;
-            spacing: 12px;
-            alignment: start;
-            HorizontalLayout {
-                spacing: 6px;
+            width: 596px;
+            height: device-modal.body-height - 46px;
+            content-width: 580px;
+            content-height: buttons.preferred-height + 10px;
+            buttons := VerticalLayout {
+                width: 580px;
+                spacing: 8px;
                 alignment: start;
-                Chip { text: "One pin per button"; active: !Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 0); } }
-                Chip { text: "Button matrix"; active: Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 1); } }
-            }
-            if !Backend.wiz-matrix: Stepper {
-                label: "Buttons";
-                value: Backend.wiz-key-count;
-                less => { Backend.wiz-choice("keys", 0); }
-                more => { Backend.wiz-choice("keys", 1); }
-            }
-            if Backend.wiz-matrix: Stepper {
-                label: "Rows";
-                value: Backend.wiz-row-count;
-                less => { Backend.wiz-choice("rows", 0); }
-                more => { Backend.wiz-choice("rows", 1); }
-            }
-            if Backend.wiz-matrix: Stepper {
-                label: "Columns";
-                value: Backend.wiz-col-count;
-                less => { Backend.wiz-choice("cols", 0); }
-                more => { Backend.wiz-choice("cols", 1); }
-            }
-            // The buttons as they will sit on the deck
-            Rectangle {
-                height: 140px;
-                for n in min(Backend.wiz-key-count, 40): Rectangle {
-                    x: Math.mod(n, 10) * 40px;
-                    y: Math.floor(n / 10) * 34px;
-                    width: 34px;
-                    height: 28px;
-                    border-radius: 5px;
-                    background: #2a2c30;
-                    border-width: 1px;
-                    border-color: #43474d;
-                    Text { text: n + 1; color: Theme.dim; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                property <int> picked: -1;
+                for g[i] in Backend.wiz-groups: Card {
+                    height: 92px;
+                    Text { x: 12px; y: 10px; text: "Group " + (i + 1) + (g.matrix ? ": button matrix" : ": one pin per button"); color: Theme.text; font-weight: 700; font-size: 13px; }
+                    Stepper {
+                        x: 12px;
+                        y: 34px;
+                        width: 270px;
+                        height: 22px;
+                        label: "Rows";
+                        label-width: 70px;
+                        value: g.rows;
+                        less => { Backend.wiz-choice("g:" + i + ":rows", 0); }
+                        more => { Backend.wiz-choice("g:" + i + ":rows", 1); }
+                    }
+                    Stepper {
+                        x: 292px;
+                        y: 34px;
+                        width: 270px;
+                        height: 22px;
+                        label: "Columns";
+                        label-width: 70px;
+                        value: g.cols;
+                        less => { Backend.wiz-choice("g:" + i + ":cols", 0); }
+                        more => { Backend.wiz-choice("g:" + i + ":cols", 1); }
+                    }
                 }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    if Backend.wiz-groups.length == 1: Chip { text: "One pin per button"; active: !Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 0); } }
+                    if Backend.wiz-groups.length == 1: Chip { text: "Matrix"; active: Backend.wiz-matrix; clicked => { Backend.wiz-choice("matrix", 1); } }
+                    Chip { text: "+ Pin group"; tone: Theme.ok; clicked => { Backend.wiz-choice("addgroup", 0); } }
+                    Chip { text: "+ Matrix group"; tone: Theme.ok; clicked => { Backend.wiz-choice("addgroup", 1); } }
+                    if Backend.wiz-groups.length > 1: Chip { text: "Remove last"; clicked => { Backend.wiz-choice("delgroup", 0); } }
+                }
+                Caption { text: "LAYOUT: CLICK A BUTTON, THEN WHERE IT SHOULD GO"; }
+                board := Rectangle {
+                    property <int> across: min(15, Backend.wiz-grid-cols + 1);
+                    property <int> down: min(15, Backend.wiz-grid-rows + 1);
+                    property <length> cell: min(38px, 560px / max(self.across, 1));
+                    height: self.down * self.cell;
+                    for slot in self.across * self.down: Rectangle {
+                        x: Math.mod(slot, max(parent.across, 1)) * parent.cell + 2px;
+                        y: Math.floor(slot / max(parent.across, 1)) * parent.cell + 2px;
+                        width: parent.cell - 4px;
+                        height: parent.cell - 4px;
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: #2a2e36;
+                        TouchArea {
+                            clicked => {
+                                if (buttons.picked >= 0) {
+                                    Backend.wiz-choice("place:" + buttons.picked + ":" + Math.floor(slot / max(board.across, 1)) + ":" + Math.mod(slot, max(board.across, 1)), 0);
+                                    buttons.picked = -1;
+                                }
+                            }
+                        }
+                    }
+                    for k[i] in Backend.wiz-layout: Rectangle {
+                        x: k.col * parent.cell + 2px;
+                        y: k.row * parent.cell + 2px;
+                        width: parent.cell - 4px;
+                        height: parent.cell - 4px;
+                        border-radius: 5px;
+                        background: buttons.picked == i ? Theme.accent : #2a2c30;
+                        border-width: 1px;
+                        border-color: #43474d;
+                        Text { text: k.number; color: Theme.text; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => {
+                                if (buttons.picked >= 0 && buttons.picked != i) {
+                                    Backend.wiz-choice("place:" + buttons.picked + ":" + k.row + ":" + k.col, 0);
+                                    buttons.picked = -1;
+                                } else {
+                                    buttons.picked = buttons.picked == i ? -1 : i;
+                                }
+                            }
+                        }
+                    }
+                }
+                Caption { text: "DETECT BY PRESSING (NEEDS THE BOARD PLUGGED IN)"; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Chip { text: "Find pins and order"; enabled: Backend.wiz-can-find-pins && Backend.wiz-key-count > 0; clicked => { Backend.learn-start(true); } }
+                    Chip { text: "Learn order only"; enabled: Backend.wiz-key-count > 0; clicked => { Backend.learn-start(false); } }
+                }
+                property <bool> pins-open: false;
+                Fold { title: "Pins"; open: buttons.pins-open; toggle => { buttons.pins-open = !buttons.pins-open; } }
+                if buttons.pins-open: FieldList { fields: Backend.wiz-f1; section: 1; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
             }
-            FieldList { fields: Backend.wiz-f1; section: 1; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
         }
 
         if Backend.device-step == 3: VerticalLayout {
@@ -3312,7 +3509,7 @@ export component MainWindow inherits Window {
             spacing: 12px;
             alignment: start;
             Stepper {
-                label: "Encoders (up to 4)";
+                label: "Encoders (up to 8)";
                 value: Backend.wiz-enc-count;
                 less => { Backend.wiz-choice("enc", 0); }
                 more => { Backend.wiz-choice("enc", 1); }
@@ -3340,7 +3537,7 @@ export component MainWindow inherits Window {
             }
             FieldList { fields: Backend.wiz-f3; section: 3; edited(a, b, t) => { Backend.wiz-edit(a, b, t); } focused(a, b) => { Backend.wiz-focus(a, b); } }
             Chip { text: "Sliders move the wrong way (invert)"; active: Backend.wiz-slider-invert; clicked => { Backend.wiz-choice("sliderinv", Backend.wiz-slider-invert ? 0 : 1); } }
-            Text { text: "Once the device is written and connected, open Test and calibrate to watch each control and set its range."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+            Text { text: "Once the device is written and connected, open Test and calibrate to see each slider's response curve and set where its travel ends."; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
         }
 
         if Backend.device-step == 5: VerticalLayout {
@@ -3391,6 +3588,29 @@ export component MainWindow inherits Window {
             Text { text: "Step " + (Backend.device-step - 1) + " of 5"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
             Rectangle { }
             Chip { text: Backend.device-step == 6 ? "Done" : "Next"; active: true; clicked => { Backend.device-step = Backend.device-step == 6 ? 0 : Backend.device-step + 1; } }
+        }
+    }
+
+    // ---- Learning which button is which ----
+    if Backend.learn-open: Modal {
+        width: parent.width;
+        height: parent.height;
+        title: "Press each button";
+        panel-width: 720px;
+        panel-height: 520px;
+        close => { Backend.learn-cancel(); }
+
+        Text { x: 0px; y: 0px; text: Backend.learn-text; color: Theme.text; font-size: 14px; }
+        for k in Backend.learn-keys: Rectangle {
+            x: k.col * 44px;
+            y: 36px + k.row * 44px;
+            width: 40px;
+            height: 40px;
+            border-radius: 7px;
+            border-width: 1px;
+            border-color: Theme.rule;
+            background: k.state == 1 ? Theme.accent : (k.state == 2 ? Theme.ok : Theme.field);
+            Text { text: k.number; color: k.state == 0 ? Theme.dim : Theme.accent-ink; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
         }
     }
 

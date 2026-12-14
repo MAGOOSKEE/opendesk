@@ -4,14 +4,14 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_NAME "pico-2.2.0"
+#define FW_NAME "pico-2.3.0"
 #define CHIP_NAME "rp2040"
 #define SLOT_SIZE 32      // bytes per stored action
 #define SLOT_COUNT 256    // stored actions (8 KB of flash, see pico.ino)
 #define DESC_MAX 192      // descriptor blob limit
 #define MAX_KEYS 64       // grid keys + encoder push buttons
 #define MAX_KPINS 64      // entries in a direct key list (NONE entries allowed, as the Rust side allows them)
-#define MAX_ENC 4
+#define MAX_ENC 8
 #define MAX_SLIDERS 4
 #define MAX_PAGES 8
 #define MAX_SCREENS 4     // v2.2: the Pico drives up to 4 screens (a fifth screen tag is ignored)
@@ -103,13 +103,21 @@ struct Scr {
   uint8_t cs, dc, rst, bl, rot;   // TFTs
 };
 
+
+// v2.3: the grid keys may come from several groups, each direct or a matrix (tags 4 and 5 may repeat).
+#define MAX_GROUPS 4
+struct KeyGroup {
+  uint8_t matrix, diode, nRows, nCols;
+  uint8_t start;           // first pin of this group in kpin
+  uint8_t first, n;        // its keys: first index and count
+};
+
 struct Cfg {
   uint8_t role;
   uint8_t gridRows, gridCols;
-  uint8_t matrix;          // 0 direct, 1 matrix
-  uint8_t diode;           // matrix only: 0 none, 1 anode on column, 2 anode on row
+  uint8_t nGroups;
+  KeyGroup grp[MAX_GROUPS];
   uint8_t nGrid;           // keys in the grid
-  uint8_t nRows, nCols;    // matrix size
   uint8_t kpin[MAX_KPINS]; // direct: one pin per key; matrix: row pins then column pins
   uint8_t nX;              // extra keys: encoder push buttons
   uint8_t xpin[MAX_ENC];
@@ -203,6 +211,8 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
   if (b[3] != len - 4) return "length";
 
   bool haveGrid = false, haveScreenTag = false, haveKeys = false;
+  bool haveLayout = false;
+  uint8_t nPins = 0;
   uint16_t i = 4;
   while (i + 2 <= len) {
     uint8_t tag = b[i], n = b[i + 1];
@@ -225,29 +235,44 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
       case 3:
         if (n >= 2) { c.gridRows = v[0]; c.gridCols = v[1]; haveGrid = true; }
         break;
-      case 4:  // keys, direct
-        if (n > MAX_KPINS) return "keys";
-        memcpy(c.kpin, v, n);
-        c.matrix = 0;
-        c.nGrid = n;
+      case 4: {  // keys, direct
+        if (c.nGroups >= MAX_GROUPS || nPins + n > MAX_KPINS || c.nGrid + n > MAX_KEYS) return "keys";
+        if (!n) break;
+        KeyGroup &g = c.grp[c.nGroups++];
+        g.matrix = 0;
+        g.start = nPins;
+        g.first = c.nGrid;
+        g.n = n;
+        memcpy(c.kpin + nPins, v, n);
+        nPins += n;
+        c.nGrid += n;
         haveKeys = true;
         break;
+      }
       case 5: {  // keys, matrix
         if (n < 3) return "matrix";
         uint8_t nr = v[1], nc = v[2];
         if (v[0] > 2 || nr < 1 || nc < 1 || n != 3 + nr + nc) return "matrix";
-        if (nr + nc > 26 || nr * nc > MAX_KEYS) return "keys";
+        if (c.nGroups >= MAX_GROUPS || nPins + nr + nc > MAX_KPINS || c.nGrid + nr * nc > MAX_KEYS) return "keys";
         for (uint8_t k = 0; k < nr + nc; k++)
           if (v[3 + k] == NONE) return "matrix";
-        memcpy(c.kpin, v + 3, nr + nc);
-        c.matrix = 1;
-        c.diode = v[0];
-        c.nRows = nr;
-        c.nCols = nc;
-        c.nGrid = nr * nc;
+        KeyGroup &g = c.grp[c.nGroups++];
+        g.matrix = 1;
+        g.diode = v[0];
+        g.nRows = nr;
+        g.nCols = nc;
+        g.start = nPins;
+        g.first = c.nGrid;
+        g.n = nr * nc;
+        memcpy(c.kpin + nPins, v + 3, nr + nc);
+        nPins += nr + nc;
+        c.nGrid += nr * nc;
         haveKeys = true;
         break;
       }
+      case 11:  // v2.3: where each key sits. Only the app draws it; its presence frees the grid shape.
+        haveLayout = true;
+        break;
       case 6:  // encoder
         if (n < 4) break;
         if (c.nEnc >= MAX_ENC) return "encoders";
@@ -364,11 +389,17 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
     return "keys";
   }
   if (c.nKeys > MAX_KEYS) return "keys";
+  bool single = c.nGroups == 1 && !haveLayout;
+  bool matrix = c.nGroups && c.grp[0].matrix;
   if (!haveGrid) {
-    c.gridRows = c.nGrid ? (c.matrix ? c.nRows : 1) : 0;
-    c.gridCols = c.nGrid ? (c.matrix ? c.nCols : c.nGrid) : 0;
+    c.gridRows = c.nGrid ? (matrix ? c.grp[0].nRows : 1) : 0;
+    c.gridCols = c.nGrid ? (matrix ? c.grp[0].nCols : c.nGrid) : 0;
   }
-  if (c.matrix ? (c.gridRows != c.nRows || c.gridCols != c.nCols) : (c.gridRows * c.gridCols != c.nGrid)) return "grid";
+  if (c.nGrid && !single) {
+    if ((uint16_t)c.gridRows * c.gridCols < c.nGrid) return "grid";
+  } else if (matrix ? (c.gridRows != c.grp[0].nRows || c.gridCols != c.grp[0].nCols) : (c.gridRows * c.gridCols != c.nGrid)) {
+    return "grid";
+  }
   if ((uint16_t)c.pages * inputsPerPage(c) > SLOT_COUNT) return "slots";
   if (c.indicator == IND_SCREEN) {
     if (!haveScreenTag) return "no screen";
@@ -377,10 +408,10 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
 
   // Pins: all legal, none twice.
   uint32_t used = 0;
-  if (c.matrix) {
-    for (uint8_t k = 0; k < c.nRows + c.nCols; k++) TRY(claim(used, c.kpin[k]));
-  } else {
-    for (uint8_t k = 0; k < c.nGrid; k++) TRY(claim(used, c.kpin[k]));
+  for (uint8_t g = 0; g < c.nGroups; g++) {
+    const KeyGroup &grp = c.grp[g];
+    uint8_t pins = grp.matrix ? grp.nRows + grp.nCols : grp.n;
+    for (uint8_t k = 0; k < pins; k++) TRY(claim(used, c.kpin[grp.start + k]));
   }
   for (uint8_t e = 0; e < c.nEnc; e++) {
     TRY(claim(used, c.encA[e]));

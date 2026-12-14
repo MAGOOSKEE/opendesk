@@ -418,21 +418,21 @@ static void keyStep(uint8_t i, bool down, uint8_t now8) {
 
 // Matrix scan: one line is driven low at a time and the other side is read with pull ups. With the diode
 // anode on the row (mode 2) the columns are driven and the rows read; otherwise rows are driven.
-static void scanMatrix(uint8_t *down) {
-  bool colsDriven = cfg.diode == 2;
-  uint8_t nd = colsDriven ? cfg.nCols : cfg.nRows;
-  uint8_t nr = colsDriven ? cfg.nRows : cfg.nCols;
-  const uint8_t *dp = colsDriven ? cfg.kpin + cfg.nRows : cfg.kpin;
-  const uint8_t *rp = colsDriven ? cfg.kpin : cfg.kpin + cfg.nRows;
-  memset(down, 0, MAX_KEYS / 8);
+static void scanMatrix(const KeyGroup &g, uint8_t *down) {
+  bool colsDriven = g.diode == 2;
+  uint8_t nd = colsDriven ? g.nCols : g.nRows;
+  uint8_t nr = colsDriven ? g.nRows : g.nCols;
+  const uint8_t *pins = cfg.kpin + g.start;
+  const uint8_t *dp = colsDriven ? pins + g.nRows : pins;
+  const uint8_t *rp = colsDriven ? pins : pins + g.nRows;
   for (uint8_t d = 0; d < nd; d++) {
     pinMode(dp[d], OUTPUT);
     digitalWrite(dp[d], LOW);
     delayMicroseconds(8);
     for (uint8_t r = 0; r < nr; r++)
       if (digitalRead(rp[r]) == LOW) {
-        uint8_t idx = colsDriven ? r * cfg.nCols + d : d * cfg.nCols + r;
-        setBit(down, idx, true);
+        uint8_t idx = colsDriven ? r * g.nCols + d : d * g.nCols + r;
+        setBit(down, g.first + idx, true);
       }
     pinMode(dp[d], INPUT);  // back to high impedance
   }
@@ -441,16 +441,22 @@ static void scanMatrix(uint8_t *down) {
 static void scanKeys() {
   static uint8_t lastMs = 0;
   uint8_t now8 = (uint8_t)millis();
-  if (cfg.matrix) {
-    if (now8 != lastMs) {
-      lastMs = now8;
-      uint8_t down[MAX_KEYS / 8];
-      scanMatrix(down);
-      for (uint8_t k = 0; k < cfg.nGrid; k++) keyStep(k, getBit(down, k), now8);
+  bool tick = now8 != lastMs;  // matrices are scanned once a millisecond
+  uint8_t down[MAX_KEYS / 8];
+  if (tick) {
+    lastMs = now8;
+    memset(down, 0, sizeof(down));
+  }
+  for (uint8_t n = 0; n < cfg.nGroups; n++) {
+    const KeyGroup &g = cfg.grp[n];
+    if (g.matrix) {
+      if (!tick) continue;
+      scanMatrix(g, down);
+      for (uint8_t k = 0; k < g.n; k++) keyStep(g.first + k, getBit(down, g.first + k), now8);
+    } else {
+      for (uint8_t k = 0; k < g.n; k++)
+        if (cfg.kpin[g.start + k] != NONE) keyStep(g.first + k, digitalRead(cfg.kpin[g.start + k]) == LOW, now8);
     }
-  } else {
-    for (uint8_t k = 0; k < cfg.nGrid; k++)
-      if (cfg.kpin[k] != NONE) keyStep(k, digitalRead(cfg.kpin[k]) == LOW, now8);
   }
   for (uint8_t x = 0; x < cfg.nX; x++) keyStep(cfg.nGrid + x, digitalRead(cfg.xpin[x]) == LOW, now8);
 }
@@ -530,6 +536,18 @@ static uint16_t sliderValue(uint8_t i) {
   return v;
 }
 
+// analogRead() wants A6..A10 for the digital pins that double as analog inputs.
+static uint8_t adcPin(uint8_t p) {
+  switch (p) {
+    case 4: return A6;
+    case 6: return A7;
+    case 8: return A8;
+    case 9: return A9;
+    case 10: return A10;
+    default: return p;
+  }
+}
+
 static void pollSliders() {
   if (!cfg.nSl) return;
   uint8_t now8 = (uint8_t)millis();
@@ -537,8 +555,9 @@ static void pollSliders() {
     slSampleAt = now8;
     uint8_t i = slNext;
     slNext = (slNext + 1) % cfg.nSl;
-    analogRead(cfg.slPin[i]);                         // throw away: lets the ADC input settle after a mux change
-    uint16_t raw = analogRead(cfg.slPin[i]);
+    uint8_t ch = adcPin(cfg.slPin[i]);
+    analogRead(ch);                                   // throw away: lets the ADC input settle after a mux change
+    uint16_t raw = analogRead(ch);
     if (slFilt[i] == 0xFFFF) slFilt[i] = raw << 4;
     else slFilt[i] += ((int16_t)(raw << 4) - (int16_t)slFilt[i]) >> 2;   // low pass, 1/4 per sample
   }
@@ -638,7 +657,7 @@ static void cmdHello() {
   onum(cfg.nScr ? cfg.scr[0].cols : 0);
   osP(PSTR(" rows="));
   onum(cfg.nScr ? cfg.scr[0].rows : 0);
-  osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4"));
+  osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4 groups=4"));
   if (cfg.buzPin != NONE) osP(PSTR(" sounds=1"));      // BS is understood
   if (cfg.nScr) osP(PSTR(" boot=1"));   // logo and "App not found"
   osP(PSTR(" nscr="));                  // v2.2: how many screens, and the size of each
@@ -866,16 +885,19 @@ static void pollSerial() {
 // ---- main ----
 
 static void initPins() {
-  if (cfg.matrix) {
-    bool colsDriven = cfg.diode == 2;
-    for (uint8_t k = 0; k < cfg.nRows + cfg.nCols; k++) {
-      bool isRow = k < cfg.nRows;
-      bool driven = isRow != colsDriven;  // rows are driven unless mode 2
-      pinMode(cfg.kpin[k], driven ? INPUT : INPUT_PULLUP);
+  for (uint8_t n = 0; n < cfg.nGroups; n++) {
+    const KeyGroup &g = cfg.grp[n];
+    if (g.matrix) {
+      bool colsDriven = g.diode == 2;
+      for (uint8_t k = 0; k < g.nRows + g.nCols; k++) {
+        bool isRow = k < g.nRows;
+        bool driven = isRow != colsDriven;  // rows are driven unless mode 2
+        pinMode(cfg.kpin[g.start + k], driven ? INPUT : INPUT_PULLUP);
+      }
+    } else {
+      for (uint8_t k = 0; k < g.n; k++)
+        if (cfg.kpin[g.start + k] != NONE) pinMode(cfg.kpin[g.start + k], INPUT_PULLUP);
     }
-  } else {
-    for (uint8_t k = 0; k < cfg.nGrid; k++)
-      if (cfg.kpin[k] != NONE) pinMode(cfg.kpin[k], INPUT_PULLUP);
   }
   for (uint8_t x = 0; x < cfg.nX; x++) pinMode(cfg.xpin[x], INPUT_PULLUP);
   for (uint8_t e = 0; e < cfg.nEnc; e++) {

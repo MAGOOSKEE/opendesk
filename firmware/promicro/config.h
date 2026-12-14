@@ -5,14 +5,14 @@
 #include <avr/eeprom.h>
 #include <avr/pgmspace.h>
 
-#define FW_NAME "promicro-2.2.0"
+#define FW_NAME "promicro-2.3.0"
 #define PROTO_VERSION 2
 #define SLOT_SIZE 24      // bytes per stored action
 #define DESC_MAX 192      // descriptor blob limit
 #define MAX_KEYS 64       // grid keys + encoder push buttons
 #define MAX_PINS 18       // distinct usable GPIOs on the Pro Micro
-#define MAX_ENC 4
-#define MAX_SLIDERS 4
+#define MAX_ENC 8
+#define MAX_SLIDERS 9
 #define MAX_PAGES 8
 #define NONE 0xFF
 
@@ -40,6 +40,11 @@
 #define LEGAL_PINS 0x003DC7FFUL
 #define ANALOG_FIRST 18
 #define ANALOG_LAST 21
+
+// v2.3: pins 4, 6, 8, 9 and 10 are analog inputs too (A6 to A10), so a slider may use them.
+static inline bool isAnalog(uint8_t p) {
+  return (p >= ANALOG_FIRST && p <= ANALOG_LAST) || p == 4 || p == 6 || p == 8 || p == 9 || p == 10;
+}
 
 // Page indicators
 #define IND_NONE 0
@@ -72,13 +77,21 @@ struct Scr {
   uint8_t mode;      // SM_*
 };
 
+
+// v2.3: the grid keys may come from several groups, each direct or a matrix (tags 4 and 5 may repeat).
+#define MAX_GROUPS 4
+struct KeyGroup {
+  uint8_t matrix, diode, nRows, nCols;
+  uint8_t start;           // first pin of this group in kpin
+  uint8_t first, n;        // its keys: first index and count
+};
+
 struct Cfg {
   uint8_t role;
   uint8_t gridRows, gridCols;
-  uint8_t matrix;          // 0 direct, 1 matrix
-  uint8_t diode;           // matrix only: 0 none, 1 anode on column, 2 anode on row
+  uint8_t nGroups;
+  KeyGroup grp[MAX_GROUPS];
   uint8_t nGrid;           // keys in the grid
-  uint8_t nRows, nCols;    // matrix size
   uint8_t kpin[MAX_PINS];  // direct: one pin per key; matrix: row pins then column pins
   uint8_t nX;              // extra keys: encoder push buttons
   uint8_t xpin[MAX_ENC];
@@ -176,7 +189,8 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
   if (b[2] != 1) return PSTR("version");
   if (b[3] != len - 4) return PSTR("length");
 
-  bool haveGrid = false, haveScreenTag = false;
+  bool haveGrid = false, haveScreenTag = false, haveLayout = false;
+  uint8_t nPins = 0;
   uint8_t i = 4;
   while (i + 2 <= len) {
     uint8_t tag = b[i], n = b[i + 1];
@@ -199,27 +213,42 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
       case 3:
         if (n >= 2) { c.gridRows = v[0]; c.gridCols = v[1]; haveGrid = true; }
         break;
-      case 4:  // keys, direct
-        if (n > MAX_PINS) return PSTR("keys");
-        memcpy(c.kpin, v, n);
-        c.matrix = 0;
-        c.nGrid = n;
+      case 4: {  // keys, direct
+        if (c.nGroups >= MAX_GROUPS || nPins + n > MAX_PINS || c.nGrid + n > MAX_KEYS) return PSTR("keys");
+        if (!n) break;
+        KeyGroup &g = c.grp[c.nGroups++];
+        g.matrix = 0;
+        g.start = nPins;
+        g.first = c.nGrid;
+        g.n = n;
+        memcpy(c.kpin + nPins, v, n);
+        nPins += n;
+        c.nGrid += n;
         break;
+      }
       case 5: {  // keys, matrix
         if (n < 3) return PSTR("matrix");
         uint8_t nr = v[1], nc = v[2];
         if (v[0] > 2 || nr < 1 || nc < 1 || n != 3 + nr + nc) return PSTR("matrix");
-        if (nr + nc > MAX_PINS || nr * nc > MAX_KEYS) return PSTR("keys");
+        if (c.nGroups >= MAX_GROUPS || nPins + nr + nc > MAX_PINS || c.nGrid + nr * nc > MAX_KEYS) return PSTR("keys");
         for (uint8_t k = 0; k < nr + nc; k++)
           if (v[3 + k] == NONE) return PSTR("matrix");
-        memcpy(c.kpin, v + 3, nr + nc);
-        c.matrix = 1;
-        c.diode = v[0];
-        c.nRows = nr;
-        c.nCols = nc;
-        c.nGrid = nr * nc;
+        KeyGroup &g = c.grp[c.nGroups++];
+        g.matrix = 1;
+        g.diode = v[0];
+        g.nRows = nr;
+        g.nCols = nc;
+        g.start = nPins;
+        g.first = c.nGrid;
+        g.n = nr * nc;
+        memcpy(c.kpin + nPins, v + 3, nr + nc);
+        nPins += nr + nc;
+        c.nGrid += nr * nc;
         break;
       }
+      case 11:  // v2.3: where each key sits. Only the app draws it; its presence frees the grid shape.
+        haveLayout = true;
+        break;
       case 6:  // encoder
         if (n < 4) break;
         if (c.nEnc >= MAX_ENC) return PSTR("encoders");
@@ -233,7 +262,7 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
       case 7:  // slider
         if (n < 2) break;
         if (c.nSl >= MAX_SLIDERS) return PSTR("sliders");
-        if (v[0] < ANALOG_FIRST || v[0] > ANALOG_LAST) return PSTR("slider pin");
+        if (!isAnalog(v[0])) return PSTR("slider pin");
         c.slPin[c.nSl] = v[0];
         c.slFlags[c.nSl] = v[1];
         c.nSl++;
@@ -323,13 +352,17 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
   // role exactly 2 and at least one encoder. Anything else needs at least one key.
   if (c.nGrid == 0 && !(c.role == 2 && c.nEnc >= 1)) return PSTR("keys");
   if (c.nKeys > MAX_KEYS) return PSTR("keys");
+  bool single = c.nGroups == 1 && !haveLayout;
+  bool matrix = c.nGroups && c.grp[0].matrix;
   if (!haveGrid) {
-    c.gridRows = c.matrix ? c.nRows : (c.nGrid ? 1 : 0);
-    c.gridCols = c.matrix ? c.nCols : c.nGrid;
+    c.gridRows = matrix ? c.grp[0].nRows : (c.nGrid ? 1 : 0);
+    c.gridCols = matrix ? c.grp[0].nCols : c.nGrid;
   }
   if (c.nGrid == 0) {
     if (c.gridRows || c.gridCols) return PSTR("grid");
-  } else if (c.matrix ? (c.gridRows != c.nRows || c.gridCols != c.nCols) : (c.gridRows * c.gridCols != c.nGrid)) {
+  } else if (!single) {
+    if ((uint16_t)c.gridRows * c.gridCols < c.nGrid) return PSTR("grid");
+  } else if (matrix ? (c.gridRows != c.grp[0].nRows || c.gridCols != c.grp[0].nCols) : (c.gridRows * c.gridCols != c.nGrid)) {
     return PSTR("grid");
   }
   if ((uint16_t)c.pages * inputsPerPage(c) > SLOT_COUNT) return PSTR("slots");
@@ -340,10 +373,10 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
 
   // Pins: all legal, none twice. The I2C screens use the fixed pins 2 (SDA) and 3 (SCL).
   uint32_t used = 0;
-  if (c.matrix) {
-    for (uint8_t k = 0; k < c.nRows + c.nCols; k++) TRY(claim(used, c.kpin[k]));
-  } else {
-    for (uint8_t k = 0; k < c.nGrid; k++) TRY(claim(used, c.kpin[k]));
+  for (uint8_t g = 0; g < c.nGroups; g++) {
+    const KeyGroup &grp = c.grp[g];
+    uint8_t pins = grp.matrix ? grp.nRows + grp.nCols : grp.n;
+    for (uint8_t k = 0; k < pins; k++) TRY(claim(used, c.kpin[grp.start + k]));
   }
   for (uint8_t e = 0; e < c.nEnc; e++) {
     TRY(claim(used, c.encA[e]));

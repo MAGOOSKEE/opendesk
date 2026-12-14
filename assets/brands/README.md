@@ -1,0 +1,1 @@
+Integration logos from [Simple Icons](https://github.com/simple-icons/simple-icons), released under CC0 1.0. The marks themselves are trademarks of their owners and are used only to name what OpenDesk connects to.

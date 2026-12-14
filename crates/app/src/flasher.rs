@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub const PROMICRO_HEX: &str = include_str!("../../../firmware/bin/promicro-v2.hex");
 pub const PICO_UF2: &[u8] = include_bytes!("../../../firmware/bin/pico-v2.uf2");
 /// The version of the bundled firmware, shown in the window.
-pub const BUNDLED: &str = "2.2";
+pub const BUNDLED: &str = "2.3";
 
 /// True when a hello `fw=` string such as `promicro-2.1.0` names a version at least as new as the bundled firmware.
 pub fn firmware_is_current(fw: &str) -> bool {
@@ -560,10 +560,10 @@ mod tests {
 
     #[test]
     fn firmware_versions_are_compared() {
-        assert!(firmware_is_current("promicro-2.2.0"));
-        assert!(firmware_is_current("pico-2.2.1"));
+        assert!(firmware_is_current("promicro-2.3.0"));
+        assert!(firmware_is_current("pico-2.3.1"));
         assert!(firmware_is_current("pico-3.0"));
-        assert!(!firmware_is_current("promicro-2.1.0"), "the previous version is not current any more");
+        assert!(!firmware_is_current("promicro-2.2.0"), "the previous version is not current any more");
         assert!(!firmware_is_current("promicro-2.0.4"));
         assert!(!firmware_is_current("deck-1.0"));
         assert!(!firmware_is_current(""));

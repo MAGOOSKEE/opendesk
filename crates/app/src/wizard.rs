@@ -94,8 +94,23 @@ pub struct ScreenSlot {
     pub scr: [String; 8],
 }
 
+/// A button group after the first: the same fields the first group has in `Form`.
+#[derive(Clone, Debug, Default)]
+pub struct KeyGroup {
+    pub matrix: bool,
+    pub diode: u8,
+    pub rows: String,
+    pub cols: String,
+    pub key_pins: String,
+    pub matrix_rows: String,
+    pub matrix_cols: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Form {
+    pub more: Vec<KeyGroup>,
+    /// Places chosen for the keys; used when there is one for every key.
+    pub layout: Vec<(u8, u8)>,
     pub chip: Chip,
     pub name: String,
     pub role: u8,
@@ -106,7 +121,7 @@ pub struct Form {
     pub matrix_rows: String,
     pub matrix_cols: String,
     pub diode: u8,
-    pub enc: [String; 4],
+    pub enc: [String; 8],
     pub enc_reverse: bool,
     pub enc_half: bool,
     pub sliders: String,
@@ -183,6 +198,8 @@ impl Form {
     pub fn from_descriptor(d: &Descriptor, chip: Chip) -> Form {
         let mut f = Form {
             chip,
+            more: Vec::new(),
+            layout: d.layout.clone(),
             name: d.name.clone(),
             role: d.role,
             matrix: false,
@@ -220,7 +237,13 @@ impl Form {
                 f.matrix_cols = pins_text(chip, cols);
             }
         }
-        for (i, e) in d.encoders.iter().take(4).enumerate() {
+        for g in &d.more_keys {
+            f.more.push(match g {
+                Keys::Direct(p) => KeyGroup { diode: 1, key_pins: pins_text(chip, p), rows: "1".into(), cols: p.len().to_string(), ..KeyGroup::default() },
+                Keys::Matrix { diode, rows, cols } => KeyGroup { matrix: true, diode: *diode, matrix_rows: pins_text(chip, rows), matrix_cols: pins_text(chip, cols), ..KeyGroup::default() },
+            });
+        }
+        for (i, e) in d.encoders.iter().take(8).enumerate() {
             f.enc[i] = if e.button == NONE {
                 format!("{}, {}", pin_text(chip, e.a), pin_text(chip, e.b))
             } else {
@@ -337,6 +360,9 @@ impl Form {
     fn used_pins(&self) -> Vec<u8> {
         let mut lists = vec![&self.key_pins, &self.matrix_rows, &self.matrix_cols, &self.sliders, &self.led_pins, &self.strip_pin, &self.buzzer_pin];
         lists.extend(self.enc.iter());
+        for g in &self.more {
+            lists.extend([&g.key_pins, &g.matrix_rows, &g.matrix_cols]);
+        }
         let mut used: Vec<u8> = lists.iter().filter_map(|s| parse_pins(self.chip, s).ok()).flatten().collect();
         // A screen's pins count too.
         let screen_pins = |kind: Option<u8>, scr: &[String; 8]| -> Vec<u8> {
@@ -370,15 +396,39 @@ impl Form {
         self.cols.clear();
         self.enc = Default::default();
         self.sliders.clear();
+        self.more.clear();
+        self.layout.clear();
+    }
+
+    /// Pins a key could be wired to: everything no encoder, slider, light or screen uses.
+    pub fn free_key_pins(&self) -> Vec<u8> {
+        let mut rest = self.clone();
+        rest.key_pins.clear();
+        rest.matrix_rows.clear();
+        rest.matrix_cols.clear();
+        rest.more.clear();
+        let used = rest.used_pins();
+        self.chip.pins().into_iter().filter(|p| !used.contains(p)).collect()
+    }
+
+    /// Takes the wiring learned from presses: the pin of each place, in order.
+    pub fn set_learned_pins(&mut self, pins: &[u8], places: &[(u8, u8)]) {
+        self.key_pins = pins_text(self.chip, pins);
+        self.rows = String::new();
+        self.cols = String::new();
+        self.layout = places.to_vec();
+    }
+
+    /// Whether every key has its own pin in a single group, so the pins themselves can be learned.
+    pub fn can_learn_pins(&self) -> bool {
+        !self.matrix && self.more.is_empty()
     }
 
     pub fn key_total(&self) -> usize {
         let count = |s: &str| parse_pins(self.chip, s).map_or(0, |v| v.len());
-        if self.matrix {
-            count(&self.matrix_rows) * count(&self.matrix_cols)
-        } else {
-            count(&self.key_pins)
-        }
+        let group = |matrix: bool, keys: &str, rows: &str, cols: &str| if matrix { count(rows) * count(cols) } else { count(keys) };
+        group(self.matrix, &self.key_pins, &self.matrix_rows, &self.matrix_cols)
+            + self.more.iter().map(|g| group(g.matrix, &g.key_pins, &g.matrix_rows, &g.matrix_cols)).sum::<usize>()
     }
 
     pub fn encoder_count(&self) -> usize {
@@ -427,8 +477,8 @@ impl Form {
     }
 
     pub fn change_sliders(&mut self, add: bool) -> Result<(), String> {
-        if add && self.slider_count() >= self.chip.analog_pins().len().min(4) {
-            return Err(format!("A {} can read {} sliders.", self.chip.name(), self.chip.analog_pins().len().min(4)));
+        if add && self.slider_count() >= self.chip.analog_pins().len() {
+            return Err(format!("A {} can read {} sliders.", self.chip.name(), self.chip.analog_pins().len()));
         }
         self.change_list(Id::Sliders, add)
     }
@@ -441,8 +491,8 @@ impl Form {
             }
             return Ok(());
         }
-        if n >= 4 {
-            return Err("The board firmware handles up to 4 encoders.".into());
+        if n >= 8 {
+            return Err("The board firmware handles up to 8 encoders.".into());
         }
         // A, B and the push button.
         for _ in 0..3 {
@@ -453,6 +503,116 @@ impl Form {
             self.enc[n].push_str(&pin_text(self.chip, pin));
         }
         Ok(())
+    }
+
+    // ---- button groups and layout ----
+
+    /// Puts group `g`'s fields where the first group's are (and back again on the next call).
+    fn swap_group(&mut self, g: usize) {
+        let Some(other) = g.checked_sub(1).and_then(|k| self.more.get_mut(k)) else { return };
+        std::mem::swap(&mut self.matrix, &mut other.matrix);
+        std::mem::swap(&mut self.diode, &mut other.diode);
+        std::mem::swap(&mut self.rows, &mut other.rows);
+        std::mem::swap(&mut self.cols, &mut other.cols);
+        std::mem::swap(&mut self.key_pins, &mut other.key_pins);
+        std::mem::swap(&mut self.matrix_rows, &mut other.matrix_rows);
+        std::mem::swap(&mut self.matrix_cols, &mut other.matrix_cols);
+    }
+
+    /// (matrix, rows, columns) of group `g`.
+    pub fn group_shape(&mut self, g: usize) -> (bool, usize, usize) {
+        self.swap_group(g);
+        let count = |f: &Form, s: &str| parse_pins(f.chip, s).map_or(0, |v| v.len());
+        let shape = if self.matrix {
+            (true, count(self, &self.matrix_rows), count(self, &self.matrix_cols))
+        } else {
+            let n = count(self, &self.key_pins);
+            let across = self.cols.trim().parse().unwrap_or(n).clamp(1, n.max(1));
+            (false, n.div_ceil(across), if n == 0 { 0 } else { across })
+        };
+        self.swap_group(g);
+        shape
+    }
+
+    /// One row or column more or less in group `g`; for one pin per key the buttons follow rows x columns.
+    pub fn change_group(&mut self, g: usize, rows: bool, add: bool) -> Result<(), String> {
+        let (matrix, r, c) = self.group_shape(g);
+        self.layout.clear();
+        self.swap_group(g);
+        let result = if matrix {
+            self.change_matrix(rows, add)
+        } else {
+            let step = |v: usize| if add { v + 1 } else { v.saturating_sub(1) };
+            let (mut r, mut c) = if rows { (step(r), c.max(1)) } else { (r.max(1), step(c)) };
+            if r == 0 || c == 0 {
+                (r, c) = (0, 0);
+            }
+            if r > 15 || c > 15 {
+                Err("A layout is at most 15 by 15.".to_string())
+            } else {
+                self.resize_direct(r * c).map(|()| {
+                    self.rows = r.to_string();
+                    self.cols = c.to_string();
+                })
+            }
+        };
+        self.swap_group(g);
+        result
+    }
+
+    /// Adds or removes pins until the group has `n` keys; nothing changes when there are not enough pins.
+    fn resize_direct(&mut self, n: usize) -> Result<(), String> {
+        let before = self.key_pins.clone();
+        let mut have = parse_pins(self.chip, &before)?.len();
+        while have != n {
+            if let Err(e) = self.change_list(Id::KeyPins, have < n) {
+                self.key_pins = before;
+                return Err(e);
+            }
+            have = if have < n { have + 1 } else { have - 1 };
+        }
+        Ok(())
+    }
+
+    /// Typing rows and columns for one pin per key creates that many keys.
+    fn match_keys_to_grid(&mut self) {
+        let (Ok(r), Ok(c)) = (self.rows.trim().parse::<usize>(), self.cols.trim().parse::<usize>()) else { return };
+        if !self.matrix && (1..=64).contains(&(r * c)) && self.resize_direct(r * c).is_ok() {
+            self.layout.clear();
+        }
+    }
+
+    pub fn add_group(&mut self, matrix: bool) -> Result<(), String> {
+        if self.more.len() >= 3 {
+            return Err("A device has at most 4 button groups.".into());
+        }
+        self.more.push(KeyGroup { matrix, diode: 1, ..KeyGroup::default() });
+        let g = self.more.len();
+        let start = self.change_group(g, true, true).and_then(|()| if matrix { self.change_group(g, false, true) } else { Ok(()) });
+        if start.is_err() {
+            self.more.pop();
+        }
+        start
+    }
+
+    pub fn remove_group(&mut self) {
+        self.more.pop();
+        self.layout.clear();
+    }
+
+    /// Moves key `key` to (row, column); whatever was there takes its old place.
+    pub fn place_key(&mut self, key: usize, row: u8, col: u8) {
+        let Ok(d) = self.to_descriptor() else { return };
+        let mut layout = d.positions();
+        if key >= layout.len() {
+            return;
+        }
+        let old = layout[key];
+        if let Some(other) = layout.iter().position(|&p| p == (row, col)) {
+            layout[other] = old;
+        }
+        layout[key] = (row.min(14), col.min(14));
+        self.layout = layout;
     }
 
     pub fn to_descriptor(&self) -> Result<Descriptor, String> {
@@ -519,7 +679,37 @@ impl Form {
         } else {
             Some(Buzzer { pin: parse_pin(c, &self.buzzer_pin)?, beep_on_page: self.buzzer_beep, sounds: self.buzzer_sounds })
         };
+        let mut more_keys = Vec::new();
+        if self.role != ROLE_DISPLAY {
+            for g in &self.more {
+                let group = if g.matrix {
+                    Keys::Matrix { diode: g.diode, rows: parse_pins(c, &g.matrix_rows)?, cols: parse_pins(c, &g.matrix_cols)? }
+                } else {
+                    Keys::Direct(parse_pins(c, &g.key_pins)?)
+                };
+                if !group.is_empty() {
+                    more_keys.push(group);
+                }
+            }
+        }
+        let total = keys.len() + more_keys.iter().map(Keys::len).sum::<usize>();
+        let layout = if total == 0 {
+            Vec::new()
+        } else if self.layout.len() == total {
+            self.layout.clone()
+        } else if !more_keys.is_empty() {
+            default_layout(std::iter::once(&keys).chain(more_keys.iter()), grid.1)
+        } else {
+            Vec::new()
+        };
+        let grid = if layout.is_empty() {
+            grid
+        } else {
+            (layout.iter().map(|p| p.0).max().unwrap_or(0) + 1, layout.iter().map(|p| p.1).max().unwrap_or(0) + 1)
+        };
         Ok(Descriptor {
+            more_keys,
+            layout,
             name: self.name.trim().to_string(),
             role: if self.role == 0 { ROLE_DECK } else { self.role },
             grid,
@@ -554,7 +744,7 @@ impl Form {
                     ]
                 }
             }
-            Section::Encoders => (0..4)
+            Section::Encoders => (0..8)
                 .map(|i| f(Id::Enc(i), &format!("Encoder {}", i + 1), &self.enc[i], "A, B and button pins; leave empty if unused"))
                 .collect(),
             Section::Sliders => vec![f(Id::Sliders, "Slider pins", &self.sliders, "Analog pins, for example A0, A1")],
@@ -582,12 +772,18 @@ impl Form {
         let v = v.to_string();
         match id {
             Id::Name => self.name = v,
-            Id::Rows => self.rows = v,
-            Id::Cols => self.cols = v,
+            Id::Rows => {
+                self.rows = v;
+                self.match_keys_to_grid();
+            }
+            Id::Cols => {
+                self.cols = v;
+                self.match_keys_to_grid();
+            }
             Id::KeyPins => self.key_pins = v,
             Id::MatrixRows => self.matrix_rows = v,
             Id::MatrixCols => self.matrix_cols = v,
-            Id::Enc(i) => self.enc[i.min(3)] = v,
+            Id::Enc(i) => self.enc[i.min(7)] = v,
             Id::Sliders => self.sliders = v,
             Id::LedPins => self.led_pins = v,
             Id::StripPin => self.strip_pin = v,
@@ -601,6 +797,24 @@ impl Form {
             Id::BuzzerPin => self.buzzer_pin = v,
         }
     }
+}
+
+/// Groups side by side with a column between them.
+fn default_layout<'a>(groups: impl Iterator<Item = &'a Keys>, first_across: u8) -> Vec<(u8, u8)> {
+    let mut out = Vec::new();
+    let mut left = 0usize;
+    for (i, g) in groups.enumerate() {
+        let n = g.len();
+        let across = match g {
+            Keys::Matrix { cols, .. } => cols.len(),
+            Keys::Direct(_) if i == 0 => first_across as usize,
+            Keys::Direct(_) => n.min(5),
+        }
+        .max(1);
+        out.extend((0..n).map(|k| ((k / across).min(14) as u8, (left + k % across).min(14) as u8)));
+        left += across + 1;
+    }
+    out
 }
 
 /// The labels of the parameter fields of a screen kind.
@@ -705,6 +919,8 @@ mod tests {
             indicator: Indicator::Leds { pins: vec![0, 1, 21], active_low: true, fill: true },
             screen: None,
             more_screens: vec![],
+            more_keys: vec![],
+            layout: vec![],
             buzzer: Some(Buzzer { pin: 11, beep_on_page: true, sounds: true }),
         }
     }
@@ -784,6 +1000,24 @@ mod tests {
             f.change_sliders(true).unwrap();
         }
         assert!(f.change_sliders(true).is_err(), "a Pico has three analog pins");
+    }
+
+    #[test]
+    fn rows_and_columns_make_the_keys_and_groups_sit_side_by_side() {
+        let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        f.clear_inputs();
+        f.set(Id::Rows, "2");
+        f.set(Id::Cols, "3");
+        assert_eq!(f.key_total(), 6);
+        f.change_group(0, true, true).unwrap();
+        assert_eq!(f.group_shape(0), (false, 3, 3));
+        f.add_group(true).unwrap();
+        let d = f.to_descriptor().unwrap();
+        assert_eq!((d.grid_keys(), d.grid), (10, (3, 5)));
+        assert!(d.check(Chip::Pico, None).iter().all(|p| !p.error), "{:?}", d.check(Chip::Pico, None));
+        f.place_key(0, 0, 1);
+        let d = f.to_descriptor().unwrap();
+        assert_eq!((d.layout[0], d.layout[1]), ((0, 1), (0, 0)));
     }
 
     #[test]

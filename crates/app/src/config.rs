@@ -63,6 +63,8 @@ pub struct Config {
     pub start_hidden: bool,
     /// The sidebar shows icons only.
     pub sidebar_collapsed: bool,
+    /// What each slider's readings mean, by (device, slider). Missing means as read.
+    pub travel: HashMap<(String, usize), crate::calib::Travel>,
     /// OBS has answered at least once, so its actions are worth offering while it is closed.
     pub obs_linked: bool,
     /// Brightness of deck screens in percent. None means full.
@@ -370,6 +372,13 @@ impl Config {
                         "start_hidden" => c.start_hidden = v == "1",
                         "sidebar_collapsed" => c.sidebar_collapsed = v == "1",
                         "obs_linked" => c.obs_linked = v == "1",
+                        k if k.starts_with("travel:") => {
+                            let mut at = k["travel:".len()..].splitn(2, '/');
+                            let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                            if let (Some(dev), Some(Ok(i)), [lo, hi, bend]) = (at.next(), at.next().map(str::parse::<usize>), n.as_slice()) {
+                                c.travel.insert((dev.to_string(), i), crate::calib::Travel::new(*lo as u16, *hi as u16, *bend));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -498,6 +507,11 @@ impl Config {
             out.push_str(&format!("set\tvalue_feedback\t{}\n", self.value_feedback));
         }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
+        let mut travel: Vec<_> = self.travel.iter().filter(|(_, t)| **t != crate::calib::Travel::default()).collect();
+        travel.sort_by(|a, b| a.0.cmp(b.0));
+        for ((dev, i), t) in travel {
+            out.push_str(&format!("set\ttravel:{dev}/{i}\t{},{},{}\n", t.min, t.max, t.bend));
+        }
         for (key, on) in [("sidebar_collapsed", self.sidebar_collapsed), ("obs_linked", self.obs_linked)] {
             if on {
                 out.push_str(&format!("set\t{key}\t1\n"));
@@ -543,6 +557,7 @@ mod tests {
         c.start_hidden = true;
         c.sidebar_collapsed = true;
         c.obs_linked = true;
+        c.travel.insert(("D".into(), 1), crate::calib::Travel::new(20, 1000, 30));
         let d = Config::parse(&c.serialize());
         assert_eq!(d.display_name("B7936151", "Deck"), "Desk Pico");
         assert_eq!(d.display_name("other", "Deck"), "Deck");
@@ -555,6 +570,7 @@ mod tests {
         assert_eq!(d.obs.password, "p w");
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden && d.sidebar_collapsed && d.obs_linked);
+        assert_eq!(d.travel.get(&("D".into(), 1)), Some(&crate::calib::Travel::new(20, 1000, 30)));
     }
 
     #[test]

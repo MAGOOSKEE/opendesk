@@ -5311,6 +5311,8 @@ fn main() {
         // `--demo-is N` makes the demo deck say it is model range N (0 Classic to 4 Nano); `--demo-custom` adds to it.
         if let Some(range) = args.iter().position(|a| a == "--demo-is").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u8>().ok()) {
             found.caps.chip = "rp2040".into();
+            found.caps.fw = format!("pico-{}.0", flasher::BUNDLED);
+            found.caps.mute = true;
             found.caps.model = Some(opendesk_device::descriptor::ModelTag { range, custom: args.iter().any(|a| a == "--demo-custom") });
         }
         // `--demo-mix` makes it a deck of sliders only, with no keys or knobs.

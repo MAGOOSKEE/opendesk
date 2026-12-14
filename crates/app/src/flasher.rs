@@ -26,7 +26,7 @@ pub enum Image {
     Setup,
 }
 /// The version of the bundled firmware, shown in the window.
-pub const BUNDLED: &str = "2.4";
+pub const BUNDLED: &str = "2.5";
 
 /// True when a hello `fw=` string such as `promicro-2.1.0` names a version at least as new as the bundled firmware.
 pub fn firmware_is_current(fw: &str) -> bool {
@@ -571,8 +571,8 @@ mod tests {
 
     #[test]
     fn firmware_versions_are_compared() {
-        assert!(firmware_is_current("promicro-2.4.0"));
-        assert!(firmware_is_current("pico-2.4.1"));
+        assert!(firmware_is_current("promicro-2.5.0"));
+        assert!(firmware_is_current("pico-2.5.1"));
         assert!(firmware_is_current("pico-3.0"));
         assert!(!firmware_is_current("promicro-2.2.0"), "the previous version is not current any more");
         assert!(!firmware_is_current("promicro-2.0.4"));

@@ -116,6 +116,8 @@ pub struct Form {
     pub more: Vec<KeyGroup>,
     /// Places chosen for the keys; used when there is one for every key.
     pub layout: Vec<(u8, u8)>,
+    /// The model the setup was made from; kept through edits.
+    pub model: Option<opendesk_device::descriptor::ModelTag>,
     pub chip: Chip,
     pub name: String,
     pub role: u8,
@@ -205,6 +207,7 @@ impl Form {
             chip,
             more: Vec::new(),
             layout: d.layout.clone(),
+            model: d.model,
             name: d.name.clone(),
             role: d.role,
             matrix: false,
@@ -832,7 +835,8 @@ impl Form {
         } else {
             (layout.iter().map(|p| p.0).max().unwrap_or(0) + 1, layout.iter().map(|p| p.1).max().unwrap_or(0) + 1)
         };
-        Ok(Descriptor {
+        let mut d = Descriptor {
+            model: self.model,
             more_keys,
             layout,
             name: self.name.trim().to_string(),
@@ -846,7 +850,10 @@ impl Form {
             screen,
             more_screens,
             buzzer,
-        })
+        };
+        // A model with more controls than it comes with is a setup of its own, until they are gone again.
+        crate::prefab::retag(&mut d, c);
+        Ok(d)
     }
 
     // ---- fields shown in the window ----
@@ -1118,6 +1125,7 @@ mod tests {
             more_keys: vec![],
             layout: vec![],
             buzzer: Some(Buzzer { pin: 11, beep_on_page: true, sounds: true }),
+            model: None,
         }
     }
 

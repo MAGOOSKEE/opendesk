@@ -732,6 +732,13 @@ static void cmdHello() {
   os(" screens=" SCREENS_TOKEN " chip=" CHIP_NAME);
   os(" groups=4 mute=1 flip=1");
   if (cfg.buzPin != NONE) os(" sounds=1");
+  if (cfg.model) {  // v2.5: nothing is said by a board not set up as a model
+    static const char *const MODELS[5] = {"classic", "live", "livelite", "mix", "nano"};
+    os(" model=");
+    os(MODELS[cfg.model - 1]);
+    os("-p");
+    if (cfg.custom) os(" custom=1");
+  }
   if (cfg.nScr) os(" boot=1");
   os(" nscr=");
   onum(cfg.nScr);

@@ -2,7 +2,7 @@
 //! pressed, turned or moved. The models have no fixed pinout: the board reports what it sees (the setup firmware's
 //! `PB`), a pin connected to ground, one pin pulling another low (a key in a matrix), or an analog reading that moved.
 
-use opendesk_device::descriptor::{Chip, Descriptor, Encoder, Indicator, Keys, Screen, Slider, NONE, ROLE_DECK, ROLE_DISPLAY};
+use opendesk_device::descriptor::{Chip, Descriptor, Encoder, Indicator, Keys, ModelTag, Screen, Slider, NONE, ROLE_DECK, ROLE_DISPLAY};
 
 /// A family of decks. Each has an M model (Pro Micro) and a P model (Pico).
 pub struct Range {
@@ -50,7 +50,26 @@ pub const PREFABS: &[Prefab] = &[
     Prefab { range: 4, name: "Nano P", detail: "Raspberry Pi Pico. 6 MX keys (3 x 2).", board_name: "OpenDesk Nano", chip: Chip::Pico, rows: 2, cols: 3, encoders: 0, sliders: 0, screen: false, render: 8 },
 ];
 
+/// The model of a range built on this chip.
+pub fn model(range: u8, chip: Chip) -> Option<&'static Prefab> {
+    PREFABS.iter().find(|p| p.range == range as usize && p.chip == chip)
+}
+
+/// Marks a tagged setup Custom when it has more controls than its model, and as the model again when it does not.
+pub fn retag(d: &mut Descriptor, chip: Chip) {
+    let Some(tag) = d.model else { return };
+    let custom = model(tag.range, chip).is_none_or(|p| {
+        d.grid_keys() > p.keys() || d.encoders.len() > p.encoders || d.sliders.len() > p.sliders || d.screens().len() > usize::from(p.screen)
+    });
+    d.model = Some(ModelTag { custom, ..tag });
+}
+
 impl Prefab {
+    /// The setup of this model with nothing wired yet: what its tag says.
+    pub fn tag(&self) -> ModelTag {
+        ModelTag { range: self.range as u8, custom: false }
+    }
+
     /// Keys in the grid; knobs' push buttons are not counted.
     pub fn keys(&self) -> usize {
         self.rows as usize * self.cols as usize
@@ -287,6 +306,7 @@ impl Detect {
             screen,
             more_screens: Vec::new(),
             buzzer: None,
+            model: Some(prefab.tag()),
         })
     }
 }
@@ -384,6 +404,27 @@ mod tests {
             let back = Descriptor::from_bytes(&found.to_bytes().unwrap()).unwrap();
             assert_eq!((back.sliders, back.encoders), (found.sliders.clone(), found.encoders.clone()), "{}", p.name);
         }
+    }
+
+    #[test]
+    fn extra_controls_make_a_model_custom_until_they_are_gone() {
+        assert_eq!(RANGES.len(), opendesk_device::descriptor::RANGE_SLUGS.len());
+        let p = PREFABS.iter().find(|p| p.name == "Mix P").unwrap();
+        let mut d = wire(p).descriptor().unwrap();
+        assert_eq!(d.model, Some(ModelTag { range: 3, custom: false }));
+        d.keys = Keys::Direct(vec![2]);
+        retag(&mut d, p.chip);
+        assert!(d.model.unwrap().custom, "a key a Mix does not have");
+        d.keys = Keys::Direct(Vec::new());
+        retag(&mut d, p.chip);
+        assert!(!d.model.unwrap().custom);
+        // Fewer controls than the model is still that model.
+        d.sliders.pop();
+        retag(&mut d, p.chip);
+        assert!(!d.model.unwrap().custom);
+        d.screen = Some(Screen::Oled { kind: 1, addr: 0x3C, sda: 4, scl: 5, flip: false });
+        retag(&mut d, p.chip);
+        assert!(d.model.unwrap().custom, "a screen a Mix does not have");
     }
 
     #[test]

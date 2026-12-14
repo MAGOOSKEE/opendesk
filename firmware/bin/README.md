@@ -10,7 +10,7 @@ Devices page installs. The `-setup` pair is on a board only while **Deck styles*
 | `promicro-setup.hex` | Pro Micro | `firmware/setup` | as above |
 | `pico-setup.uf2` | Pico | `firmware/setup` | as above |
 
-The `-v2` files are firmware version **2.4** (see `docs/PROTOCOL-v2.md`). They hold the program only, not a bootloader, so a
+The `-v2` files are firmware version **2.5** (see `docs/PROTOCOL-v2.md`). They hold the program only, not a bootloader, so a
 failed update never leaves a board that cannot be recovered: the bootloader stays in place.
 
 ## Rebuilding

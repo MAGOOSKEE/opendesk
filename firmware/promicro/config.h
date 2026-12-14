@@ -5,7 +5,7 @@
 #include <avr/eeprom.h>
 #include <avr/pgmspace.h>
 
-#define FW_NAME "promicro-2.4.0"
+#define FW_NAME "promicro-2.5.0"
 #define PROTO_VERSION 2
 #define SLOT_SIZE 24      // bytes per stored action
 #define DESC_MAX 192      // descriptor blob limit
@@ -110,6 +110,7 @@ struct Cfg {
   uint8_t nScr;            // screens we can drive, in descriptor order (screen 0 first)
   Scr scr[MAX_SCR];
   uint8_t buzPin, buzFlags;
+  uint8_t model, custom;   // v2.5: which OpenDesk model this was set up as (1 to 5, 0 none), and if it has more
   char name[21];
 };
 
@@ -249,6 +250,9 @@ static const char *parseDesc(const uint8_t *b, uint8_t len, Cfg &c) {
       }
       case 11:  // v2.3: where each key sits. Only the app draws it; its presence frees the grid shape.
         haveLayout = true;
+        break;
+      case 12:  // v2.5: the model it was set up as. Only reported.
+        if (n >= 2 && v[0] >= 1 && v[0] <= 5) { c.model = v[0]; c.custom = v[1] & 1; }
         break;
       case 6:  // encoder
         if (n < 4) break;

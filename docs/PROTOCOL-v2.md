@@ -326,3 +326,12 @@ slots=0` are there only so the line parses like a deck's.
 
 Events: `Q a 255` (pin `a` connected to ground), `Q a b` (driving `a` low pulls `b` low; with a diode only one way
 round), `N pin` (an analog reading moved). Looking stops when DTR drops.
+
+## v2.5: which model a board is
+
+- Tag 12 (model): `range`, `flags`. Range 1 Classic, 2 Live, 3 Live Lite, 4 Mix, 5 Nano. Flags bit 0: Custom, the
+  setup has controls that model does not. The app sets the tag when it writes a setup from a model, and recomputes
+  Custom at every write. Firmware only reports it.
+- The hello adds `model=<range>-<m|p>` (`classic`, `live`, `livelite`, `mix`, `nano`; `m` on a Pro Micro, `p` on a
+  Pico), and `custom=1` when the Custom flag is set. A board with no tag says neither; so does older firmware, and the
+  app shows both as unknown.

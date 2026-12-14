@@ -4,7 +4,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_NAME "pico-2.4.0"
+#define FW_NAME "pico-2.5.0"
 #define CHIP_NAME "rp2040"
 #define SLOT_SIZE 32      // bytes per stored action
 #define SLOT_COUNT 256    // stored actions (8 KB of flash, see pico.ino)
@@ -137,6 +137,7 @@ struct Cfg {
   uint8_t nScr;            // screens this firmware drives (0..MAX_SCREENS), in descriptor order; screen 0 is the first
   Scr scr[MAX_SCREENS];
   uint8_t buzPin, buzFlags;  // flags: bit0 click on page change, bit1 UI sounds (BS)
+  uint8_t model, custom;     // v2.5: which OpenDesk model this was set up as (1 to 5, 0 none), and if it has more
   char name[21];
 };
 
@@ -273,6 +274,9 @@ static const char *parseDesc(const uint8_t *b, uint16_t len, Cfg &c) {
       }
       case 11:  // v2.3: where each key sits. Only the app draws it; its presence frees the grid shape.
         haveLayout = true;
+        break;
+      case 12:  // v2.5: the model it was set up as. Only reported.
+        if (n >= 2 && v[0] >= 1 && v[0] <= 5) { c.model = v[0]; c.custom = v[1] & 1; }
         break;
       case 6:  // encoder
         if (n < 4) break;

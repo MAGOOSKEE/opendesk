@@ -50,6 +50,9 @@ pub struct Caps {
     pub flip: bool,
     /// The board runs the setup firmware, which only reports what is wired to what.
     pub setup: bool,
+    /// The model the board says it is, as (position in `RANGE_SLUGS`, has controls of its own). None from firmware
+    /// before 2.5 and from a board not set up from a model.
+    pub model: Option<descriptor::ModelTag>,
     /// Text cells (columns, rows) of every screen, screen 0 first (v2.2). Empty when the firmware only reports `cols` and `rows`.
     pub cells: Vec<(usize, usize)>,
     /// The firmware plays UI sounds on request (`BS`).
@@ -104,6 +107,16 @@ impl Caps {
                 "mute" => c.mute = v == "1",
                 "flip" => c.flip = v == "1",
                 "setup" => c.setup = v == "1",
+                // `live-m`: the range, then M or P, which the chip says too.
+                "model" => {
+                    let range = v.rsplit_once('-').and_then(|(range, _)| descriptor::RANGE_SLUGS.iter().position(|s| *s == range));
+                    c.model = range.map(|r| descriptor::ModelTag { range: r as u8, custom: c.model.is_some_and(|m| m.custom) });
+                }
+                "custom" => {
+                    if let Some(m) = c.model.as_mut() {
+                        m.custom = v == "1";
+                    }
+                }
                 "scr" => {
                     c.cells = v
                         .split(',')
@@ -591,6 +604,15 @@ fn from_hex(s: &str) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_hello_says_which_model_a_board_is() {
+        let caps = |tail: &str| Caps::parse_v2(&format!("OK OPENDESK 2 id=1 name=x fw=pico-2.5.0 keys=6 slot=24 chip=rp2040{tail}")).unwrap().model;
+        assert_eq!(caps(" model=livelite-p"), Some(descriptor::ModelTag { range: 2, custom: false }));
+        assert_eq!(caps(" model=nano-p custom=1"), Some(descriptor::ModelTag { range: 4, custom: true }));
+        assert_eq!(caps(""), None, "older firmware and untagged boards are unknown");
+        assert_eq!(caps(" model=huge-p custom=1"), None);
+    }
+
     #[test]
     fn hello_lists_every_screen() {
         let one = Caps::parse_v2("OK OPENDESK 2 id=A name=D fw=pico-2.1.0 keys=4 slot=24 slots=34 role=2 cols=16 rows=8 chip=rp2040").unwrap();

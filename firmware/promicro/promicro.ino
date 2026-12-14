@@ -663,6 +663,13 @@ static void cmdHello() {
   onum(cfg.nScr ? cfg.scr[0].rows : 0);
   osP(PSTR(" screens=" SCREENS_TOKEN " chip=atmega32u4 groups=4 mute=1 flip=1"));
   if (cfg.buzPin != NONE) osP(PSTR(" sounds=1"));      // BS is understood
+  if (cfg.model) {                      // v2.5: nothing is said by a board not set up as a model
+    static const char MODELS[5][9] PROGMEM = {"classic", "live", "livelite", "mix", "nano"};
+    osP(PSTR(" model="));
+    osP(MODELS[cfg.model - 1]);
+    osP(PSTR("-m"));
+    if (cfg.custom) osP(PSTR(" custom=1"));
+  }
   if (cfg.nScr) osP(PSTR(" boot=1"));   // logo and "App not found"
   osP(PSTR(" nscr="));                  // v2.2: how many screens, and the size of each
   onum(cfg.nScr);

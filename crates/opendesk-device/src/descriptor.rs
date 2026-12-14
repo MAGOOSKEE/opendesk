@@ -118,6 +118,19 @@ pub struct Descriptor {
     /// Where each grid key sits, as (row, column). Empty: left to right, top to bottom in `grid`.
     pub layout: Vec<(u8, u8)>,
     pub buzzer: Option<Buzzer>,
+    /// The OpenDesk model this setup was made from (tag 12, firmware 2.5). None on anything else.
+    pub model: Option<ModelTag>,
+}
+
+/// The names firmware reports for the model ranges; a tag holds the position, from 1.
+pub const RANGE_SLUGS: [&str; 5] = ["classic", "live", "livelite", "mix", "nano"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelTag {
+    /// Position in `RANGE_SLUGS`, from 0. The M or P model follows from the chip.
+    pub range: u8,
+    /// The setup has controls the model does not.
+    pub custom: bool,
 }
 
 impl Descriptor {
@@ -137,6 +150,7 @@ impl Descriptor {
             more_keys: vec![],
             layout: vec![],
             buzzer: None,
+            model: None,
         }
     }
 
@@ -222,6 +236,9 @@ impl Descriptor {
             let v: Vec<u8> = self.layout.iter().map(|&(r, c)| (r.min(15) << 4) | c.min(15)).collect();
             tlv(11, &v);
         }
+        if let Some(m) = self.model {
+            tlv(12, &[m.range + 1, m.custom as u8]);
+        }
         for e in &self.encoders {
             tlv(6, &[e.a, e.b, e.button, (e.reverse as u8) | ((e.half_steps as u8) << 1)]);
         }
@@ -305,6 +322,7 @@ impl Descriptor {
             more_keys: vec![],
             layout: vec![],
             buzzer: None,
+            model: None,
         };
         let mut groups: Vec<Keys> = Vec::new();
         let mut i = 0;
@@ -318,6 +336,8 @@ impl Descriptor {
                 3 if v.len() >= 2 => d.grid = (v[0], v[1]),
                 4 if !v.is_empty() => groups.push(Keys::Direct(v.to_vec())),
                 11 => d.layout = v.iter().map(|&b| (b >> 4, b & 15)).collect(),
+                // A range this version does not know is left out rather than guessed at.
+                12 if v.len() >= 2 && (1..=RANGE_SLUGS.len()).contains(&(v[0] as usize)) => d.model = Some(ModelTag { range: v[0] - 1, custom: v[1] & 1 != 0 }),
                 5 if v.len() >= 3 => {
                     let (nr, nc) = (v[1] as usize, v[2] as usize);
                     let pins = v.get(3..3 + nr + nc).ok_or("The matrix pin list is cut short.")?;
@@ -755,6 +775,7 @@ mod tests {
             more_keys: vec![],
             layout: vec![],
             buzzer: Some(Buzzer { pin: 0, beep_on_page: true, sounds: true }),
+            model: None,
         }
     }
 
@@ -856,6 +877,7 @@ mod tests {
             more_keys: vec![],
             layout: vec![],
             buzzer: None,
+            model: None,
         };
         let enc = |a, b, btn| Encoder { a, b, button: btn, reverse: false, half_steps: false };
         // One encoder with a button is enough; two is the comfortable layout.
@@ -1056,6 +1078,19 @@ mod tests {
         assert!(p.iter().any(|x| x.text.contains("between 64 and 480")));
         // A Pro Micro has no SPI screen support.
         assert!(d.check(Chip::ProMicro, None).iter().any(|x| x.text.contains("cannot drive an SPI")));
+    }
+
+    #[test]
+    fn the_model_tag_round_trips_and_an_unknown_range_is_left_out() {
+        let mut d = Descriptor::factory_promicro();
+        let plain = d.to_bytes().unwrap();
+        d.model = Some(ModelTag { range: 4, custom: true });
+        let tagged = d.to_bytes().unwrap();
+        assert_eq!(tagged.len(), plain.len() + 4);
+        assert_eq!(Descriptor::from_bytes(&tagged).unwrap().model, d.model);
+        assert_eq!(Descriptor::from_bytes(&plain).unwrap().model, None);
+        d.model = Some(ModelTag { range: 40, custom: false });
+        assert_eq!(Descriptor::from_bytes(&d.to_bytes().unwrap()).unwrap().model, None);
     }
 
     #[test]

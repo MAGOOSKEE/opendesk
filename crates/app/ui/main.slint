@@ -176,7 +176,18 @@ export struct LearnKey {
     state: int,
 }
 
+export struct PinTarget {
+    step: int,
+    section: int,
+    index: int,
+    label: string,
+    value: string,
+    selected: bool,
+}
+
 export struct DeckArt {
+    has-picture: bool,
+    picture: image,
     index: int,
     name: string,
     detail: string,
@@ -216,6 +227,10 @@ export global Backend {
     callback print-cycle(int);
     callback print-make(string, string, string, bool, bool);
     callback test-travel(int, int, float);
+    in property <[PinTarget]> wiz-targets;
+    callback step-changed();
+    in property <string> welcome;
+    in property <[string]> notes;
     callback test-teach(int, int);
     in property <[GroupRow]> wiz-groups;
     in property <[LearnKey]> wiz-layout;
@@ -907,7 +922,7 @@ component DeckPicture inherits Rectangle {
     in property <length> cell: 44px;
     private property <int> columns: max(root.deck.cols, 1);
     private property <int> key-rows: root.deck.keys.length == 0 ? 0 : max(root.deck.rows, 1);
-    private property <length> face: max(root.columns * root.cell, root.deck.encoders * 56px, root.cell * 4.5);
+    private property <length> face: max(root.columns * root.cell, root.deck.encoders * 56px, root.cell * 4.5, root.deck.screen ? 170px : 0px);
     private property <length> screen-h: !root.deck.screen ? 0px : (root.key-rows == 0 ? 110px : 52px);
     private property <length> knob-h: root.deck.encoders > 0 ? 56px : 0px;
     private property <length> side: root.deck.sliders.length * 30px;
@@ -939,12 +954,23 @@ component DeckPicture inherits Rectangle {
         border-width: 1px;
         border-color: #2a2e36;
         Text {
+            visible: !root.deck.has-picture;
             text: "OpenDesk";
             color: #7fd4ff;
             font-family: "Consolas";
             font-size: 14px;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+        if root.deck.has-picture: Image {
+            x: 3px;
+            y: 3px;
+            width: parent.width - 6px;
+            height: parent.height - 6px;
+            source: root.deck.picture;
+            image-fit: contain;
+            // Blocky when enlarged, smoothed when it has to shrink.
+            image-rendering: self.height > 64px ? ImageRendering.pixelated : ImageRendering.smooth;
         }
     }
 
@@ -1117,6 +1143,29 @@ component Stepper inherits HorizontalLayout {
     Chip { text: "-"; width: 40px; enabled: root.value > 0; clicked => { root.less(); } }
     Text { text: root.value; color: Theme.text; font-size: 18px; font-weight: 700; width: 36px; horizontal-alignment: center; vertical-alignment: center; }
     Chip { text: "+"; width: 40px; clicked => { root.more(); } }
+}
+
+// Which box the pins clicked on the board go to.
+component PinTargets inherits VerticalLayout {
+    // A guided step, or 0 for every box.
+    in property <int> step;
+    spacing: 4px;
+    Text { text: "Pins you click on the board go to:"; color: Theme.dim; font-size: 11px; wrap: word-wrap; }
+    for t[i] in Backend.wiz-targets: VerticalLayout {
+        if root.step == 0 || t.step == root.step: Rectangle {
+            height: 36px;
+            border-radius: 6px;
+            border-width: t.selected ? 2px : 1px;
+            border-color: t.selected ? Theme.accent : Theme.rule;
+            background: t.selected ? Theme.field-hi : Theme.field;
+            Text { x: 8px; y: 3px; width: parent.width - 16px; text: t.label; color: t.selected ? Theme.accent : Theme.text; font-size: 11px; font-weight: 700; overflow: elide; }
+            Text { x: 8px; y: 19px; width: parent.width - 16px; text: t.value == "" ? "none yet" : t.value; color: Theme.dim; font-size: 11px; overflow: elide; }
+            TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { Backend.wiz-focus(t.section, t.index); }
+            }
+        }
+    }
 }
 
 // The header of a part that can be folded away.
@@ -1415,6 +1464,8 @@ export component MainWindow inherits Window {
     default-font-family: "Lexend";
 
     property <length> rail-w: Backend.collapsed ? 64px : 200px;
+    property <int> setup-step: Backend.device-step;
+    changed setup-step => { Backend.step-changed(); }
 
     // ---- Sidebar ----
     Rectangle {
@@ -1505,7 +1556,7 @@ export component MainWindow inherits Window {
         // ======== Home ========
         if Backend.page == 4: Page {
             title: "Welcome to OpenDesk";
-            subtitle: "Your decks and everything they control, at a glance.";
+            subtitle: Backend.welcome;
             width: parent.width;
             height: parent.height;
 
@@ -1523,7 +1574,7 @@ export component MainWindow inherits Window {
 
                     Caption { text: "STATUS"; }
                     Rectangle {
-                        height: 2 * 74px - 10px;
+                        height: Math.ceil(Backend.statuses.length / 3) * 74px - 10px;
                         for s[i] in Backend.statuses: Card {
                             x: Math.mod(i, 3) * ((parent.width - 20px) / 3 + 10px);
                             y: Math.floor(i / 3) * 74px;
@@ -1535,7 +1586,7 @@ export component MainWindow inherits Window {
                                 y: 12px;
                                 width: 20px;
                                 height: 20px;
-                                source: s.tab == 0 ? @image-url("../../../assets/brands/obsstudio.svg") : s.tab == 1 ? @image-url("../../../assets/brands/discord.svg") : s.tab == 2 ? @image-url("../../../assets/brands/elgato.svg") : s.tab == 3 ? @image-url("../../../assets/brands/homeassistant.svg") : @image-url("../../../assets/brands/philipshue.svg");
+                                source: s.tab < 0 ? @image-url("../../../assets/icons/material/usb.svg") : s.tab == 0 ? @image-url("../../../assets/brands/obsstudio.svg") : s.tab == 1 ? @image-url("../../../assets/brands/discord.svg") : s.tab == 2 ? @image-url("../../../assets/brands/elgato.svg") : s.tab == 3 ? @image-url("../../../assets/brands/homeassistant.svg") : @image-url("../../../assets/brands/philipshue.svg");
                                 colorize: s.state == 0 ? Theme.dim : Theme.text;
                             }
                             Rectangle {
@@ -1550,11 +1601,13 @@ export component MainWindow inherits Window {
                             Text { x: 30px; y: 36px; width: parent.width - 40px; text: s.detail; color: Theme.dim; font-size: 11px; overflow: elide; }
                             tile-area := TouchArea {
                                 mouse-cursor: MouseCursor.pointer;
-                                clicked => { Backend.int-tab = s.tab; Backend.page = 1; }
+                                clicked => { if (s.tab < 0) { Backend.page = 2; } else { Backend.int-tab = s.tab; Backend.page = 1; } }
                             }
                         }
                     }
 
+                    if Backend.notes.length > 0: Caption { text: "WORTH KNOWING"; }
+                    for n in Backend.notes: Text { text: n; color: Theme.warn; font-size: 12px; wrap: word-wrap; }
                     Caption { text: "DEVICES"; }
                     if Backend.decks.length == 0: Card {
                         height: 120px;
@@ -1593,7 +1646,8 @@ export component MainWindow inherits Window {
                                     x: (parent.width - self.width) / 2;
                                     y: (parent.height - self.height) / 2;
                                     // Small enough for the whole deck to fit the tile.
-                                    cell: min(34px, 170px / max(d.cols, 1), 90px / max(d.rows, 1));
+                                    // Room left for the keys once the screen and knobs have theirs.
+                                    cell: d.keys.length == 0 ? 34px : max(14px, min(34px, 170px / max(d.cols, 1), (168px - (d.screen ? 52px : 0px) - (d.encoders > 0 ? 56px : 0px)) / max(d.rows, 1)));
                                     deck: d;
                                 }
                             }
@@ -2730,12 +2784,7 @@ export component MainWindow inherits Window {
                     Fold { title: "Pin map"; open: rcol.pins-open; toggle => { rcol.pins-open = !rcol.pins-open; } }
                     if rcol.pins-open: VerticalLayout {
                     spacing: 10px;
-                    Text {
-                        text: "Click a pin field on the left, then click pins on the board to add or remove them.";
-                        color: Theme.dim;
-                        font-size: 11px;
-                        wrap: word-wrap;
-                    }
+                    PinTargets { step: 0; }
                     HorizontalLayout {
                         alignment: center;
                         BoardView {
@@ -3522,10 +3571,16 @@ export component MainWindow inherits Window {
             y: 0px;
             width: 320px;
             height: device-modal.body-height - 46px;
-            VerticalLayout {
+            ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: 300px;
+                content-height: side-pins.preferred-height + 10px;
+            side-pins := VerticalLayout {
+                width: 300px;
                 alignment: start;
                 spacing: 8px;
-                Text { text: "Pins fill in by themselves. To change one, click its box, then a pin on the board."; color: Theme.dim; font-size: 11px; wrap: word-wrap; }
+                PinTargets { step: Backend.device-step; }
                 HorizontalLayout {
                     alignment: center;
                     BoardView {
@@ -3535,6 +3590,7 @@ export component MainWindow inherits Window {
                         clicked(p) => { Backend.wiz-pin-click(p); }
                     }
                 }
+            }
             }
         }
 

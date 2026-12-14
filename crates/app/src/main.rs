@@ -1411,6 +1411,27 @@ impl App {
 
     // ---- home ----
 
+    /// What a Media Display's first screen is showing now, drawn as the deck draws it.
+    fn screen_picture(&self, st: &State, d: &Dev) -> Option<slint::Image> {
+        let pages = st.cfg.pages(&d.id);
+        let metrics = st.metrics.lock().map(|m| m.clone()).unwrap_or_default();
+        let info = display::Info { metrics: &metrics, discord: &st.discord, obs_connected: st.obs_connected, recording: st.recording, blink: blink_now(), clock: chrono::Local::now().format("%H:%M").to_string() };
+        let (cols, rows) = d.caps.screen_cells(0);
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let nav = st.cfg.screen_mode(&d.id, 0, pages.len()).nav(d.nav, pages.len());
+        let content = display::render(&nav, &pages, &info, cols, rows);
+        let style = match d.desc.screens().first() {
+            Some(opendesk_device::descriptor::Screen::CharI2c { .. }) | Some(opendesk_device::descriptor::Screen::CharParallel { .. }) => screenview::Style::Lcd,
+            _ => screenview::Style::Oled,
+        };
+        let f = screenview::frame(&content, cols, style);
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(f.w as u32, f.h as u32);
+        buf.make_mut_bytes().copy_from_slice(&screenview::rgba(&f, style));
+        Some(slint::Image::from_rgba8(buf))
+    }
+
     fn refresh_home(&self) {
         let st = self.st.borrow();
         self.refresh_home_with(&st);
@@ -1440,14 +1461,40 @@ impl App {
             state: if !on { 0 } else if ok { 1 } else { 2 },
             tab,
         };
-        let statuses = vec![
+        let integrations = vec![
             status("OBS Studio", setup.obs, st.obs_connected, found(discovery::Source::Obs, if st.obs_connected { "Connected" } else { "Not running" }), 0),
             status("Discord", setup.discord, st.discord.connected, st.discord.status.clone(), 1),
             status("Elgato Key Light", setup.keylight, true, st.cfg.keylight_host.clone(), 2),
             status("Home Assistant", setup.ha, !failed(discovery::Source::HomeAssistant), found(discovery::Source::HomeAssistant, "Set up"), 3),
             status("Philips Hue", setup.hue, !failed(discovery::Source::Hue), found(discovery::Source::Hue, "Paired"), 4),
         ];
+        // Only what is working is shown; anything set up but not answering is listed as needing attention.
+        let decks_card = StatusInfo {
+            name: match st.devs.len() {
+                0 => "No decks".into(),
+                1 => "1 deck".into(),
+                n => format!("{n} decks").into(),
+            },
+            detail: if st.devs.is_empty() { "Plug one in".into() } else { st.devs.iter().map(|d| st.cfg.display_name(&d.id, &d.caps.name)).collect::<Vec<_>>().join(", ").into() },
+            state: if st.devs.is_empty() { 2 } else { 1 },
+            tab: -1,
+        };
+        let mut notes: Vec<SharedString> = integrations.iter().filter(|s| s.state == 2).map(|s| format!("{} is not answering: {}", s.name, s.detail).into()).collect();
+        for d in &st.devs {
+            let name = st.cfg.display_name(&d.id, &d.caps.name);
+            if d.caps.protocol >= 2 && !flasher::firmware_is_current(&d.caps.fw) {
+                notes.push(format!("{name} has older firmware. You can update it on the Devices page.").into());
+            }
+            if !d.draft_orig.is_empty() {
+                notes.push(format!("{name} has changes that are not saved to it yet (Keys page, Save all).").into());
+            }
+        }
+        if !st.designs.is_empty() {
+            notes.push(format!("{} unfinished device draft(s) on the Devices page.", st.designs.len()).into());
+        }
+        let statuses: Vec<StatusInfo> = std::iter::once(decks_card).chain(integrations.into_iter().filter(|s| s.state == 1)).collect();
         show_rows(b.get_statuses(), statuses, |model| b.set_statuses(model));
+        show_rows(b.get_notes(), notes, |model| b.set_notes(model));
 
         let decks: Vec<DeckArt> = st
             .devs
@@ -1470,7 +1517,10 @@ impl App {
                 if d.desc.screen.is_some() {
                     parts.push("screen".to_string());
                 }
+                let picture = if d.is_display() { self.screen_picture(st, d) } else { None };
                 DeckArt {
+                    has_picture: picture.is_some(),
+                    picture: picture.unwrap_or_default(),
                     index: index as i32,
                     name: st.cfg.display_name(&d.id, &d.caps.name).into(),
                     detail: parts.join(", ").into(),
@@ -2576,6 +2626,10 @@ impl App {
             let _ = self.cmd.send(Cmd::Display { dev, screen, ops });
         }
         self.watch_recording();
+        // The screens pictured on the Home page follow the real ones.
+        if self.ui().global::<Backend>().get_page() == 4 && self.st.borrow().devs.iter().any(|d| d.is_display()) {
+            self.refresh_home();
+        }
         // The virtual screen on the Devices page keeps up with the clock and the meters.
         if self.ui().global::<Backend>().get_sp_available() {
             self.sp_preview();
@@ -3159,11 +3213,20 @@ impl App {
             let slots = if sel < st.devs.len() { Some(st.devs[sel].caps.slots) } else { None };
             (sel, slots, sel >= st.devs.len())
         };
+        let target = self.wiz_write_plan().map(|(dev, _, _)| dev);
         let Some((result, chip)) = self.wiz_form(|f, _| (f.to_descriptor(), f.chip)) else { return };
         let (problems, summary, ok) = match result {
             Err(e) => (vec![ProblemInfo { text: e.into(), error: true }], String::from("Fix the highlighted problem to continue."), false),
             Ok(d) => {
                 let probs = d.check(chip, info.1);
+                let mut probs = probs;
+                let old = self.st.borrow().devs.iter().any(|x| Some(&x.id) == target.as_ref() && x.caps.groups == 0 && d.needs_groups_firmware(chip));
+                if old {
+                    probs.insert(0, opendesk_device::descriptor::Problem {
+                        error: true,
+                        text: "The board needs firmware 2.3 for this (extra button groups, or more encoders or sliders). Choose Update firmware below first.".into(),
+                    });
+                }
                 let ok = !probs.iter().any(|p| p.error);
                 let summary = format!(
                     "{} keys{}, {} encoder(s), {} slider(s), {} page(s). {} stored actions needed of {}.",
@@ -3200,6 +3263,7 @@ impl App {
         b.set_wiz_ok(ok);
         drop(ui);
         self.wiz_board();
+        self.show_targets();
     }
 
     /// Draws the board for the form's chip, with pins coloured by how the setup uses them.
@@ -3228,41 +3292,45 @@ impl App {
 
     fn wiz_focus(&self, section: i32, index: i32) {
         self.st.borrow_mut().wiz_focus = Some((section.max(0) as usize, index.max(0) as usize));
+        self.show_targets();
     }
 
     /// A pin on the board was clicked: add it to (or remove it from) the pin field being edited.
     fn wiz_pin_click(&self, pin: i32) {
-        use wizard::Id;
-        let Some((sec, idx)) = self.st.borrow().wiz_focus else {
-            return self.toast("Click a pin field first, then click pins on the board.");
+        let Some((section, index)) = self.pin_target() else {
+            return self.toast("This step has no box that takes pins.");
         };
-        let done = self
-            .wiz_form(|f, _| {
-                let field = f.fields_at(sec).get(idx).cloned()?;
-                let name = wizard::pin_text(f.chip, pin as u8);
-                let is_list = matches!(field.id, Id::KeyPins | Id::MatrixRows | Id::MatrixCols | Id::Sliders | Id::LedPins | Id::Enc(_));
-                let current = field.value.trim().to_string();
-                let new = if is_list {
-                    let mut items: Vec<String> = current.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-                    if let Some(pos) = items.iter().position(|x| x.eq_ignore_ascii_case(&name)) {
-                        items.remove(pos);
-                    } else {
-                        items.push(name);
-                    }
-                    items.join(", ")
-                } else if current.eq_ignore_ascii_case(&name) {
-                    String::new()
-                } else {
-                    name
-                };
-                f.set(field.id, &new);
-                Some(())
-            })
-            .flatten();
-        if done.is_none() {
+        if self.wiz_form(|f, _| f.click_pin(section, index, pin as u8)) != Some(true) {
             return self.toast("That field is not for pins.");
         }
+        self.st.borrow_mut().wiz_focus = Some((section, index));
         self.wiz_show();
+    }
+
+    /// The box clicked pins go to: the one chosen, if it belongs to the step being shown, else that step's first.
+    fn pin_target(&self) -> Option<(usize, usize)> {
+        let step = self.ui().global::<Backend>().get_device_step();
+        let targets = self.wiz_form(|f, _| f.pin_targets())?;
+        let fits = |t: &&(i32, usize, usize, String, String)| step == 0 || t.0 == step;
+        let focus = self.st.borrow().wiz_focus;
+        targets
+            .iter()
+            .filter(fits)
+            .find(|t| focus == Some((t.1, t.2)))
+            .or_else(|| targets.iter().find(fits))
+            .map(|t| (t.1, t.2))
+    }
+
+    fn show_targets(&self) {
+        let chosen = self.pin_target();
+        let targets = self.wiz_form(|f, _| f.pin_targets()).unwrap_or_default();
+        let rows: Vec<PinTarget> = targets
+            .into_iter()
+            .map(|(step, section, index, label, value)| PinTarget { step, section: section as i32, index: index as i32, label: label.into(), value: value.into(), selected: chosen == Some((section, index)) })
+            .collect();
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        show_rows(b.get_wiz_targets(), rows, |model| b.set_wiz_targets(model));
     }
 
     fn wiz_select(&self, i: i32) {
@@ -3893,6 +3961,19 @@ fn show_rows<T: Clone + PartialEq + 'static>(shown: ModelRc<T>, rows: Vec<T>, re
     replace(ModelRc::from(Rc::new(VecModel::from(rows))));
 }
 
+const WELCOMES: [&str; 10] = [
+    "Welcome back. The buttons missed you.",
+    "Ah, you again. The knobs have been asking.",
+    "All systems go, or at least most of them.",
+    "Press something. You know you want to.",
+    "Your deck is ready. Are you?",
+    "Fewer alt-tabs, more snacks.",
+    "Warning: may cause excessive button pressing.",
+    "Somewhere, a keyboard shortcut is feeling redundant.",
+    "Welcome. No buttons were harmed in the making of this page.",
+    "Mute buttons: because someone is always eating crisps.",
+];
+
 /// The half second a flashing mark is lit in.
 fn blink_now() -> bool {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| (t.as_millis() / 500) % 2 == 0)
@@ -4106,6 +4187,8 @@ fn main() {
         b.set_discord_client_id(cfg.discord.client_id.as_str().into());
         b.set_discord_secret(cfg.discord.client_secret.as_str().into());
         b.set_start_hidden(cfg.start_hidden);
+        let pick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_nanos() as usize);
+        b.set_welcome(WELCOMES[pick % WELCOMES.len()].into());
         b.set_collapsed(cfg.sidebar_collapsed);
         b.set_opt_brightness(cfg.screen_brightness.unwrap_or(100) as f32);
         b.set_opt_sounds(!cfg.sounds_off);
@@ -4310,6 +4393,11 @@ fn main() {
         b.on_print_start(move || a.refresh_print_keys());
         let a = app.clone();
         b.on_test_travel(move |i, end, bend| a.test_travel(i, end, bend));
+        let a = app.clone();
+        b.on_step_changed(move || {
+            a.st.borrow_mut().wiz_focus = None;
+            a.wiz_show();
+        });
         let a = app.clone();
         b.on_test_teach(move |i, what| a.test_teach(i, what));
         let a = app.clone();

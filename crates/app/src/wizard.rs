@@ -16,6 +16,9 @@ pub enum Section {
     Buzzer,
 }
 
+/// Section numbers above this are button groups after the first: `GROUP_SECTION + group`.
+pub const GROUP_SECTION: usize = 20;
+
 pub const SECTIONS: [Section; 7] =
     [Section::Device, Section::Keys, Section::Encoders, Section::Sliders, Section::Pages, Section::Screen, Section::Buzzer];
 
@@ -33,6 +36,8 @@ pub enum Id {
     StripPin,
     StripCount,
     Scr(usize),
+    /// A pin list of a button group after the first: the group (1 and up), and 0 keys, 1 matrix rows, 2 columns.
+    Group(usize, usize),
     /// A field of another screen: which one (0 is the second screen of the device) and the field.
     XScr(usize, usize),
     BuzzerPin,
@@ -243,6 +248,22 @@ impl Form {
                 Keys::Matrix { diode, rows, cols } => KeyGroup { matrix: true, diode: *diode, matrix_rows: pins_text(chip, rows), matrix_cols: pins_text(chip, cols), ..KeyGroup::default() },
             });
         }
+        if !d.layout.is_empty() || !d.more_keys.is_empty() {
+            let places = d.positions();
+            let mut from = 0;
+            for (g, group) in d.groups().enumerate() {
+                let n = group.len();
+                let cols: std::collections::BTreeSet<u8> = places.iter().skip(from).take(n).map(|p| p.1).collect();
+                let across = cols.len().max(1);
+                let shape = (n.div_ceil(across).to_string(), across.to_string());
+                match g.checked_sub(1) {
+                    None if matches!(group, Keys::Direct(_)) => (f.rows, f.cols) = shape,
+                    Some(k) if matches!(group, Keys::Direct(_)) => (f.more[k].rows, f.more[k].cols) = shape,
+                    _ => {}
+                }
+                from += n;
+            }
+        }
         for (i, e) in d.encoders.iter().take(8).enumerate() {
             f.enc[i] = if e.button == NONE {
                 format!("{}, {}", pin_text(chip, e.a), pin_text(chip, e.b))
@@ -327,10 +348,86 @@ impl Form {
 
     /// The fields of the section with this number in the window: 0 to 6 are the `SECTIONS`, 7 and up the other screens.
     pub fn fields_at(&self, section: usize) -> Vec<Field> {
+        if section > GROUP_SECTION {
+            return self.group_fields(section - GROUP_SECTION);
+        }
         match SECTIONS.get(section) {
             Some(s) => self.fields(*s),
             None => self.extra_fields(section.saturating_sub(SECTIONS.len())),
         }
+    }
+
+    /// The pin lists of button group `g` (1 and up).
+    fn group_fields(&self, g: usize) -> Vec<Field> {
+        let Some(group) = g.checked_sub(1).and_then(|k| self.more.get(k)) else { return vec![] };
+        let f = |which, label: &str, value: &str| Field { id: Id::Group(g, which), label: label.to_string(), value: value.to_string(), hint: "" };
+        if group.matrix {
+            vec![f(1, "Row pins", &group.matrix_rows), f(2, "Column pins", &group.matrix_cols)]
+        } else {
+            vec![f(0, "Key pins", &group.key_pins)]
+        }
+    }
+
+    /// Every box that takes pins, with the guided step it belongs to: (step, section, index, label, value).
+    pub fn pin_targets(&self) -> Vec<(i32, usize, usize, String, String)> {
+        let mut out = Vec::new();
+        let mut add = |step: i32, section: usize, prefix: &str, fields: Vec<Field>| {
+            for (i, f) in fields.into_iter().enumerate() {
+                let takes_pins = matches!(f.id, Id::KeyPins | Id::MatrixRows | Id::MatrixCols | Id::Sliders | Id::LedPins | Id::Enc(_) | Id::Group(..) | Id::StripPin | Id::BuzzerPin)
+                    || (matches!(f.id, Id::Scr(_) | Id::XScr(..)) && f.label.ends_with("pin"));
+                if takes_pins {
+                    out.push((step, section, i, format!("{prefix}{}", f.label.split(',').next().unwrap_or("")), f.value));
+                }
+            }
+        };
+        if self.role != ROLE_DISPLAY {
+            let first = if self.more.is_empty() { "" } else { "Group 1: " };
+            add(2, 1, first, self.fields(Section::Keys));
+            for g in 1..=self.more.len() {
+                add(2, GROUP_SECTION + g, &format!("Group {}: ", g + 1), self.group_fields(g));
+            }
+        }
+        add(3, 2, "", self.fields(Section::Encoders).into_iter().take((self.encoder_count() + 1).min(8)).collect());
+        add(4, 3, "", self.fields(Section::Sliders));
+        add(0, 4, "", self.fields(Section::Pages));
+        add(5, 5, "Screen: ", self.fields(Section::Screen));
+        for k in 0..self.extra.len() {
+            add(5, 7 + k, &format!("Screen {}: ", k + 2), self.extra_fields(k));
+        }
+        add(0, 6, "", self.fields(Section::Buzzer));
+        out
+    }
+
+    /// A pin was clicked for one box: take it out if the box has it, otherwise put it there and nowhere else.
+    pub fn click_pin(&mut self, section: usize, index: usize, pin: u8) -> bool {
+        let Some(target) = self.fields_at(section).get(index).cloned() else { return false };
+        let name = pin_text(self.chip, pin);
+        let split = |s: &str| s.split([',', ';']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+        let has = |v: &str, chip: Chip| split(v).iter().any(|x| parse_pin(chip, x) == Ok(pin));
+        let is_list = matches!(target.id, Id::KeyPins | Id::MatrixRows | Id::MatrixCols | Id::Sliders | Id::LedPins | Id::Enc(_) | Id::Group(..));
+        let mine = has(&target.value, self.chip);
+        if !mine {
+            // A pin does one job: it leaves whatever had it.
+            let others: Vec<(usize, usize)> = self.pin_targets().iter().map(|t| (t.1, t.2)).filter(|&at| at != (section, index)).collect();
+            for (s, i) in others {
+                if let Some(f) = self.fields_at(s).get(i).cloned() {
+                    if has(&f.value, self.chip) {
+                        let kept: Vec<String> = split(&f.value).into_iter().filter(|x| parse_pin(self.chip, x) != Ok(pin)).collect();
+                        self.set(f.id, &kept.join(", "));
+                    }
+                }
+            }
+        }
+        let mut items = split(&self.fields_at(section)[index].value);
+        if mine {
+            items.retain(|x| parse_pin(self.chip, x) != Ok(pin));
+        } else if is_list {
+            items.push(name);
+        } else {
+            items = vec![name];
+        }
+        self.set(target.id, &items.join(", "));
+        true
     }
 
     /// Chooses a named screen: its kind and, for a character LCD, its size.
@@ -708,7 +805,11 @@ impl Form {
         } else if self.layout.len() == total {
             self.layout.clone()
         } else if !more_keys.is_empty() {
-            default_layout(std::iter::once(&keys).chain(more_keys.iter()), grid.1)
+            // Each group keeps the shape it was given.
+            let shapes: Vec<usize> = std::iter::once(grid.1 as usize)
+                .chain(self.more.iter().map(|g| g.cols.trim().parse().unwrap_or(0)))
+                .collect();
+            default_layout(std::iter::once(&keys).chain(more_keys.iter()), &shapes)
         } else {
             Vec::new()
         };
@@ -805,20 +906,29 @@ impl Form {
                 }
             }
             Id::BuzzerPin => self.buzzer_pin = v,
+            Id::Group(g, which) => {
+                if let Some(group) = g.checked_sub(1).and_then(|k| self.more.get_mut(k)) {
+                    match which {
+                        1 => group.matrix_rows = v,
+                        2 => group.matrix_cols = v,
+                        _ => group.key_pins = v,
+                    }
+                    self.layout.clear();
+                }
+            }
         }
     }
 }
 
 /// Groups side by side with a column between them.
-fn default_layout<'a>(groups: impl Iterator<Item = &'a Keys>, first_across: u8) -> Vec<(u8, u8)> {
+fn default_layout<'a>(groups: impl Iterator<Item = &'a Keys>, shapes: &[usize]) -> Vec<(u8, u8)> {
     let mut out = Vec::new();
     let mut left = 0usize;
     for (i, g) in groups.enumerate() {
         let n = g.len();
         let across = match g {
             Keys::Matrix { cols, .. } => cols.len(),
-            Keys::Direct(_) if i == 0 => first_across as usize,
-            Keys::Direct(_) => n.min(5),
+            Keys::Direct(_) => shapes.get(i).copied().filter(|&c| c > 0).unwrap_or_else(|| n.min(5)),
         }
         .max(1);
         out.extend((0..n).map(|k| ((k / across).min(14) as u8, (left + k % across).min(14) as u8)));
@@ -1041,6 +1151,33 @@ mod tests {
         let d = f.to_descriptor().unwrap();
         assert!(d.screen.is_none() && d.more_screens.is_empty() && d.buzzer.is_none() && d.encoders.is_empty());
         assert_eq!((d.grid_keys(), d.pages), (0, 1));
+    }
+
+    #[test]
+    fn groups_keep_their_shape_through_a_save_and_clicked_pins_go_where_asked() {
+        let mut f = Form::from_descriptor(&Descriptor::factory_promicro(), Chip::Pico);
+        f.clear_inputs();
+        f.set(Id::Rows, "1");
+        f.set(Id::Cols, "3");
+        f.add_group(false).unwrap();
+        f.change_group(1, true, true).unwrap();
+        f.change_group(1, false, true).unwrap();
+        let d = f.to_descriptor().unwrap();
+        assert_eq!((d.grid_keys(), d.grid), (7, (2, 6)), "a 1x3 and a 2x2, side by side");
+        let mut back = Form::from_descriptor(&Descriptor::from_bytes(&d.to_bytes().unwrap()).unwrap(), Chip::Pico);
+        assert_eq!((back.group_shape(0), back.group_shape(1)), ((false, 1, 3), (false, 2, 2)));
+        assert_eq!(back.to_descriptor().unwrap(), d);
+
+        // A click for the second group moves the pin there from the first.
+        let first = parse_pins(Chip::Pico, &back.key_pins).unwrap()[0];
+        assert!(back.click_pin(GROUP_SECTION + 1, 0, first));
+        assert_eq!((back.group_shape(0).2, back.more[0].key_pins.split(',').count()), (2, 5));
+        assert!(back.click_pin(GROUP_SECTION + 1, 0, first), "a second click takes it out again");
+        assert_eq!(back.more[0].key_pins.split(',').count(), 4);
+        // Sliders only take what is clicked for them.
+        assert!(back.click_pin(3, 0, 26));
+        assert_eq!(back.sliders, "GP26");
+        assert!(back.pin_targets().iter().any(|t| t.3 == "Group 2: Key pins"));
     }
 
     #[test]

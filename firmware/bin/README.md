@@ -1,14 +1,16 @@
 # Bundled firmware
 
-These two files are what OpenDesk installs when you choose **Update firmware** on the Devices page. The app embeds
-them, so a release needs no extra downloads.
+OpenDesk embeds these files, so a release needs no extra downloads. The `-v2` pair is what **Update firmware** on the
+Devices page installs. The `-setup` pair is on a board only while **Deck styles** learns its wiring.
 
 | File | For | Built from | Installed by |
 | --- | --- | --- | --- |
 | `promicro-v2.hex` | Pro Micro (ATmega32U4, Caterina bootloader, USB 1B4F:9206) | `firmware/promicro` | 1200 baud touch, then the AVR109 protocol, read back and checked |
 | `pico-v2.uf2` | Raspberry Pi Pico (RP2040) | `firmware/pico` | 1200 baud touch (or BOOTSEL), then the UF2 file is copied to the drive |
+| `promicro-setup.hex` | Pro Micro | `firmware/setup` | as above |
+| `pico-setup.uf2` | Pico | `firmware/setup` | as above |
 
-Both are firmware version **2.3** (see `docs/PROTOCOL-v2.md`). They hold the program only, not a bootloader, so a
+The `-v2` files are firmware version **2.4** (see `docs/PROTOCOL-v2.md`). They hold the program only, not a bootloader, so a
 failed update never leaves a board that cannot be recovered: the bootloader stays in place.
 
 ## Rebuilding

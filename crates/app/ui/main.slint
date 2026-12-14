@@ -97,6 +97,12 @@ export struct ExtraScreen {
     fields: [FormField],
 }
 
+export struct StyleRow {
+    name: string,
+    detail: string,
+    ok: bool,
+}
+
 export struct PluginSetting {
     label: string,
     value: string,
@@ -303,6 +309,23 @@ export global Backend {
     callback plugin-reload();
     callback plugin-folder();
     callback plugin-example();
+    // Deck styles: 0 choosing, 1 installing, 2 detecting, 3 all found, 4 failed
+    in-out property <bool> style-open;
+    in property <int> style-stage;
+    in property <[StyleRow]> style-list;
+    in-out property <int> style-sliders: 0;
+    in property <string> style-text;
+    in property <string> style-note;
+    in property <[LearnKey]> style-keys;
+    in property <int> style-rows;
+    in property <bool> style-stranded;
+    callback style-show();
+    callback style-start(int);
+    callback style-skip();
+    callback style-undo();
+    callback style-write();
+    callback style-close();
+    callback style-restore();
     in property <bool> connected;
     in property <string> status: "Looking for the deck...";
     in property <string> toast;
@@ -2643,6 +2666,7 @@ export component MainWindow inherits Window {
                 Chip { text: "+ New Pro Micro deck"; tone: Theme.ok; clicked => { Backend.wiz-new(0); } }
                 Chip { text: "+ New Pico deck"; tone: Theme.ok; clicked => { Backend.wiz-new(1); } }
                 Chip { text: "Guided setup"; active: true; clicked => { Backend.device-step = 1; } }
+                Chip { text: "Deck styles"; clicked => { Backend.style-show(); } }
                 Chip { text: "Layout"; enabled: Backend.wiz-available; clicked => { Backend.device-step = 2; } }
                 Chip { text: "Test and calibrate"; enabled: Backend.has-device && !Backend.wiz-is-draft; clicked => { Backend.test-start(); } }
             }
@@ -3915,6 +3939,90 @@ export component MainWindow inherits Window {
     }
 
     // ---- Learning which button is which ----
+    if Backend.style-open: Modal {
+        width: parent.width;
+        height: parent.height;
+        title: "Deck styles";
+        panel-width: 720px;
+        panel-height: 560px;
+        close => { Backend.style-close(); }
+
+        if Backend.style-stage == 0: VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 672px;
+            spacing: 6px;
+            alignment: start;
+            Text {
+                text: "Layouts after Elgato's Stream Deck models, for a deck you build yourself. Choose one, then press, turn and move each control so OpenDesk learns the wiring.";
+                color: Theme.dim;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            for s[i] in Backend.style-list: Rectangle {
+                height: 36px;
+                border-radius: 8px;
+                background: style-pick.has-hover && s.ok ? Theme.field : #1b1e24;
+                Text { x: 12px; y: 0px; height: parent.height; text: s.name; color: s.ok ? Theme.text : Theme.dim; font-weight: 700; vertical-alignment: center; }
+                Text { x: 260px; y: 0px; height: parent.height; text: s.detail; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+                style-pick := TouchArea {
+                    enabled: s.ok;
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { Backend.style-start(i); }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Stepper { label: "Sliders to add"; value: Backend.style-sliders; less => { Backend.style-sliders -= 1; } more => { Backend.style-sliders = min(4, Backend.style-sliders + 1); } }
+            }
+            Text { text: Backend.style-note; color: Theme.warn; font-size: 12px; wrap: word-wrap; }
+            if Backend.style-stranded: HorizontalLayout {
+                alignment: start;
+                Chip { text: "Put the normal firmware back"; clicked => { Backend.style-restore(); } }
+            }
+        }
+
+        if Backend.style-stage > 0: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 672px;
+            height: parent.height;
+            Text { x: 0px; y: 0px; width: 672px; text: Backend.style-text; color: Backend.style-stage == 4 ? Theme.warn : Theme.text; font-size: 15px; wrap: word-wrap; }
+            if Backend.style-stage == 2 || Backend.style-stage == 3: Rectangle {
+                x: 0px;
+                y: 52px;
+                height: 360px;
+                clip: true;
+                for k in Backend.style-keys: Rectangle {
+                    property <length> cell: min(44px, 672px / 16, 360px / max(Backend.style-rows, 1));
+                    x: k.col * self.cell;
+                    y: k.row * self.cell;
+                    width: self.cell - 4px;
+                    height: self.cell - 4px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.rule;
+                    background: k.state == 1 ? Theme.accent : (k.state == 2 ? Theme.ok : (k.state == 3 ? Theme.warn : Theme.field));
+                    Text { text: k.number; color: k.state == 0 ? Theme.dim : Theme.accent-ink; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+            Text { x: 0px; y: 418px; width: 672px; text: Backend.style-note; color: Theme.warn; font-size: 13px; wrap: word-wrap; }
+            HorizontalLayout {
+                x: 0px;
+                y: 446px;
+                width: 672px;
+                height: 34px;
+                spacing: 8px;
+                if Backend.style-stage == 2: Chip { text: "Skip this one"; clicked => { Backend.style-skip(); } }
+                if Backend.style-stage == 2 || Backend.style-stage == 3: Chip { text: "Undo last"; clicked => { Backend.style-undo(); } }
+                Rectangle { }
+                Chip { text: "Cancel"; clicked => { Backend.style-close(); } }
+                if Backend.style-stage == 3: Chip { text: "Write to board"; active: true; clicked => { Backend.style-write(); } }
+            }
+        }
+    }
+
     if Backend.learn-open: Modal {
         width: parent.width;
         height: parent.height;

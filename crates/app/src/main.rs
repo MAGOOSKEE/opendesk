@@ -17,6 +17,7 @@ mod integrations;
 mod keys;
 mod learn;
 mod plugins;
+mod prefab;
 mod obs;
 mod printsheet;
 mod tray;
@@ -199,6 +200,9 @@ struct State {
     /// Keycaps that are not single size on the printout: input to (width, height) in caps.
     cap_sizes: HashMap<usize, (u8, u8)>,
     learn: Option<Learn>,
+    style: Option<Style>,
+    /// Boards running the setup firmware. They are not decks and are not listed with them.
+    setup_boards: Vec<(String, Chip)>,
     /// What the plugins folder held when last read: a plugin, or the folder's name and why it could not be read.
     plugins: Vec<Result<plugins::Plugin, (String, String)>>,
     /// A slider being taught its shape: which one, and the readings so far.
@@ -216,6 +220,26 @@ struct State {
     enc_pending: HashMap<(String, usize), i32>,
     slider_pending: HashMap<(String, usize), u16>,
     volume: Sender<volume::Cmd>,
+}
+
+/// A deck style being set up.
+struct Style {
+    detect: prefab::Detect,
+    board: String,
+    chip: Chip,
+    /// The board's setup and action space before, when it was running the normal firmware.
+    old: Option<(Desc, usize)>,
+    phase: StylePhase,
+    /// What to write once the normal firmware is back.
+    result: Option<Desc>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum StylePhase {
+    Installing,
+    Watching,
+    Restoring,
+    Failed(String),
 }
 
 /// Buttons being pressed one at a time so the app learns which is which.
@@ -692,6 +716,293 @@ impl App {
             })
             .unwrap_or_default();
         show_rows(ui.global::<Backend>().get_sliders(), list, |model| ui.global::<Backend>().set_sliders(model));
+    }
+
+    // ---- deck styles: a ready made shape, with the wiring found from the controls themselves ----
+
+    fn style_note(&self, text: &str) {
+        self.ui().global::<Backend>().set_style_note(text.into());
+    }
+
+    /// The board a deck style would be set up on: one already on the setup firmware, else the connected deck chosen
+    /// on the Devices page, else the first one.
+    fn style_board(st: &State) -> Option<(String, Chip, bool)> {
+        if let Some((id, chip)) = st.setup_boards.first() {
+            return Some((id.clone(), *chip, true));
+        }
+        let d = st.devs.get(st.wiz_sel).or_else(|| st.devs.first()).filter(|d| d.caps.protocol >= 2)?;
+        Some((d.id.clone(), d.caps.chip_kind()?, false))
+    }
+
+    fn style_show(&self) {
+        {
+            let st = self.st.borrow();
+            let ui = self.ui();
+            let b = ui.global::<Backend>();
+            if st.style.is_none() {
+                let board = Self::style_board(&st);
+                let rows: Vec<StyleRow> = prefab::PREFABS
+                    .iter()
+                    .map(|p| {
+                        // The Pro Micro keeps 34 actions at most.
+                        let ok = board.as_ref().is_some_and(|(_, chip, _)| *chip != Chip::ProMicro || p.slots() <= 34);
+                        let detail = if board.as_ref().is_some_and(|(_, chip, _)| *chip == Chip::ProMicro && p.slots() > 34) {
+                            format!("{} (too many for a Pro Micro)", p.summary())
+                        } else {
+                            p.summary()
+                        };
+                        StyleRow { name: p.name.into(), detail: detail.into(), ok }
+                    })
+                    .collect();
+                b.set_style_list(ModelRc::from(Rc::new(VecModel::from(rows))));
+                b.set_style_stage(0);
+                b.set_style_stranded(board.as_ref().is_some_and(|b| b.2));
+                b.set_style_note(
+                    match &board {
+                        None => "Plug in the board you are building on. It needs OpenDesk firmware: a new board gets it on the Devices page first.",
+                        Some((_, _, true)) => "This board is still on the setup firmware. Pick a style to carry on, or put the normal firmware back.",
+                        _ => "",
+                    }
+                    .into(),
+                );
+            }
+            b.set_style_open(true);
+        }
+        self.style_refresh();
+    }
+
+    fn style_start(&self, i: i32) {
+        let Some(p) = usize::try_from(i).ok().and_then(|i| prefab::PREFABS.get(i)) else { return };
+        let sliders = self.ui().global::<Backend>().get_style_sliders().clamp(0, 4) as usize;
+        let Some((id, chip, on_setup)) = Self::style_board(&self.st.borrow()) else { return };
+        if self.st.borrow().style.is_some() || (chip == Chip::ProMicro && p.slots() > 34) {
+            return;
+        }
+        if !on_setup {
+            let answer = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Info)
+                .set_title("Set up by pressing each control")
+                .set_description("OpenDesk will put a setup firmware on the board, have you press, turn and move each control, then put the normal firmware back. The keys stored on the board are kept. Do not unplug it meanwhile.\n\nStart?")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return;
+            }
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            let old = st.devs.iter().find(|d| d.id == id).map(|d| (d.desc.clone(), d.caps.slots));
+            st.style = Some(Style {
+                detect: prefab::Detect::new(p, sliders),
+                board: id.clone(),
+                chip,
+                old,
+                phase: if on_setup { StylePhase::Watching } else { StylePhase::Installing },
+                result: None,
+            });
+        }
+        if on_setup {
+            let mode = self.st.borrow().style.as_ref().map_or(0, |s| s.detect.mode());
+            let _ = self.cmd.send(Cmd::Probe { dev: id, mode });
+        } else {
+            let _ = self.cmd.send(Cmd::FlashSetup(id));
+        }
+        self.style_note("");
+        self.style_refresh();
+    }
+
+    /// Draws the window for where the setup has got to.
+    fn style_refresh(&self) {
+        let st = self.st.borrow();
+        let Some(s) = &st.style else { return };
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        let d = &s.detect;
+        let done = d.step().is_none();
+        let (stage, text) = match &s.phase {
+            StylePhase::Installing => (1, "Installing the setup firmware...".to_string()),
+            StylePhase::Watching if done => (3, "That is everything. Write it to the board?".to_string()),
+            StylePhase::Watching => (2, d.instruction()),
+            StylePhase::Restoring => (1, "Putting the normal firmware back...".to_string()),
+            StylePhase::Failed(e) => (4, e.clone()),
+        };
+        b.set_style_stage(stage);
+        b.set_style_text(text.into());
+        let p = d.prefab;
+        let keys: Vec<LearnKey> = (0..p.keys())
+            .map(|i| {
+                let at = d.steps.iter().position(|step| *step == prefab::Step::Key(i)).unwrap_or(0);
+                let state = match d.got.get(at) {
+                    Some(prefab::Got::Skipped) => 3,
+                    Some(_) => 2,
+                    None => i32::from(at == d.got.len()),
+                };
+                let (row, col) = p.place(i);
+                LearnKey { row: row as i32, col: col as i32, number: i as i32 + 1, state }
+            })
+            .collect();
+        b.set_style_rows(keys.iter().map(|k| k.row + 1).max().unwrap_or(0));
+        show_rows(b.get_style_keys(), keys, |model| b.set_style_keys(model));
+    }
+
+    /// The board on the setup firmware saw something.
+    fn style_saw(&self, id: &str, what: impl FnOnce(&mut prefab::Detect) -> bool) {
+        let next = {
+            let mut st = self.st.borrow_mut();
+            let Some(s) = st.style.as_mut().filter(|s| s.board == id && s.phase == StylePhase::Watching) else { return };
+            let before = s.detect.mode();
+            if !what(&mut s.detect) {
+                return;
+            }
+            (before != s.detect.mode()).then(|| s.detect.mode())
+        };
+        if let Some(mode) = next {
+            let _ = self.cmd.send(Cmd::Probe { dev: id.to_string(), mode });
+        }
+        self.style_note("");
+        self.style_refresh();
+    }
+
+    fn style_change(&self, undo: bool) {
+        let Some(id) = self.st.borrow().style.as_ref().map(|s| s.board.clone()) else { return };
+        self.style_saw(&id, |d| {
+            if undo {
+                d.undo();
+            } else {
+                d.skip();
+            }
+            true
+        });
+    }
+
+    /// "Write to board": the normal firmware goes back first, and the setup is written once the board returns.
+    fn style_write(&self) {
+        let outcome = {
+            let mut st = self.st.borrow_mut();
+            let Some(s) = st.style.as_mut().filter(|s| s.phase == StylePhase::Watching && s.detect.step().is_none()) else { return };
+            s.detect.descriptor().and_then(|found| {
+                let mut desc = found.clone();
+                let mut slots = None;
+                // What the board had besides its controls (name, screen, buzzer, pages) is kept where it still fits.
+                if let Some((old, n)) = &s.old {
+                    desc.name = old.name.clone();
+                    desc.pages = old.pages;
+                    desc.indicator = old.indicator.clone();
+                    desc.screen = old.screen.clone();
+                    desc.more_screens = old.more_screens.clone();
+                    desc.buzzer = old.buzzer.clone();
+                    slots = Some(*n);
+                    if desc.screen.is_some() {
+                        desc.role = old.role;
+                    }
+                }
+                if desc.check(s.chip, slots).iter().any(|p| p.error) {
+                    desc = found;
+                }
+                if let Some(p) = desc.check(s.chip, slots).into_iter().find(|p| p.error) {
+                    return Err(p.text);
+                }
+                s.result = Some(desc);
+                s.phase = StylePhase::Restoring;
+                Ok(s.board.clone())
+            })
+        };
+        match outcome {
+            Ok(id) => {
+                let _ = self.cmd.send(Cmd::Probe { dev: id.clone(), mode: 0 });
+                let _ = self.cmd.send(Cmd::Flash(id));
+                self.style_note("");
+                self.style_refresh();
+            }
+            Err(e) => self.style_note(&e),
+        }
+    }
+
+    /// Closing the window gives the setup up. The board gets its normal firmware back.
+    fn style_close(&self) {
+        let restore = {
+            let mut st = self.st.borrow_mut();
+            let on_setup = st.style.as_ref().is_some_and(|s| st.setup_boards.iter().any(|(id, _)| *id == s.board));
+            match st.style.as_mut() {
+                Some(s) if s.phase == StylePhase::Installing => {
+                    // It cannot be stopped half way: the board is put back as soon as it returns.
+                    s.phase = StylePhase::Restoring;
+                    None
+                }
+                Some(s) if s.phase != StylePhase::Restoring && on_setup => {
+                    s.phase = StylePhase::Restoring;
+                    s.result = None;
+                    Some(s.board.clone())
+                }
+                Some(s) if s.phase != StylePhase::Restoring => {
+                    st.style = None;
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some(id) = restore {
+            let _ = self.cmd.send(Cmd::Flash(id));
+        }
+        self.ui().global::<Backend>().set_style_open(false);
+    }
+
+    /// Puts the normal firmware back on a board left on the setup one (OpenDesk was closed part way).
+    fn style_restore(&self) {
+        let Some((id, _)) = self.st.borrow().setup_boards.first().cloned() else { return };
+        let _ = self.cmd.send(Cmd::Flash(id));
+        self.ui().global::<Backend>().set_style_open(false);
+    }
+
+    /// A board on the setup firmware arrived.
+    fn style_board_arrived(&self, id: String, chip: Chip) {
+        let (mode, give_back) = {
+            let mut st = self.st.borrow_mut();
+            st.setup_boards.retain(|(i, _)| *i != id);
+            st.setup_boards.push((id.clone(), chip));
+            match st.style.as_mut().filter(|s| s.chip == chip) {
+                Some(s) if s.phase == StylePhase::Installing => {
+                    s.board = id.clone();
+                    s.phase = StylePhase::Watching;
+                    (Some(s.detect.mode()), false)
+                }
+                // Given up while it was installing.
+                Some(s) if s.phase == StylePhase::Restoring && s.result.is_none() => (None, true),
+                _ => (None, false),
+            }
+        };
+        if let Some(mode) = mode {
+            let _ = self.cmd.send(Cmd::Probe { dev: id.clone(), mode });
+        }
+        if give_back {
+            let _ = self.cmd.send(Cmd::Flash(id));
+        }
+        self.style_refresh();
+        self.refresh_home();
+    }
+
+    /// A normal board arrived: if it is the one that was being set up, write what was found.
+    fn style_board_back(&self, id: &str) {
+        let write = {
+            let mut st = self.st.borrow_mut();
+            st.setup_boards.retain(|(i, _)| i != id);
+            match &st.style {
+                Some(s) if s.board == id && s.phase == StylePhase::Restoring => st.style.take().and_then(|s| s.result),
+                _ => return,
+            }
+        };
+        self.ui().global::<Backend>().set_style_open(false);
+        if let Some(desc) = write {
+            let _ = self.cmd.send(Cmd::WriteDescriptor { dev: id.to_string(), desc });
+            self.toast("Writing the new setup to the board. It restarts once more.");
+        }
+    }
+
+    fn style_failed(&self, why: &str) {
+        if let Some(s) = self.st.borrow_mut().style.as_mut() {
+            s.phase = StylePhase::Failed(format!("{why} The board can be put back with Update firmware on the Devices page."));
+        }
+        self.style_refresh();
     }
 
     // ---- plugins ----
@@ -1640,6 +1951,9 @@ impl App {
             if !d.draft_orig.is_empty() {
                 notes.push(format!("{name} has changes that are not saved to it yet (Keys page, Save all).").into());
             }
+        }
+        if !st.setup_boards.is_empty() && st.style.is_none() {
+            notes.push("A board is still on the setup firmware. Open Deck styles on the Devices page to finish or put it back.".into());
         }
         if !st.designs.is_empty() {
             notes.push(format!("{} unfinished device draft(s) on the Devices page.", st.designs.len()).into());
@@ -3807,7 +4121,13 @@ impl App {
 
     fn handle_device(&self, m: DevMsg) {
         match m {
+            DevMsg::Connected(found) if found.caps.setup => {
+                if let Some(chip) = found.caps.chip_kind() {
+                    self.style_board_arrived(found.id.clone(), chip);
+                }
+            }
             DevMsg::Connected(found) => {
+                let arrived = found.id.clone();
                 {
                     let mut st = self.st.borrow_mut();
                     let dev = Dev::new(*found);
@@ -3833,10 +4153,19 @@ impl App {
                 self.load_slider_editor();
                 self.load_encoder_editor();
                 self.wiz_show();
+                self.style_board_back(&arrived);
+            }
+            DevMsg::Probe(id, a, b) => self.style_saw(&id, |d| d.connection(a, b)),
+            DevMsg::Moved(id, pin) => self.style_saw(&id, |d| d.moved(pin)),
+            DevMsg::FlashFailed(e) => {
+                self.style_failed(&e);
+                self.set_message(&e);
+                self.toast(&e);
             }
             DevMsg::Disconnected(id) => {
                 {
                     let mut st = self.st.borrow_mut();
+                    st.setup_boards.retain(|(i, _)| *i != id);
                     st.devs.retain(|d| d.id != id);
                     st.cur = st.cur.min(st.devs.len().saturating_sub(1));
                     st.sel = None;
@@ -4325,7 +4654,7 @@ fn flash_from_cli(args: &[String]) -> bool {
     };
     let Some(busy) = flasher::BusyGuard::new() else { return true };
     let port = (port != "bootloader").then(|| port.as_str());
-    match flasher::install(&busy, chip, port, &mut |s| println!("{s}")) {
+    match flasher::install(&busy, chip, port, flasher::Image::Normal, &mut |s| println!("{s}")) {
         Ok(()) => println!("OK: firmware installed"),
         Err(e) => println!("FAILED: {e}"),
     }
@@ -4438,6 +4767,8 @@ fn main() {
             pc_choices: Vec::new(),
             cap_sizes: HashMap::new(),
             learn: None,
+            style: None,
+            setup_boards: Vec::new(),
             plugins: Vec::new(),
             teach: None,
             test_dev: None,
@@ -4589,6 +4920,20 @@ fn main() {
         b.on_learn_start(move |pins| a.learn_start(pins));
         let a = app.clone();
         b.on_learn_cancel(move || a.learn_cancel());
+        let a = app.clone();
+        b.on_style_show(move || a.style_show());
+        let a = app.clone();
+        b.on_style_start(move |i| a.style_start(i));
+        let a = app.clone();
+        b.on_style_skip(move || a.style_change(false));
+        let a = app.clone();
+        b.on_style_undo(move || a.style_change(true));
+        let a = app.clone();
+        b.on_style_write(move || a.style_write());
+        let a = app.clone();
+        b.on_style_close(move || a.style_close());
+        let a = app.clone();
+        b.on_style_restore(move || a.style_restore());
         let a = app.clone();
         b.on_plugin_toggle(move |i| a.plugin_toggle(i));
         let a = app.clone();
@@ -4865,6 +5210,23 @@ fn main() {
         Timer::single_shot(Duration::from_millis(1500), move || {
             let _ = tx.send(Msg::Device(DevMsg::Rotate("DEMO".into(), 0, 5)));
             let _ = tx.send(Msg::Device(DevMsg::Rotate("DEMO".into(), 1, -3)));
+        });
+    }
+    // `--demo-style N` opens the deck styles; with `--demo-found K` that style is being detected with K controls found.
+    if args.iter().any(|a| a == "--demo-style") {
+        let a = app.clone();
+        let number = |flag: &str| args.iter().position(|x| x == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
+        let (style, found) = (number("--demo-style").unwrap_or(0), number("--demo-found"));
+        Timer::single_shot(Duration::from_millis(1500), move || {
+            a.style_show();
+            if let (Some(found), Some(p)) = (found, prefab::PREFABS.get(style)) {
+                let mut detect = prefab::Detect::new(p, 0);
+                for pin in 0..found.min(p.keys()) {
+                    detect.connection(pin as u8, 255);
+                }
+                a.st.borrow_mut().style = Some(Style { detect, board: "DEMO".into(), chip: Chip::Pico, old: None, phase: StylePhase::Watching, result: None });
+                a.style_refresh();
+            }
         });
     }
     if args.iter().any(|a| a == "--demo-quick") {

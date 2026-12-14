@@ -48,6 +48,8 @@ pub struct Caps {
     pub mute: bool,
     /// The board can draw an OLED turned 180 degrees (2.4).
     pub flip: bool,
+    /// The board runs the setup firmware, which only reports what is wired to what.
+    pub setup: bool,
     /// Text cells (columns, rows) of every screen, screen 0 first (v2.2). Empty when the firmware only reports `cols` and `rows`.
     pub cells: Vec<(usize, usize)>,
     /// The firmware plays UI sounds on request (`BS`).
@@ -101,6 +103,7 @@ impl Caps {
                 "groups" => c.groups = v.parse().unwrap_or(0),
                 "mute" => c.mute = v == "1",
                 "flip" => c.flip = v == "1",
+                "setup" => c.setup = v == "1",
                 "scr" => {
                     c.cells = v
                         .split(',')
@@ -167,6 +170,10 @@ pub enum Event {
     /// Slider index and value 0..1023.
     Slider(usize, u16),
     Page(usize),
+    /// Setup firmware: the first pin, driven low, pulls the second low; 255 is ground.
+    Probe(u8, u8),
+    /// Setup firmware: an analog pin's reading moved.
+    Moved(u8),
 }
 
 #[derive(Debug)]
@@ -411,6 +418,14 @@ impl Deck {
         self.request(&format!("MU {}", on as u8), "OK", Duration::from_millis(300)).map(|_| ())
     }
 
+    /// Setup firmware: 0 stops looking, 1 watches for ground and analog pins, 2 also looks for matrix keys.
+    pub fn probe(&mut self, mode: u8) -> Result<(), Error> {
+        if !self.caps.setup {
+            return Ok(());
+        }
+        self.request(&format!("PB {mode}"), "OK", Duration::from_millis(500)).map(|_| ())
+    }
+
     pub fn sound(&mut self, id: u8) -> Result<(), Error> {
         if !self.caps.sounds {
             return Ok(());
@@ -539,6 +554,9 @@ pub fn parse_event(line: &str) -> Option<Event> {
     let mut it = line.split_whitespace();
     let kind = it.next()?;
     let a = it.next()?;
+    if kind == "N" && it.clone().next().is_none() {
+        return Some(Event::Moved(a.parse().ok()?));
+    }
     let b = it.next();
     if it.next().is_some() {
         return None;
@@ -549,6 +567,7 @@ pub fn parse_event(line: &str) -> Option<Event> {
         ("R", Some(d)) => Some(Event::Rotate(a.parse().ok()?, d.parse().ok()?)),
         ("A", Some(v)) => Some(Event::Slider(a.parse().ok()?, v.parse().ok()?)),
         ("P", None) => Some(Event::Page(a.parse().ok()?)),
+        ("Q", Some(b)) => Some(Event::Probe(a.parse().ok()?, b.parse().ok()?)),
         _ => None,
     }
 }
@@ -595,6 +614,8 @@ mod tests {
         assert_eq!(parse_event("R 0 3"), Some(Event::Rotate(0, 3)));
         assert_eq!(parse_event("A 2 1023"), Some(Event::Slider(2, 1023)));
         assert_eq!(parse_event("P 2"), Some(Event::Page(2)));
+        assert_eq!(parse_event("Q 7 255"), Some(Event::Probe(7, 255)));
+        assert_eq!(parse_event("N 26"), Some(Event::Moved(26)));
         // Replies are not events.
         assert_eq!(parse_event("OK 3"), None);
         assert_eq!(parse_event("S 3 00112233"), None);

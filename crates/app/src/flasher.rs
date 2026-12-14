@@ -15,6 +15,16 @@ use std::time::{Duration, Instant};
 /// The firmware built from `firmware/promicro` and `firmware/pico` (see `firmware/bin/README.md`).
 pub const PROMICRO_HEX: &str = include_str!("../../../firmware/bin/promicro-v2.hex");
 pub const PICO_UF2: &[u8] = include_bytes!("../../../firmware/bin/pico-v2.uf2");
+/// The setup firmware (`firmware/setup`), on a board only while its wiring is being found.
+pub const PROMICRO_SETUP_HEX: &str = include_str!("../../../firmware/bin/promicro-setup.hex");
+pub const PICO_SETUP_UF2: &[u8] = include_bytes!("../../../firmware/bin/pico-setup.uf2");
+
+/// Which of the bundled programs to install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Image {
+    Normal,
+    Setup,
+}
 /// The version of the bundled firmware, shown in the window.
 pub const BUNDLED: &str = "2.4";
 
@@ -298,13 +308,14 @@ pub fn waiting_board() -> Option<opendesk_device::descriptor::Chip> {
     }
 }
 
-/// Installs the bundled firmware on a board of this kind. `app_port` is its running port, or None when it is already
+/// Installs one of the bundled programs on a board of this kind. `app_port` is its running port, or None when it is already
 /// waiting in its bootloader.
-pub fn install(busy: &BusyGuard, chip: opendesk_device::descriptor::Chip, app_port: Option<&str>, say: &mut dyn FnMut(&str)) -> Result<(), String> {
+pub fn install(busy: &BusyGuard, chip: opendesk_device::descriptor::Chip, app_port: Option<&str>, image: Image, say: &mut dyn FnMut(&str)) -> Result<(), String> {
     use opendesk_device::descriptor::Chip;
+    let setup = image == Image::Setup;
     match chip {
-        Chip::ProMicro => flash_promicro(busy, app_port, PROMICRO_HEX, say, &mut |_, _| {}),
-        Chip::Pico => flash_pico(busy, app_port, PICO_UF2, say),
+        Chip::ProMicro => flash_promicro(busy, app_port, if setup { PROMICRO_SETUP_HEX } else { PROMICRO_HEX }, say, &mut |_, _| {}),
+        Chip::Pico => flash_pico(busy, app_port, if setup { PICO_SETUP_UF2 } else { PICO_UF2 }, say),
     }
 }
 

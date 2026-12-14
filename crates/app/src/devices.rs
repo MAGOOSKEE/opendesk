@@ -23,6 +23,10 @@ pub enum Cmd {
     Flash(String),
     /// Install it on the one board waiting in its bootloader, which may not run OpenDesk yet.
     FlashNew,
+    /// Install the setup firmware on this deck, to find its wiring.
+    FlashSetup(String),
+    /// Tell a board on the setup firmware what to look for.
+    Probe { dev: String, mode: u8 },
     /// Draw on a screen for the Media Display role.
     Display { dev: String, screen: usize, ops: Vec<crate::display::Op> },
 }
@@ -44,6 +48,10 @@ pub enum Msg {
     Rotate(String, usize, i32),
     Slider(String, usize, u16),
     Page(String, usize),
+    Probe(String, u8, u8),
+    Moved(String, u8),
+    /// Installing firmware failed.
+    FlashFailed(String),
     Saved(String, usize),
     ResetDone(String, Vec<Action>),
     Failed(String),
@@ -54,6 +62,10 @@ pub enum Msg {
 }
 
 fn load(d: &mut Deck) -> Result<Found, Error> {
+    // The setup firmware has no setup or keys to read.
+    if d.caps.setup {
+        return Ok(Found { id: d.caps.id.clone(), port: d.port_name.clone(), caps: d.caps.clone(), desc: Descriptor::factory_promicro(), slots: Vec::new() });
+    }
     let desc = if d.caps.protocol >= 2 {
         // An unreadable descriptor still lets the keys be edited, on a guessed 3x5 grid.
         d.read_descriptor().unwrap_or_else(|_| Descriptor::factory_promicro())
@@ -129,6 +141,8 @@ fn run(tx: Sender<Msg>, rx: Receiver<Cmd>) {
                             Event::Rotate(e, n) => Msg::Rotate(id.clone(), e, n),
                             Event::Slider(i, v) => Msg::Slider(id.clone(), i, v),
                             Event::Page(p) => Msg::Page(id.clone(), p),
+                            Event::Probe(a, b) => Msg::Probe(id.clone(), a, b),
+                            Event::Moved(p) => Msg::Moved(id.clone(), p),
                         });
                     }
                     true
@@ -171,13 +185,16 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             let id = dev.clone();
             run_on(decks, &id, tx, move |d| d.factory_reset_descriptor().map(|_| Msg::Rebooting(dev)));
         }
-        Cmd::Flash(dev) => {
+        Cmd::Probe { dev, mode } => run_quiet(decks, &dev, tx, move |d| d.probe(mode)),
+        cmd @ (Cmd::Flash(_) | Cmd::FlashSetup(_)) => {
+            let image = if matches!(cmd, Cmd::FlashSetup(_)) { crate::flasher::Image::Setup } else { crate::flasher::Image::Normal };
+            let (Cmd::Flash(dev) | Cmd::FlashSetup(dev)) = cmd else { return };
             let Some(pos) = decks.iter().position(|d| d.caps.id == dev) else {
-                let _ = tx.send(Msg::Failed("That deck is not connected.".into()));
+                let _ = tx.send(Msg::FlashFailed("That deck is not connected.".into()));
                 return;
             };
             let Some(busy) = crate::flasher::BusyGuard::new() else {
-                let _ = tx.send(Msg::Failed("A board is already being flashed.".into()));
+                let _ = tx.send(Msg::FlashFailed("A board is already being flashed.".into()));
                 return;
             };
             // Let go of the port before the board is restarted.
@@ -186,9 +203,9 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
             drop(deck);
             let _ = tx.send(Msg::Disconnected(dev));
             match chip {
-                Some(chip) => spawn_flash(busy, chip, Some(port), tx.clone()),
+                Some(chip) => spawn_flash(busy, chip, Some(port), image, tx.clone()),
                 None => {
-                    let _ = tx.send(Msg::Failed("This board's kind is not known, so its firmware was not touched.".into()));
+                    let _ = tx.send(Msg::FlashFailed("This board's kind is not known, so its firmware was not touched.".into()));
                 }
             }
         }
@@ -198,7 +215,7 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
                 return;
             };
             match crate::flasher::waiting_board() {
-                Some(chip) => spawn_flash(busy, chip, None, tx.clone()),
+                Some(chip) => spawn_flash(busy, chip, None, crate::flasher::Image::Normal, tx.clone()),
                 None => {
                     let _ = tx.send(Msg::Failed(
                         "No single board is waiting in bootloader mode. On a Pro Micro double-tap reset; on a Pico hold BOOTSEL while plugging it in.".into(),
@@ -251,12 +268,12 @@ fn handle(decks: &mut Vec<Deck>, cmd: Cmd, tx: &Sender<Msg>) {
 }
 
 /// Flashes on its own thread (it takes ten seconds or so), reporting to the window as it goes.
-fn spawn_flash(busy: crate::flasher::BusyGuard, chip: opendesk_device::descriptor::Chip, port: Option<String>, tx: Sender<Msg>) {
+fn spawn_flash(busy: crate::flasher::BusyGuard, chip: opendesk_device::descriptor::Chip, port: Option<String>, image: crate::flasher::Image, tx: Sender<Msg>) {
     std::thread::spawn(move || {
         let mut say = |s: &str| drop(tx.send(Msg::Notice(s.to_string())));
-        match crate::flasher::install(&busy, chip, port.as_deref(), &mut say) {
+        match crate::flasher::install(&busy, chip, port.as_deref(), image, &mut say) {
             Ok(()) => drop(tx.send(Msg::Notice("Firmware installed. The board restarts and reconnects in a few seconds.".into()))),
-            Err(e) => drop(tx.send(Msg::Failed(format!("Firmware update failed: {e}")))),
+            Err(e) => drop(tx.send(Msg::FlashFailed(format!("Firmware update failed: {e}")))),
         }
     });
 }

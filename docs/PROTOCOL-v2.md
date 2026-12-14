@@ -307,3 +307,18 @@ Backward compatible for existing setups: a descriptor with one button group and 
 - Screen kinds 1 to 3 may carry one more byte after `scl`: flags, bit 0 = draw turned 180 degrees. It is written only
   when set, and older firmware ignores it. The hello says `flip=1`. TFTs already have `rotation`; character LCDs
   cannot be turned.
+
+## Setup firmware
+
+`firmware/setup` is a second, small program the app installs while it learns a home built deck's wiring, after which
+it puts the normal firmware back. It stores nothing and types nothing. Its hello has `setup=1`; `keys=1 slot=24
+slots=0` are there only so the line parses like a deck's.
+
+| Command | Meaning |
+|---|---|
+| `PB 0` | stop, and forget which pins are analog |
+| `PB 1` | watch for pins pulled to ground and analog pins that move |
+| `PB 2` | also drive each line low in turn to find keys in a matrix; never a pin whose analog reading has moved |
+
+Events: `Q a 255` (pin `a` connected to ground), `Q a b` (driving `a` low pulls `b` low; with a diode only one way
+round), `N pin` (an analog reading moved). Looking stops when DTR drops.

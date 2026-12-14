@@ -375,8 +375,11 @@ impl Config {
                         k if k.starts_with("travel:") => {
                             let mut at = k["travel:".len()..].splitn(2, '/');
                             let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
-                            if let (Some(dev), Some(Ok(i)), [lo, hi, bend]) = (at.next(), at.next().map(str::parse::<usize>), n.as_slice()) {
-                                c.travel.insert((dev.to_string(), i), crate::calib::Travel::new(*lo as u16, *hi as u16, *bend));
+                            if let (Some(dev), Some(Ok(i)), [lo, hi, bend, taught @ ..]) = (at.next(), at.next().map(str::parse::<usize>), n.as_slice()) {
+                                let mut t = crate::calib::Travel::new(*lo as u16, *hi as u16, *bend);
+                                let taught: Vec<u16> = taught.iter().map(|&x| x.clamp(0, 1023) as u16).collect();
+                                t.taught = taught.try_into().ok().filter(|p: &[u16; crate::calib::POINTS]| crate::calib::check_taught(p).is_ok());
+                                c.travel.insert((dev.to_string(), i), t);
                             }
                         }
                         _ => {}
@@ -510,7 +513,8 @@ impl Config {
         let mut travel: Vec<_> = self.travel.iter().filter(|(_, t)| **t != crate::calib::Travel::default()).collect();
         travel.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, i), t) in travel {
-            out.push_str(&format!("set\ttravel:{dev}/{i}\t{},{},{}\n", t.min, t.max, t.bend));
+            let taught: String = t.taught.iter().flatten().map(|p| format!(",{p}")).collect();
+            out.push_str(&format!("set\ttravel:{dev}/{i}\t{},{},{}{taught}\n", t.min, t.max, t.bend));
         }
         for (key, on) in [("sidebar_collapsed", self.sidebar_collapsed), ("obs_linked", self.obs_linked)] {
             if on {
@@ -558,6 +562,7 @@ mod tests {
         c.sidebar_collapsed = true;
         c.obs_linked = true;
         c.travel.insert(("D".into(), 1), crate::calib::Travel::new(20, 1000, 30));
+        c.travel.insert(("D".into(), 2), crate::calib::Travel { taught: Some([0, 60, 150, 480, 1023]), ..Default::default() });
         let d = Config::parse(&c.serialize());
         assert_eq!(d.display_name("B7936151", "Deck"), "Desk Pico");
         assert_eq!(d.display_name("other", "Deck"), "Deck");
@@ -571,6 +576,7 @@ mod tests {
         assert_eq!(d.discord.client_id, "123");
         assert!(d.start_hidden && d.sidebar_collapsed && d.obs_linked);
         assert_eq!(d.travel.get(&("D".into(), 1)), Some(&crate::calib::Travel::new(20, 1000, 30)));
+        assert_eq!(d.travel[&("D".into(), 2)].taught, Some([0, 60, 150, 480, 1023]));
     }
 
     #[test]

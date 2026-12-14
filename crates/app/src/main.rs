@@ -198,6 +198,8 @@ struct State {
     /// Keycaps that are not single size on the printout: input to (width, height) in caps.
     cap_sizes: HashMap<usize, (u8, u8)>,
     learn: Option<Learn>,
+    /// A slider being taught its shape: which one, and the readings so far.
+    teach: Option<(String, usize, Vec<u16>)>,
     /// The deck being tested, and the draft the guided setup made for itself.
     test_dev: Option<String>,
     guided_draft: Option<String>,
@@ -980,6 +982,8 @@ impl App {
                     max: t.max as i32,
                     bend: t.bend as f32,
                     curve: ModelRc::from(Rc::new(VecModel::from(curve))),
+                    taught: t.taught.is_some(),
+                    step: st.teach.as_ref().filter(|(id, i, _)| *id == d.id && *i == s).map_or(-1, |(_, _, got)| got.len() as i32),
                 }
             })
             .collect();
@@ -1064,6 +1068,7 @@ impl App {
     fn test_close(&self) {
         self.ui().global::<Backend>().set_test_open(false);
         self.st.borrow_mut().test_dev = None;
+        self.st.borrow_mut().teach = None;
         self.sync_mute();
     }
 
@@ -1105,6 +1110,49 @@ impl App {
     fn wipe_device(&self) {
         self.wiz_choice("clear", 0);
         self.toast("Emptied here. The board keeps its setup until you write a new one.");
+    }
+
+    /// `what`: 0 starts teaching slider `index`, 1 takes the reading now as the next place, 2 gives up.
+    fn test_teach(&self, index: i32, what: i32) {
+        let s = index.max(0) as usize;
+        let note = {
+            let mut st = self.st.borrow_mut();
+            let Some((id, raw)) = st.test_dev().map(|d| (d.id.clone(), d.sliders.get(s).copied().unwrap_or(0))) else { return };
+            match what {
+                0 => {
+                    st.teach = Some((id, s, Vec::new()));
+                    None
+                }
+                1 => {
+                    let Some((_, _, got)) = st.teach.as_mut().filter(|(d, i, _)| *d == id && *i == s) else { return };
+                    got.push(raw);
+                    let got = got.clone();
+                    if let Err(why) = calib::check_taught(&got) {
+                        st.teach = Some((id, s, got[..got.len() - 1].to_vec()));
+                        Some(format!("{why} Move the slider further and capture again."))
+                    } else if let Ok(points) = <[u16; calib::POINTS]>::try_from(got) {
+                        st.teach = None;
+                        st.cfg.travel.insert((id.clone(), s), calib::Travel { taught: Some(points), ..calib::Travel::default() });
+                        // The aim is an even response, so a logarithmic feel on top would undo it.
+                        let c = st.cfg.slider_calib(&id, s);
+                        st.cfg.set_slider_calib(&id, s, calib::Calib::new(c.min, c.max, false));
+                        st.cfg.save();
+                        Some("Taught. The response now follows the slider's position.".to_string())
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    st.teach = None;
+                    None
+                }
+            }
+        };
+        if let Some(n) = note {
+            self.toast(&n);
+        }
+        self.refresh_test();
+        self.refresh_sliders();
     }
 
     // ---- learning which button is which ----
@@ -4118,6 +4166,7 @@ fn main() {
             pc_choices: Vec::new(),
             cap_sizes: HashMap::new(),
             learn: None,
+            teach: None,
             test_dev: None,
             guided_draft: None,
             ed_icon: None,
@@ -4256,6 +4305,8 @@ fn main() {
         b.on_print_start(move || a.refresh_print_keys());
         let a = app.clone();
         b.on_test_travel(move |i, end, bend| a.test_travel(i, end, bend));
+        let a = app.clone();
+        b.on_test_teach(move |i, what| a.test_teach(i, what));
         let a = app.clone();
         b.on_learn_start(move |pins| a.learn_start(pins));
         let a = app.clone();

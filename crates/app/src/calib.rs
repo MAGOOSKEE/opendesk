@@ -88,22 +88,57 @@ pub struct Travel {
     pub max: u16,
     /// -100 to 100; 0 leaves the readings as they are.
     pub bend: i8,
+    /// The readings at 0, 25, 50, 75 and 100 percent of the travel, once taught. They replace the three above and
+    /// straighten any shape of pot.
+    pub taught: Option<[u16; POINTS]>,
+}
+
+/// How many places along the travel a slider is taught at.
+pub const POINTS: usize = 5;
+
+/// The position, 0.0 to 1.0, of a reading between the taught ones. The readings may rise or fall.
+fn between(points: &[u16; POINTS], raw: u16) -> f32 {
+    let rising = points[POINTS - 1] > points[0];
+    let past = |a: u16, b: u16| if rising { a >= b } else { a <= b };
+    if past(points[0], raw) {
+        return 0.0;
+    }
+    for i in 1..POINTS {
+        let (lo, hi) = (points[i - 1] as f32, points[i] as f32);
+        if past(points[i], raw) && hi != lo {
+            return ((i - 1) as f32 + (raw as f32 - lo) / (hi - lo)) / (POINTS - 1) as f32;
+        }
+    }
+    1.0
+}
+
+/// Checks readings taken along the travel: each must have moved on from the one before, all the same way.
+pub fn check_taught(readings: &[u16]) -> Result<(), &'static str> {
+    let steps: Vec<i32> = readings.windows(2).map(|w| w[1] as i32 - w[0] as i32).collect();
+    if steps.iter().all(|&s| s >= 3) || steps.iter().all(|&s| s <= -3) {
+        Ok(())
+    } else {
+        Err("The reading did not move on from the step before.")
+    }
 }
 
 impl Default for Travel {
     fn default() -> Self {
-        Travel { min: 0, max: 1023, bend: 0 }
+        Travel { min: 0, max: 1023, bend: 0, taught: None }
     }
 }
 
 impl Travel {
     pub fn new(min: u16, max: u16, bend: i32) -> Travel {
         let min = min.min(1013);
-        Travel { min, max: max.clamp(min + 10, 1023), bend: bend.clamp(-100, 100) as i8 }
+        Travel { min, max: max.clamp(min + 10, 1023), bend: bend.clamp(-100, 100) as i8, taught: None }
     }
 
     /// The position, 0.0 to 1.0, for a raw reading.
     pub fn position(&self, raw: u16) -> f32 {
+        if let Some(points) = &self.taught {
+            return between(points, raw);
+        }
         let x = (raw.saturating_sub(self.min) as f32 / (self.max - self.min).max(1) as f32).clamp(0.0, 1.0);
         x.powf(2f32.powf(-(self.bend as f32) / 50.0))
     }
@@ -128,6 +163,26 @@ mod tests {
         let lifted = Travel::new(0, 1023, 50);
         assert!(lifted.position(256) > 0.45, "{}", lifted.position(256));
         assert!(Travel::new(0, 1023, -50).position(512) < 0.3);
+    }
+
+    #[test]
+    fn a_taught_log_pot_comes_out_straight() {
+        // An audio taper: slow at first, fast at the end.
+        let t = Travel { taught: Some([0, 60, 150, 480, 1023]), ..Travel::default() };
+        for (raw, at) in [(0, 0.0), (60, 0.25), (150, 0.5), (480, 0.75), (1023, 1.0), (105, 0.375)] {
+            close(t.position(raw), at);
+        }
+        // Slow at both ends, which a single bend cannot undo.
+        let s = Travel { taught: Some([10, 80, 512, 940, 1010]), ..Travel::default() };
+        close(s.position(80), 0.25);
+        close(s.position(940), 0.75);
+        // Wired the other way round.
+        let r = Travel { taught: Some([1000, 800, 500, 200, 20]), ..Travel::default() };
+        close(r.position(1023), 0.0);
+        close(r.position(800), 0.25);
+        close(r.position(0), 1.0);
+        assert!(check_taught(&[0, 60, 150]).is_ok() && check_taught(&[900, 500, 100]).is_ok());
+        assert!(check_taught(&[0, 60, 61]).is_err() && check_taught(&[0, 60, 20]).is_err());
     }
 
     #[test]

@@ -140,6 +140,9 @@ export struct TestEncoder {
 }
 
 export struct TestSlider {
+    taught: bool,
+    // Teaching: -1 not, else how many places have been captured.
+    step: int,
     min: int,
     max: int,
     bend: float,
@@ -212,6 +215,7 @@ export global Backend {
     callback print-cycle(int);
     callback print-make(string, string, string, bool, bool);
     callback test-travel(int, int, float);
+    callback test-teach(int, int);
     in property <[GroupRow]> wiz-groups;
     in property <[LearnKey]> wiz-layout;
     in property <int> wiz-grid-rows;
@@ -3361,7 +3365,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 for s[n] in Backend.test-sliders: Card {
-                    height: 252px;
+                    height: 340px;
                     Text { x: 14px; y: 10px; text: "Slider " + (n + 1); color: Theme.text; font-weight: 700; }
                     // What is sent, across the whole travel of the pot. The line marks where it is now.
                     Rectangle {
@@ -3391,30 +3395,56 @@ export component MainWindow inherits Window {
                         height: parent.height - 20px;
                         spacing: 6px;
                         alignment: start;
-                        Caption { text: "CURVE: DRAG RIGHT FOR A LOG (AUDIO) POT"; }
-                        Slider {
-                            minimum: -100;
-                            maximum: 100;
-                            value: s.bend;
-                            // Dragging breaks the line above, so follow the saved curve by hand ("Reset").
-                            property <float> saved: s.bend;
-                            changed saved => { self.value = self.saved; }
-                            // Near the middle it snaps to a straight line.
-                            changed(v) => { if (abs(v) < 10 && v != 0) { self.value = 0; } }
-                            released(v) => { Backend.test-travel(n, 0, abs(self.value) < 10 ? 0 : self.value); }
+                        if s.step >= 0: VerticalLayout {
+                            spacing: 8px;
+                            Caption { text: "TEACH THE SLIDER: PLACE " + (s.step + 1) + " OF 5"; }
+                            Text {
+                                text: "Move it to " + (s.step * 25) + "% of its travel (" + (s.step == 0 ? "the bottom end" : s.step == 4 ? "the top end" : s.step == 2 ? "the middle" : "a quarter from the " + (s.step == 1 ? "bottom" : "top")) + "), then choose Capture. Reading now: " + s.raw + ".";
+                                color: Theme.text;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Chip { text: "Capture"; active: true; clicked => { Backend.test-teach(n, 1); } }
+                                Chip { text: "Cancel"; clicked => { Backend.test-teach(n, 2); } }
+                            }
                         }
-                        // The snap point
-                        Rectangle {
-                            height: 8px;
-                            Rectangle { x: (parent.width - self.width) / 2; width: 2px; height: parent.height; background: Theme.dim; }
-                            Text { x: parent.width / 2 + 6px; y: -2px; text: "straight"; color: Theme.dim; font-size: 9px; }
-                        }
-                        HorizontalLayout {
+                        if s.step < 0: HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
-                            Chip { text: "Bottom is here"; clicked => { Backend.test-travel(n, 1, 0); } }
-                            Chip { text: "Top is here"; clicked => { Backend.test-travel(n, 2, 0); } }
-                            Chip { text: "Reset"; clicked => { Backend.test-travel(n, 3, 0); } }
+                            Chip { text: s.taught ? "Teach again" : "Teach its shape (log pots)"; active: !s.taught; clicked => { Backend.test-teach(n, 0); } }
+                            if s.taught: Chip { text: "Forget"; clicked => { Backend.test-travel(n, 3, 0); } }
+                        }
+                        if s.step < 0 && s.taught: Text { text: "A taught shape is in use. Forget it to set the curve and ends by hand."; color: Theme.dim; font-size: 11px; wrap: word-wrap; }
+                        if s.step < 0 && !s.taught: VerticalLayout {
+                            spacing: 6px;
+                            Caption { text: "OR BEND IT BY HAND (ONE DIRECTION ONLY)"; }
+                            Slider {
+                                minimum: -100;
+                                maximum: 100;
+                                value: s.bend;
+                                // Dragging breaks the line above, so follow the saved curve by hand ("Reset").
+                                property <float> saved: s.bend;
+                                changed saved => { self.value = self.saved; }
+                                // Near the middle it snaps to a straight line.
+                                changed(v) => { if (abs(v) < 10 && v != 0) { self.value = 0; } }
+                                released(v) => { Backend.test-travel(n, 0, abs(self.value) < 10 ? 0 : self.value); }
+                            }
+                            // The snap point
+                            Rectangle {
+                                height: 8px;
+                                Rectangle { x: (parent.width - self.width) / 2; width: 2px; height: parent.height; background: Theme.dim; }
+                                Text { x: parent.width / 2 + 6px; y: -2px; text: "straight"; color: Theme.dim; font-size: 9px; }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Chip { text: "Bottom is here"; clicked => { Backend.test-travel(n, 1, 0); } }
+                                Chip { text: "Top is here"; clicked => { Backend.test-travel(n, 2, 0); } }
+                                Chip { text: "Reset"; clicked => { Backend.test-travel(n, 3, 0); } }
+                            }
                         }
                         CalibEditor {
                             low: s.low;

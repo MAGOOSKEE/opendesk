@@ -45,8 +45,15 @@ Name: "{autodesktop}\OpenDesk"; Filename: "{app}\opendesk.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\opendesk.exe"; Description: "{cm:LaunchProgram,OpenDesk}"; Flags: nowait postinstall skipifsilent
+; The app's own updater installs without questions and wants OpenDesk open again afterwards.
+Filename: "{app}\opendesk.exe"; Flags: nowait; Check: Relaunch
 
 [Code]
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
+
 // The app's "start with Windows" option writes this Run entry. Remove it on uninstall, but only when it points at
 // the installed copy: a portable copy elsewhere keeps its own. Settings in %APPDATA%\OpenDesk are kept.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -61,6 +61,8 @@ pub struct Config {
     pub ha: crate::homeassistant::Settings,
     pub hue: crate::hue::Settings,
     pub start_hidden: bool,
+    /// The user does not want OpenDesk to look for new versions by itself.
+    pub updates_off: bool,
     /// The sidebar shows icons only.
     pub sidebar_collapsed: bool,
     /// Plugins switched on: id to the hash of the `plugin.json` that was agreed to.
@@ -374,6 +376,7 @@ impl Config {
                         "deck_sounds" => c.sounds_off = v == "0",
                         "value_feedback" => c.value_feedback = v.parse::<u8>().unwrap_or(0).min(3),
                         "start_hidden" => c.start_hidden = v == "1",
+                        "updates_off" => c.updates_off = v == "1",
                         "sidebar_collapsed" => c.sidebar_collapsed = v == "1",
                         "obs_linked" => c.obs_linked = v == "1",
                         k if k.starts_with("travel:") => {
@@ -521,6 +524,9 @@ impl Config {
             out.push_str(&format!("set\tvalue_feedback\t{}\n", self.value_feedback));
         }
         out.push_str(&format!("set\tstart_hidden\t{}\n", if self.start_hidden { 1 } else { 0 }));
+        if self.updates_off {
+            out.push_str("set\tupdates_off\t1\n");
+        }
         let mut travel: Vec<_> = self.travel.iter().filter(|(_, t)| **t != crate::calib::Travel::default()).collect();
         travel.sort_by(|a, b| a.0.cmp(b.0));
         for ((dev, i), t) in travel {

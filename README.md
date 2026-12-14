@@ -46,6 +46,13 @@ macOS and Linux builds come from CI and are **untested on real hardware**.
 | Linux x86_64 | `OpenDesk-<version>-linux-x86_64.tar.gz` | Copy `70-opendesk.rules` to `/etc/udev/rules.d/` so you can open the serial port. The tray icon needs GTK 3 and AppIndicator. |
 | macOS | `OpenDesk-<version>-macos-universal.zip` | Not signed: right click, Open the first time. |
 
+## Updates
+
+OpenDesk asks GitHub once a day whether there is a newer version, and tells you on the Home page. Nothing is installed
+until you choose **Update**. A copy installed with the Windows setup program downloads the new one, checks it against
+the digest GitHub publishes, installs it and opens again; other copies are sent to the release page. Turn the daily
+check off under **Options > About**.
+
 ## Build the deck
 
 The easy way: wire the board and choose **Devices > Create New +** in OpenDesk. A brand new board gets the firmware

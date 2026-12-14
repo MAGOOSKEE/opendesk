@@ -338,6 +338,12 @@ export global Backend {
     in property <[LearnKey]> style-keys;
     in property <bool> style-stranded;
     callback style-show();
+    in property <string> update-version;
+    in property <string> update-status;
+    in-out property <bool> update-auto: true;
+    callback update-check();
+    callback update-now();
+    callback update-auto-changed(bool);
     callback style-pick-range(int);
     callback style-start(int);
     callback style-skip();
@@ -3360,6 +3366,18 @@ export component MainWindow inherits Window {
                             spacing: 8px;
                             alignment: start;
                             Text { text: "OpenDesk " + Backend.version; color: Theme.text; font-size: 15px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Chip { text: "Check for updates"; clicked => { Backend.update-check(); } }
+                                if Backend.update-version != "": Chip { text: "Update to " + Backend.update-version; active: true; clicked => { Backend.update-now(); } }
+                            }
+                            if Backend.update-status != "": Text { text: Backend.update-status; color: Theme.text; font-size: 12px; wrap: word-wrap; }
+                            Switch {
+                                text: "Check for new versions by itself (asks GitHub once a day)";
+                                checked <=> Backend.update-auto;
+                                toggled => { Backend.update-auto-changed(self.checked); }
+                            }
                             Text {
                                 text: "An open-source way to build and run macro decks and mixers on Windows, macOS and Linux. Free for noncommercial use under the PolyForm Noncommercial License 1.0.0.";
                                 color: Theme.dim;

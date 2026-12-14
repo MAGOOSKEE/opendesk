@@ -18,6 +18,7 @@ mod keys;
 mod learn;
 mod plugins;
 mod prefab;
+mod update;
 mod obs;
 mod printsheet;
 mod tray;
@@ -51,6 +52,10 @@ slint::include_modules!();
 enum Msg {
     Device(DevMsg),
     Report(Report),
+    /// The answer to looking for a newer version, and whether the user asked for it just now.
+    Update(Result<Option<update::Release>, String>, bool),
+    /// The new setup program is here and checked.
+    Downloaded(Result<std::path::PathBuf, String>),
     Avatar(std::path::PathBuf),
 }
 
@@ -200,6 +205,8 @@ struct State {
     /// Keycaps that are not single size on the printout: input to (width, height) in caps.
     cap_sizes: HashMap<usize, (u8, u8)>,
     learn: Option<Learn>,
+    /// The newer version that was found.
+    update: Option<update::Release>,
     style: Option<Style>,
     /// The board to open the test on when it next connects.
     test_after: Option<String>,
@@ -306,6 +313,8 @@ struct App {
     /// The small window that shows a value on the monitor, and the timer that hides it again.
     overlay: ValueOverlay,
     overlay_timer: Timer,
+    /// For work done on other threads to report back.
+    messages: Sender<Msg>,
 }
 
 impl App {
@@ -1084,6 +1093,84 @@ impl App {
             s.phase = StylePhase::Failed(format!("{why} The board can be put back with Update firmware on the Devices page."));
         }
         self.style_refresh();
+    }
+
+    // ---- updates ----
+
+    /// Asks GitHub for a newer version, off the window's thread.
+    fn update_check(&self, asked: bool) {
+        if asked {
+            self.ui().global::<Backend>().set_update_status("Checking...".into());
+        }
+        let tx = self.messages.clone();
+        std::thread::spawn(move || drop(tx.send(Msg::Update(update::check(update::LATEST, env!("CARGO_PKG_VERSION"), update::DOWNLOADS), asked))));
+    }
+
+    fn update_found(&self, found: Result<Option<update::Release>, String>, asked: bool) {
+        let ui = self.ui();
+        let b = ui.global::<Backend>();
+        match found {
+            Ok(Some(release)) => {
+                let how = if release.installer.is_some() && update::installed_copy() { "" } else { " This copy is updated by downloading it again." };
+                b.set_update_version(release.version.as_str().into());
+                b.set_update_status(format!("OpenDesk {} is available.{how}", release.version).into());
+                self.st.borrow_mut().update = Some(release);
+            }
+            Ok(None) => {
+                b.set_update_version(SharedString::new());
+                b.set_update_status("This is the newest version.".into());
+                self.st.borrow_mut().update = None;
+            }
+            // A check nobody asked for says nothing when it cannot get through.
+            Err(e) if asked => b.set_update_status(e.into()),
+            Err(_) => {}
+        }
+        drop(ui);
+        self.refresh_home();
+    }
+
+    /// "Update": an installed copy downloads and runs the new setup program; others go to the release page.
+    fn update_now(&self) {
+        let Some(release) = self.st.borrow().update.clone() else { return };
+        let installer = release.installer.filter(|_| update::installed_copy());
+        let Some(installer) = installer else {
+            if let Err(e) = integrations::launch(update::RELEASES) {
+                self.toast(&e);
+            }
+            return;
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title("Update OpenDesk")
+            .set_description(format!("Download and install OpenDesk {}? OpenDesk closes, installs it and opens again. Changes you have not saved to a deck are lost.", release.version))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        self.ui().global::<Backend>().set_update_status("Downloading...".into());
+        let tx = self.messages.clone();
+        std::thread::spawn(move || drop(tx.send(Msg::Downloaded(update::download(&installer, &std::env::temp_dir().join("opendesk-update"))))));
+    }
+
+    fn update_downloaded(&self, file: Result<std::path::PathBuf, String>) {
+        match file.and_then(|path| update::run_installer(&path)) {
+            Ok(()) => drop(slint::quit_event_loop()),
+            Err(e) => {
+                self.ui().global::<Backend>().set_update_status(e.as_str().into());
+                self.toast(&e);
+            }
+        }
+    }
+
+    fn update_auto(&self, on: bool) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.cfg.updates_off = !on;
+            st.cfg.save();
+        }
+        if on {
+            self.update_check(false);
+        }
     }
 
     // ---- plugins ----
@@ -2038,6 +2125,9 @@ impl App {
         }
         if !st.designs.is_empty() {
             notes.push(format!("{} unfinished device draft(s) on the Devices page.", st.designs.len()).into());
+        }
+        if let Some(r) = &st.update {
+            notes.insert(0, format!("OpenDesk {} is available. Update it under Options, About.", r.version).into());
         }
         let statuses: Vec<StatusInfo> = std::iter::once(decks_card).chain(integrations.into_iter().filter(|s| s.state == 1)).collect();
         show_rows(b.get_statuses(), statuses, |model| b.set_statuses(model));
@@ -4174,6 +4264,8 @@ impl App {
         match m {
             Msg::Device(d) => self.handle_device(d),
             Msg::Report(r) => self.handle_report(r),
+            Msg::Update(found, asked) => self.update_found(found, asked),
+            Msg::Downloaded(file) => self.update_downloaded(file),
             Msg::Avatar(path) => self.show_avatar(&path),
         }
     }
@@ -4777,6 +4869,7 @@ fn main() {
         b.set_discord_client_id(cfg.discord.client_id.as_str().into());
         b.set_discord_secret(cfg.discord.client_secret.as_str().into());
         b.set_start_hidden(cfg.start_hidden);
+        b.set_update_auto(!cfg.updates_off);
         let pick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_nanos() as usize);
         b.set_welcome(WELCOMES[pick % WELCOMES.len()].into());
         b.set_collapsed(cfg.sidebar_collapsed);
@@ -4844,6 +4937,7 @@ fn main() {
             pc_choices: Vec::new(),
             cap_sizes: HashMap::new(),
             learn: None,
+            update: None,
             style: None,
             setup_boards: Vec::new(),
             test_after: None,
@@ -4867,6 +4961,7 @@ fn main() {
         cmd: cmd_tx,
         overlay: ValueOverlay::new().expect("overlay"),
         overlay_timer: Timer::default(),
+        messages: msg_tx.clone(),
         jobs,
         tray,
         icon_cache: RefCell::new(HashMap::new()),
@@ -4997,6 +5092,12 @@ fn main() {
         b.on_learn_start(move |pins| a.learn_start(pins));
         let a = app.clone();
         b.on_learn_cancel(move || a.learn_cancel());
+        let a = app.clone();
+        b.on_update_check(move || a.update_check(true));
+        let a = app.clone();
+        b.on_update_now(move || a.update_now());
+        let a = app.clone();
+        b.on_update_auto_changed(move |on| a.update_auto(on));
         let a = app.clone();
         b.on_style_show(move || a.style_show());
         let a = app.clone();
@@ -5183,6 +5284,24 @@ fn main() {
         display_timer.start(TimerMode::Repeated, Duration::from_millis(500), move || a.tick_displays());
     }
 
+    // Look for a newer version shortly after starting, then daily while it runs.
+    let update_first = Timer::default();
+    let update_daily = Timer::default();
+    if !std::env::args().any(|a| a == "--demo") {
+        let a = app.clone();
+        update_first.start(TimerMode::SingleShot, Duration::from_secs(5), move || {
+            if !a.st.borrow().cfg.updates_off {
+                a.update_check(false);
+            }
+        });
+        let a = app.clone();
+        update_daily.start(TimerMode::Repeated, Duration::from_secs(24 * 60 * 60), move || {
+            if !a.st.borrow().cfg.updates_off {
+                a.update_check(false);
+            }
+        });
+    }
+
     // `--page 1` opens straight to a page (0 Keys, 1 Integrations, 2 Settings); handy for screenshots.
     let args: Vec<String> = std::env::args().collect();
     // `--demo` shows a virtual deck with sample keys (for screenshots; run it with its own APPDATA).
@@ -5302,6 +5421,11 @@ fn main() {
             let _ = tx.send(Msg::Device(DevMsg::Rotate("DEMO".into(), 0, 5)));
             let _ = tx.send(Msg::Device(DevMsg::Rotate("DEMO".into(), 1, -3)));
         });
+    }
+    // `--demo-update 9.9.9` shows that version as waiting.
+    if let Some(v) = args.iter().position(|a| a == "--demo-update").and_then(|i| args.get(i + 1)) {
+        let (a, version) = (app.clone(), v.clone());
+        Timer::single_shot(Duration::from_millis(1500), move || a.update_found(Ok(Some(update::Release { version: version.clone(), installer: None })), false));
     }
     // `--demo-style` opens "What are you building?"; `--demo-range N` shows that range; `--demo-model N --demo-found K`
     // shows model N being detected with K keys found.
